@@ -6,7 +6,14 @@ import {
   ProgramLayer,
   getProgramLayers,
 } from '../types/program';
-import { getMediaObjectUrl } from '../services/mediaStore';
+import {
+  fetchAndCacheCompatMedia,
+  getMediaObjectUrl,
+  getServerCompatMediaUrl,
+  getServerRawMediaUrl,
+  isPreferCompat,
+  markPreferCompat,
+} from '../services/mediaStore';
 
 export interface LayerRect {
   x: number;
@@ -58,6 +65,8 @@ interface LayerRendererProps {
   onMediaError?: (reason: string) => void;
 }
 
+type VideoRecoveryStage = 'default' | 'server_raw' | 'server_compat' | 'failed';
+
 function LayerContent({
   layer,
   isPlaying,
@@ -72,11 +81,15 @@ function LayerContent({
   onMediaError,
 }: LayerRendererProps) {
   const [url, setUrl] = useState<string | null>(null);
+  const [stage, setStage] = useState<VideoRecoveryStage>('default');
+  const [adapting, setAdapting] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     let cancelled = false;
     setUrl(null);
+    setStage('default');
+    setAdapting(false);
     if (layer.type === 'color' || !layer.mediaId) return;
 
     (async () => {
@@ -84,6 +97,9 @@ function LayerContent({
       if (!cancelled) {
         if (objUrl) {
           setUrl(objUrl);
+          if (layer.mediaId && isPreferCompat(layer.mediaId)) {
+            setStage('server_compat');
+          }
         } else {
           onMediaError?.(`素材缺失：${layer.name}`);
         }
@@ -121,8 +137,63 @@ function LayerContent({
         ? v.duration
         : layer.naturalDuration || 10;
     const maxT = layer.endTime > minT ? Math.min(layer.endTime, natural) : natural;
-    v.currentTime = Math.max(minT, Math.min(maxT, seekRequest.time));
+    try {
+      v.currentTime = Math.max(minT, Math.min(Math.max(0, maxT - 0.05), seekRequest.time));
+    } catch {
+      // Ignore seek before metadata ready
+    }
   }, [seekRequest?.seq]);
+
+  const handleVideoDecodeError = async (videoEl: HTMLVideoElement) => {
+    if (adapting || stage === 'failed') return;
+    const mediaId = layer.mediaId;
+    const errCode = videoEl.error?.code;
+
+    if (!mediaId) {
+      setStage('failed');
+      onMediaError?.(`视频解码失败：${layer.name}`);
+      return;
+    }
+
+    const rawServerUrl = getServerRawMediaUrl(mediaId);
+    const compatServerUrl = getServerCompatMediaUrl(mediaId);
+
+    const isCodecOrFormatError =
+      errCode === MediaError.MEDIA_ERR_DECODE ||
+      errCode === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+
+    if (stage === 'default' && !isCodecOrFormatError && rawServerUrl && url !== rawServerUrl) {
+      setStage('server_raw');
+      setUrl(rawServerUrl);
+      return;
+    }
+
+    if ((stage === 'default' || stage === 'server_raw') && compatServerUrl) {
+      setStage('server_compat');
+      setAdapting(true);
+      setUrl(null);
+      try {
+        const cachedCompatUrl = await fetchAndCacheCompatMedia(
+          mediaId,
+          layer.mediaName || layer.name
+        );
+        if (cachedCompatUrl) {
+          setAdapting(false);
+          setUrl(cachedCompatUrl);
+          return;
+        }
+      } catch {
+        // Fall back to direct streaming compat URL
+      }
+      setAdapting(false);
+      setUrl(compatServerUrl);
+      return;
+    }
+
+    setAdapting(false);
+    setStage('failed');
+    onMediaError?.(`视频解码失败：${layer.name}`);
+  };
 
   const resolvedFit = fitModeOverride === 'auto' ? layer.fitMode : fitModeOverride;
   const objectFitClass = resolvedFit === 'cover' ? 'object-cover' : 'object-contain';
@@ -132,65 +203,86 @@ function LayerContent({
   }
 
   if (layer.type === 'video') {
-    if (!url) return null;
+    if (!url && !adapting) return null;
     return (
-      <video
-        ref={videoRef}
-        src={url}
-        playsInline
-        className={`w-full h-full ${objectFitClass} pointer-events-none`}
-        onLoadedMetadata={(e) => {
-          const v = e.currentTarget;
-          const start = Math.max(0, layer.startTime || 0);
-          if (start > 0 && v.currentTime < start) {
-            v.currentTime = start;
-          }
-          const natural =
-            v.duration && Number.isFinite(v.duration)
-              ? v.duration
-              : layer.naturalDuration || 10;
-          const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
-          if (isPrimaryTimeDriver) {
-            onTimeUpdate?.(v.currentTime, Math.max(0.1, end - start));
-          }
-          if (isPlaying) {
-            v.play().catch(() => {});
-          }
-        }}
-        onTimeUpdate={(e) => {
-          const v = e.currentTarget;
-          const start = Math.max(0, layer.startTime || 0);
-          const natural =
-            v.duration && Number.isFinite(v.duration)
-              ? v.duration
-              : layer.naturalDuration || 10;
-          const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
-          if (isPrimaryTimeDriver) {
-            onTimeUpdate?.(v.currentTime, Math.max(0.1, end - start));
-          }
-          if (v.currentTime >= end - 0.08) {
-            if (layer.loop) {
-              v.currentTime = start;
-              v.play().catch(() => {});
-            } else {
-              v.pause();
+      <div className="relative w-full h-full">
+        {url && (
+          <video
+            key={`${layer.id}_${stage}`}
+            ref={videoRef}
+            src={url}
+            playsInline
+            preload={isPlaying ? 'auto' : 'metadata'}
+            className={`w-full h-full ${objectFitClass} pointer-events-none`}
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              setAdapting(false);
+              if (stage === 'server_compat' && layer.mediaId) {
+                markPreferCompat(layer.mediaId);
+              }
+              const natural =
+                v.duration && Number.isFinite(v.duration)
+                  ? v.duration
+                  : layer.naturalDuration || 10;
+              const start = Math.max(0, Math.min(layer.startTime || 0, Math.max(0, natural - 0.1)));
+              if (start > 0 && v.currentTime < start) {
+                try {
+                  v.currentTime = start;
+                } catch {
+                  // Ignore seek errors on early metadata
+                }
+              }
+              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
               if (isPrimaryTimeDriver) {
+                onTimeUpdate?.(v.currentTime, Math.max(0.1, end - start));
+              }
+              if (isPlaying) {
+                v.play().catch(() => {});
+              }
+            }}
+            onTimeUpdate={(e) => {
+              const v = e.currentTarget;
+              const start = Math.max(0, layer.startTime || 0);
+              const natural =
+                v.duration && Number.isFinite(v.duration)
+                  ? v.duration
+                  : layer.naturalDuration || 10;
+              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
+              if (isPrimaryTimeDriver) {
+                onTimeUpdate?.(v.currentTime, Math.max(0.1, end - start));
+              }
+              if (v.currentTime >= end - 0.08) {
+                if (layer.loop) {
+                  v.currentTime = start;
+                  v.play().catch(() => {});
+                } else {
+                  v.pause();
+                  if (isPrimaryTimeDriver) {
+                    onPrimaryEnded?.();
+                  }
+                }
+              }
+            }}
+            onEnded={() => {
+              const v = videoRef.current;
+              if (layer.loop && v) {
+                v.currentTime = Math.max(0, layer.startTime || 0);
+                v.play().catch(() => {});
+              } else if (isPrimaryTimeDriver) {
                 onPrimaryEnded?.();
               }
-            }
-          }
-        }}
-        onEnded={() => {
-          const v = videoRef.current;
-          if (layer.loop && v) {
-            v.currentTime = Math.max(0, layer.startTime || 0);
-            v.play().catch(() => {});
-          } else if (isPrimaryTimeDriver) {
-            onPrimaryEnded?.();
-          }
-        }}
-        onError={() => onMediaError?.(`视频解码失败：${layer.name}`)}
-      />
+            }}
+            onError={(e) => {
+              void handleVideoDecodeError(e.currentTarget);
+            }}
+          />
+        )}
+        {adapting && (
+          <div className="absolute inset-0 bg-[#0A0C10]/80 flex items-center justify-center text-xs text-[#94A3B8]">
+            正在适配视频编码...
+          </div>
+        )}
+      </div>
     );
   }
 

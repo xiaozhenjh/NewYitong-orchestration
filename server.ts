@@ -4,6 +4,7 @@ import type { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import { WebSocketServer, WebSocket } from 'ws';
 
 type AppMode = 'director' | 'screen';
@@ -15,6 +16,14 @@ interface MediaFileMeta {
   mimeType: string;
   sizeBytes: number;
   uploadedAt: string;
+  videoCodec?: string;
+  pixFmt?: string;
+  audioCodec?: string;
+  width?: number;
+  height?: number;
+  duration?: number;
+  needsTranscode?: boolean;
+  compatStoredName?: string;
 }
 
 interface StandbyConfig {
@@ -71,6 +80,7 @@ const DATA_DIR = path.resolve(
   process.env.XINYITONG_DATA_DIR || path.join(process.cwd(), 'server-data')
 );
 const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
+const COMPAT_DIR = path.resolve(DATA_DIR, 'compat');
 
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 const ASSETS_FILE = path.join(DATA_DIR, 'assets.json');
@@ -85,12 +95,31 @@ const ALLOWED_MEDIA_EXTENSIONS = new Set([
   '.m4v',
   '.mkv',
   '.ogg',
+  '.ogv',
+  '.avi',
+  '.flv',
+  '.ts',
+  '.wmv',
   '.png',
   '.jpg',
   '.jpeg',
   '.webp',
   '.gif',
   '.bmp',
+]);
+
+const VIDEO_EXTENSIONS = new Set([
+  '.mp4',
+  '.webm',
+  '.mov',
+  '.m4v',
+  '.mkv',
+  '.ogg',
+  '.ogv',
+  '.avi',
+  '.flv',
+  '.ts',
+  '.wmv',
 ]);
 
 const DEFAULT_STANDBY: StandbyConfig = {
@@ -121,6 +150,7 @@ const DEFAULT_LIVE: LiveControlState = {
 function ensureDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  fs.mkdirSync(COMPAT_DIR, { recursive: true });
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -144,13 +174,21 @@ function sanitizeMediaId(raw: string): string | null {
   return raw;
 }
 
-function resolveSafeMediaPath(storedName: string): string | null {
+function resolveSafePathInDir(baseDir: string, storedName: string): string | null {
   const safeBase = path.basename(storedName);
-  const resolved = path.resolve(MEDIA_DIR, safeBase);
-  if (!resolved.startsWith(MEDIA_DIR + path.sep)) {
+  const resolved = path.resolve(baseDir, safeBase);
+  if (!resolved.startsWith(baseDir + path.sep)) {
     return null;
   }
   return resolved;
+}
+
+function resolveSafeMediaPath(storedName: string): string | null {
+  return resolveSafePathInDir(MEDIA_DIR, storedName);
+}
+
+function resolveSafeCompatPath(storedName: string): string | null {
+  return resolveSafePathInDir(COMPAT_DIR, storedName);
 }
 
 function inferExtension(fileName: string, mimeType: string): string {
@@ -159,6 +197,8 @@ function inferExtension(fileName: string, mimeType: string): string {
   if (mimeType.includes('mp4')) return '.mp4';
   if (mimeType.includes('webm')) return '.webm';
   if (mimeType.includes('quicktime')) return '.mov';
+  if (mimeType.includes('matroska')) return '.mkv';
+  if (mimeType.includes('x-msvideo')) return '.avi';
   if (mimeType.includes('png')) return '.png';
   if (mimeType.includes('jpeg') || mimeType.includes('jpg')) return '.jpg';
   if (mimeType.includes('webp')) return '.webp';
@@ -166,7 +206,72 @@ function inferExtension(fileName: string, mimeType: string): string {
   return '.bin';
 }
 
+function resolveMediaMime(storedName: string, recordedMime?: string): string {
+  const ext = path.extname(storedName || '').toLowerCase();
+  const byExt: Record<string, string> = {
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.webm': 'video/webm',
+    '.mkv': 'video/x-matroska',
+    '.ogg': 'video/ogg',
+    '.ogv': 'video/ogg',
+    '.avi': 'video/x-msvideo',
+    '.flv': 'video/x-flv',
+    '.ts': 'video/mp2t',
+    '.wmv': 'video/x-ms-wmv',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+  };
+  if (recordedMime && recordedMime !== 'application/octet-stream') {
+    return recordedMime;
+  }
+  return byExt[ext] || recordedMime || 'application/octet-stream';
+}
+
+function isVideoExtension(storedName: string, mimeType: string): boolean {
+  const ext = path.extname(storedName || '').toLowerCase();
+  return VIDEO_EXTENSIONS.has(ext) || mimeType.startsWith('video/');
+}
+
+let ffmpegAvailable = false;
+function checkFfmpeg(): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const proc = spawn('ffmpeg', ['-version'], { stdio: 'ignore' });
+      proc.on('error', () => resolve(false));
+      proc.on('close', (code) => resolve(code === 0));
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function runCommandNoShell(cmd: string, args: string[]): Promise<{ code: number; stdout: string }> {
+  return new Promise((resolve) => {
+    try {
+      const proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+      let stdout = '';
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      proc.on('error', () => resolve({ code: 1, stdout: '' }));
+      proc.on('close', (code) => resolve({ code: code ?? 1, stdout }));
+    } catch {
+      resolve({ code: 1, stdout: '' });
+    }
+  });
+}
+
 ensureDirs();
+void checkFfmpeg().then((ok) => {
+  ffmpegAvailable = ok;
+  console.log(`[新艺通服务端] ffmpeg transcode engine: ${ok ? 'ready' : 'unavailable'}`);
+});
 
 const store: ServerStore = {
   projects: readJsonSafe<unknown[]>(PROJECTS_FILE, []),
@@ -190,6 +295,189 @@ const store: ServerStore = {
 
 const clients = new Map<WebSocket, ClientConn>();
 let lastScreenReport: unknown = null;
+const probeJobs = new Map<string, Promise<MediaFileMeta | null>>();
+const compatJobs = new Map<string, Promise<string | null>>();
+
+function computeNeedsTranscode(meta: MediaFileMeta): boolean {
+  const ext = path.extname(meta.storedName || '').toLowerCase();
+  const isUniversalContainer = ext === '.mp4' || ext === '.m4v';
+  const isUniversalVideo =
+    meta.videoCodec === 'h264' &&
+    (meta.pixFmt === 'yuv420p' || meta.pixFmt === 'yuvj420p' || !meta.pixFmt);
+  const isUniversalAudio =
+    !meta.audioCodec || meta.audioCodec === 'aac' || meta.audioCodec === 'mp3';
+  return !(isUniversalContainer && isUniversalVideo && isUniversalAudio);
+}
+
+async function probeMediaMeta(mediaId: string): Promise<MediaFileMeta | null> {
+  const meta = store.mediaFiles[mediaId];
+  if (!meta) return null;
+  if (meta.videoCodec !== undefined || !ffmpegAvailable) return meta;
+  if (!isVideoExtension(meta.storedName, meta.mimeType)) return meta;
+
+  const existingJob = probeJobs.get(mediaId);
+  if (existingJob) return existingJob;
+
+  const job = (async () => {
+    const filePath = resolveSafeMediaPath(meta.storedName);
+    if (!filePath || !fs.existsSync(filePath)) return meta;
+
+    const { code, stdout } = await runCommandNoShell('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration:stream=codec_type,codec_name,pix_fmt,width,height',
+      '-of',
+      'json',
+      filePath,
+    ]);
+
+    if (code === 0 && stdout) {
+      try {
+        const parsed = JSON.parse(stdout) as {
+          format?: { duration?: string };
+          streams?: Array<{
+            codec_type?: string;
+            codec_name?: string;
+            pix_fmt?: string;
+            width?: number;
+            height?: number;
+          }>;
+        };
+        const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+        const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+        const dur = Number(parsed.format?.duration);
+
+        if (vStream) {
+          meta.videoCodec = vStream.codec_name || 'unknown';
+          meta.pixFmt = vStream.pix_fmt || undefined;
+          meta.width = vStream.width;
+          meta.height = vStream.height;
+        }
+        if (aStream) {
+          meta.audioCodec = aStream.codec_name || undefined;
+        }
+        if (Number.isFinite(dur) && dur > 0) {
+          meta.duration = Math.round(dur * 10) / 10;
+        }
+        meta.needsTranscode = computeNeedsTranscode(meta);
+        writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+      } catch {
+        // Ignore probe parse failures
+      }
+    }
+    return meta;
+  })().finally(() => {
+    probeJobs.delete(mediaId);
+  });
+
+  probeJobs.set(mediaId, job);
+  return job;
+}
+
+async function ensureCompatVideo(mediaId: string): Promise<string | null> {
+  const meta = await probeMediaMeta(mediaId);
+  if (!meta) return null;
+
+  const origPath = resolveSafeMediaPath(meta.storedName);
+  if (!origPath || !fs.existsSync(origPath)) return null;
+
+  if (meta.compatStoredName) {
+    const existingCompat = resolveSafeCompatPath(meta.compatStoredName);
+    if (existingCompat && fs.existsSync(existingCompat)) {
+      return existingCompat;
+    }
+  }
+
+  // If already universal H.264 yuv420p + AAC/MP3 in MP4, no transcode required
+  if (meta.videoCodec && meta.needsTranscode === false) {
+    return origPath;
+  }
+
+  if (!ffmpegAvailable) {
+    return origPath;
+  }
+
+  const existingJob = compatJobs.get(mediaId);
+  if (existingJob) return existingJob;
+
+  const job = (async () => {
+    const outName = `${mediaId}.mp4`;
+    const outPath = resolveSafeCompatPath(outName);
+    if (!outPath) return origPath;
+    const tmpPath = `${outPath}.tmp.mp4`;
+
+    const canCopyVideo =
+      meta.videoCodec === 'h264' &&
+      (meta.pixFmt === 'yuv420p' || meta.pixFmt === 'yuvj420p');
+
+    const args = canCopyVideo
+      ? [
+          '-y',
+          '-i',
+          origPath,
+          '-c:v',
+          'copy',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-ac',
+          '2',
+          '-movflags',
+          '+faststart',
+          tmpPath,
+        ]
+      : [
+          '-y',
+          '-i',
+          origPath,
+          '-vf',
+          'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '21',
+          '-pix_fmt',
+          'yuv420p',
+          '-profile:v',
+          'high',
+          '-level',
+          '4.1',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-ac',
+          '2',
+          '-movflags',
+          '+faststart',
+          tmpPath,
+        ];
+
+    const { code } = await runCommandNoShell('ffmpeg', args);
+    if (code === 0 && fs.existsSync(tmpPath)) {
+      fs.renameSync(tmpPath, outPath);
+      meta.compatStoredName = outName;
+      writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+      return outPath;
+    }
+
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup errors
+    }
+    return origPath;
+  })().finally(() => {
+    compatJobs.delete(mediaId);
+  });
+
+  compatJobs.set(mediaId, job);
+  return job;
+}
 
 function getPeerList() {
   return Array.from(clients.values()).map((c) => ({
@@ -429,23 +717,36 @@ async function startServer() {
 
     req.pipe(writeStream);
 
+    const resolvedMime = resolveMediaMime(storedName, mimeType);
+
     writeStream.on('finish', () => {
       if (aborted) return;
-      store.mediaFiles[mediaId] = {
+      const newMeta: MediaFileMeta = {
         mediaId,
         fileName,
         storedName,
-        mimeType,
+        mimeType: resolvedMime,
         sizeBytes: totalBytes,
         uploadedAt: new Date().toISOString(),
       };
+      store.mediaFiles[mediaId] = newMeta;
       writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
       res.json({
         ok: true,
         mediaId,
         sizeBytes: totalBytes,
+        mimeType: resolvedMime,
         url: `/api/media/file/${mediaId}`,
       });
+
+      // Background probe + pre-transcode incompatible video codecs to H.264/AAC MP4
+      if (isVideoExtension(storedName, resolvedMime)) {
+        void probeMediaMeta(mediaId).then((probed) => {
+          if (probed?.needsTranscode) {
+            void ensureCompatVideo(mediaId);
+          }
+        });
+      }
     });
 
     writeStream.on('error', () => {
@@ -455,27 +756,14 @@ async function startServer() {
     });
   });
 
-  // Stream Media File with Range Support (HEAD + GET)
-  const handleMediaServe = (req: Request, res: Response) => {
-    const mediaId = sanitizeMediaId(String(req.params.mediaId || ''));
-    if (!mediaId) {
-      res.status(400).json({ error: 'Invalid mediaId' });
-      return;
-    }
-    const meta = store.mediaFiles[mediaId];
-    if (!meta) {
-      res.status(404).json({ error: 'Media not found' });
-      return;
-    }
-    const filePath = resolveSafeMediaPath(meta.storedName);
-    if (!filePath || !fs.existsSync(filePath)) {
-      res.status(404).json({ error: 'Media file missing on disk' });
-      return;
-    }
-
+  const streamFileWithRange = (
+    req: Request,
+    res: Response,
+    filePath: string,
+    contentType: string
+  ) => {
     const stat = fs.statSync(filePath);
     const total = stat.size;
-    const contentType = meta.mimeType || 'application/octet-stream';
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', contentType);
@@ -508,8 +796,89 @@ async function startServer() {
     fs.createReadStream(filePath).pipe(res);
   };
 
+  // Probe media codec metadata
+  app.get('/api/media/info/:mediaId', async (req: Request, res: Response) => {
+    const mediaId = sanitizeMediaId(String(req.params.mediaId || ''));
+    if (!mediaId) {
+      res.status(400).json({ error: 'Invalid mediaId' });
+      return;
+    }
+    const meta = await probeMediaMeta(mediaId);
+    if (!meta) {
+      res.status(404).json({ error: 'Media not found' });
+      return;
+    }
+    const compatPath = meta.compatStoredName ? resolveSafeCompatPath(meta.compatStoredName) : null;
+    res.json({
+      ok: true,
+      mediaId,
+      fileName: meta.fileName,
+      mimeType: resolveMediaMime(meta.storedName, meta.mimeType),
+      sizeBytes: meta.sizeBytes,
+      duration: meta.duration,
+      videoCodec: meta.videoCodec,
+      pixFmt: meta.pixFmt,
+      audioCodec: meta.audioCodec,
+      width: meta.width,
+      height: meta.height,
+      needsTranscode: Boolean(meta.needsTranscode),
+      compatReady: Boolean(compatPath && fs.existsSync(compatPath)),
+      ffmpegAvailable,
+    });
+  });
+
+  // Stream Media File with Range Support (HEAD + GET)
+  const handleMediaServe = (req: Request, res: Response) => {
+    const mediaId = sanitizeMediaId(String(req.params.mediaId || ''));
+    if (!mediaId) {
+      res.status(400).json({ error: 'Invalid mediaId' });
+      return;
+    }
+    const meta = store.mediaFiles[mediaId];
+    if (!meta) {
+      res.status(404).json({ error: 'Media not found' });
+      return;
+    }
+    const filePath = resolveSafeMediaPath(meta.storedName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Media file missing on disk' });
+      return;
+    }
+
+    const contentType = resolveMediaMime(meta.storedName, meta.mimeType);
+    streamFileWithRange(req, res, filePath, contentType);
+  };
+
+  // Stream Universal H.264/AAC MP4 Compatible Media File (transcoding on demand if needed)
+  const handleCompatMediaServe = async (req: Request, res: Response) => {
+    const mediaId = sanitizeMediaId(String(req.params.mediaId || ''));
+    if (!mediaId) {
+      res.status(400).json({ error: 'Invalid mediaId' });
+      return;
+    }
+    const meta = store.mediaFiles[mediaId];
+    if (!meta) {
+      res.status(404).json({ error: 'Media not found' });
+      return;
+    }
+
+    const resolvedPath = await ensureCompatVideo(mediaId);
+    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+      res.status(404).json({ error: 'Media file missing on disk' });
+      return;
+    }
+
+    const isCompatMp4 = resolvedPath.startsWith(COMPAT_DIR + path.sep);
+    const contentType = isCompatMp4
+      ? 'video/mp4'
+      : resolveMediaMime(meta.storedName, meta.mimeType);
+    streamFileWithRange(req, res, resolvedPath, contentType);
+  };
+
   app.head('/api/media/file/:mediaId', handleMediaServe);
   app.get('/api/media/file/:mediaId', handleMediaServe);
+  app.head('/api/media/compat/:mediaId', handleCompatMediaServe);
+  app.get('/api/media/compat/:mediaId', handleCompatMediaServe);
 
   // JSON Body Routes for Projects, Assets, Standby, Live Control
   app.use('/api', express.json({ limit: '50mb' }));
@@ -569,6 +938,12 @@ async function startServer() {
       const filePath = resolveSafeMediaPath(meta.storedName);
       if (filePath && fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
+      }
+      if (meta.compatStoredName) {
+        const compatPath = resolveSafeCompatPath(meta.compatStoredName);
+        if (compatPath && fs.existsSync(compatPath)) {
+          fs.unlinkSync(compatPath);
+        }
       }
       delete store.mediaFiles[mediaId];
       writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);

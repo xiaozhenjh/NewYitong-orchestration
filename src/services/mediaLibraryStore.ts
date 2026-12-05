@@ -2,6 +2,7 @@ import { MediaAsset, createId } from '../types/program';
 import {
   createImageThumbnail,
   extractVideoMetadata,
+  inferMediaMime,
   saveMediaBlob,
 } from './mediaStore';
 
@@ -27,8 +28,9 @@ export function saveMediaLibrary(assets: MediaAsset[]): void {
 }
 
 export async function ingestFileToAsset(file: File): Promise<MediaAsset | null> {
-  const isVideo = file.type.startsWith('video/');
-  const isImage = file.type.startsWith('image/');
+  const inferredMime = inferMediaMime(file.name, file.type);
+  const isVideo = file.type.startsWith('video/') || inferredMime.startsWith('video/');
+  const isImage = file.type.startsWith('image/') || inferredMime.startsWith('image/');
   if (!isVideo && !isImage) return null;
 
   const mediaId = createId(isVideo ? 'vid' : 'img');
@@ -36,7 +38,9 @@ export async function ingestFileToAsset(file: File): Promise<MediaAsset | null> 
   const baseName = file.name.replace(/\.[^.]+$/, '') || file.name;
 
   if (isVideo) {
-    const { duration, thumbnailDataUrl } = await extractVideoMetadata(file);
+    const { duration, thumbnailDataUrl } = await extractVideoMetadata(
+      file.type ? file : file.slice(0, file.size, inferredMime)
+    );
     const rounded = Math.round(duration * 10) / 10;
     return {
       id: createId('ast'),
@@ -44,7 +48,7 @@ export async function ingestFileToAsset(file: File): Promise<MediaAsset | null> 
       type: 'video',
       mediaId,
       fileName: file.name,
-      mimeType: file.type || 'video/mp4',
+      mimeType: inferredMime,
       sizeBytes: file.size,
       thumbnailDataUrl,
       duration: rounded,
@@ -59,7 +63,7 @@ export async function ingestFileToAsset(file: File): Promise<MediaAsset | null> 
     type: 'image',
     mediaId,
     fileName: file.name,
-    mimeType: file.type || 'image/png',
+    mimeType: inferredMime,
     sizeBytes: file.size,
     thumbnailDataUrl,
     createdAt: new Date().toISOString(),
