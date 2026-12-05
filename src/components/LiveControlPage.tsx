@@ -1,0 +1,501 @@
+import {
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Globe,
+  MonitorOff,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sun,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  LiveControlState,
+  Project,
+  ScreenRuntimeReport,
+  StandbyConfig,
+  formatTimecode,
+  getProgramTypeLabel,
+} from '../types/program';
+import { ConnectionStatus } from '../services/syncClient';
+import { MediaStage } from './MediaStage';
+import { StandbyClockView } from './StandbyClockView';
+
+interface LiveControlPageProps {
+  project: Project;
+  liveState: LiveControlState;
+  standbyConfig: StandbyConfig;
+  screenReport: ScreenRuntimeReport | null;
+  connectionStatus: ConnectionStatus;
+  rttMs: number | null;
+  p2pReady: boolean;
+  screenCount: number;
+  mediaRefreshKey: number;
+  onSendLivePatch: (patch: Partial<LiveControlState>) => void;
+  onOpenStandbyModal: () => void;
+  onOpenConnectionModal: () => void;
+  onPushProjectSync: () => void;
+  onBackToStudio: () => void;
+}
+
+export function LiveControlPage({
+  project,
+  liveState,
+  standbyConfig,
+  screenReport,
+  connectionStatus,
+  rttMs,
+  p2pReady,
+  screenCount,
+  mediaRefreshKey,
+  onSendLivePatch,
+  onOpenStandbyModal,
+  onOpenConnectionModal,
+  onPushProjectSync,
+  onBackToStudio,
+}: LiveControlPageProps) {
+  const items = project.items;
+  const currentIdx =
+    items.length > 0 ? Math.max(0, Math.min(items.length - 1, liveState.cueIndex)) : 0;
+  const currentCue = items[currentIdx] || null;
+  const nextCue = currentIdx + 1 < items.length ? items[currentIdx + 1] : null;
+
+  const isStandby = liveState.status === 'standby' || !currentCue;
+  const isPlaying = liveState.status === 'playing';
+
+  const jumpToCue = (idx: number) => {
+    const target = items[idx];
+    if (!target) return;
+    onSendLivePatch({
+      projectId: project.id,
+      cueIndex: idx,
+      cueId: target.id,
+      status: 'playing',
+      blackout: false,
+      fallbackActive: false,
+    });
+  };
+
+  const handlePrev = () => {
+    if (currentIdx > 0) jumpToCue(currentIdx - 1);
+  };
+
+  const handleNext = () => {
+    if (currentIdx < items.length - 1) jumpToCue(currentIdx + 1);
+  };
+
+  const pgmCurrentSec = screenReport?.currentSec ?? 0;
+  const pgmDur = screenReport?.effectiveDuration ?? (currentCue?.duration || 0);
+  const pgmRemain = Math.max(0, pgmDur - pgmCurrentSec);
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#F1F5F9] dark:bg-[#111418]">
+      {/* Live Control Top Bar */}
+      <div className="h-12 px-4 bg-[#FFFFFF] dark:bg-[#181C22] border-b border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+            {project.name}
+          </span>
+          <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
+            大屏 {screenCount} 台
+          </span>
+          <button
+            type="button"
+            onClick={onOpenConnectionModal}
+            className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-mono-tabular flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Globe className="w-3 h-3" />
+            <span>
+              {connectionStatus === 'connected'
+                ? `${p2pReady ? '直连 ' : ''}${rttMs ?? 1}ms`
+                : '未连接'}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenStandbyModal}
+            className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>待机设置</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onPushProjectSync}
+            className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>同步方案</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onBackToStudio}
+            className="h-8 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>返回编排</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content: Monitors + Remote Deck + Cue List */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_320px] overflow-hidden">
+        <div className="flex flex-col min-h-0 overflow-y-auto p-4 space-y-4">
+          {/* Dual Monitors: PVW & PGM */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* PVW Monitor (Next Cue) */}
+            <div className="bg-[#FFFFFF] dark:bg-[#181C22] border border-[#E2E8F0] dark:border-[#2D3542] rounded-lg p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-semibold text-[#16A34A] shrink-0">预监</span>
+                  <span className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                    {nextCue ? `${String(currentIdx + 2).padStart(2, '0')} · ${nextCue.name}` : '已到末项'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={!nextCue}
+                  onClick={handleNext}
+                  className="h-7 px-2.5 rounded bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  切入此项
+                </button>
+              </div>
+              <div className="aspect-video bg-[#0A0C10] rounded border border-[#E2E8F0] dark:border-[#2D3542] overflow-hidden">
+                {nextCue ? (
+                  <MediaStage
+                    item={nextCue}
+                    defaults={project.defaults}
+                    isPlaying={false}
+                    previewMuted
+                    mediaRefreshKey={mediaRefreshKey}
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-xs text-[#64748B]">
+                    无下一项节目
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* PGM Monitor (Big Screen Output Mirror) */}
+            <div className="bg-[#FFFFFF] dark:bg-[#181C22] border border-[#E2E8F0] dark:border-[#2D3542] rounded-lg p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-semibold text-[#DC2626] shrink-0">实播</span>
+                  <span className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                    {isStandby
+                      ? '待机画面'
+                      : `${String(currentIdx + 1).padStart(2, '0')} · ${currentCue.name}`}
+                  </span>
+                </div>
+                <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] shrink-0">
+                  {isStandby ? '待机' : `剩余 ${formatTimecode(pgmRemain)}`}
+                </span>
+              </div>
+              <div className="aspect-video bg-[#0A0C10] rounded border border-[#E2E8F0] dark:border-[#2D3542] overflow-hidden">
+                {isStandby ? (
+                  <StandbyClockView config={standbyConfig} compact />
+                ) : (
+                  <MediaStage
+                    item={currentCue}
+                    defaults={project.defaults}
+                    isPlaying={isPlaying}
+                    forceFallback={liveState.fallbackActive}
+                    brightness={liveState.brightness}
+                    fitModeOverride={liveState.fitModeOverride}
+                    blackout={liveState.blackout}
+                    previewMuted
+                    mediaRefreshKey={mediaRefreshKey}
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Big Screen Preload Progress Bar if active */}
+          {screenReport && screenReport.preloadStatus === 'downloading' && (
+            <div className="bg-[#FFFFFF] dark:bg-[#181C22] border border-[#2563EB] rounded-lg p-3 flex items-center justify-between gap-4">
+              <span className="text-xs text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                大屏正在缓存素材：{screenReport.preloadCurrentFile || ''} ({screenReport.preloadReadyCount}/{screenReport.preloadTotalCount})
+              </span>
+              <span className="text-xs font-mono-tabular font-semibold text-[#2563EB] shrink-0">
+                {screenReport.preloadProgress}%
+              </span>
+            </div>
+          )}
+
+          {/* Remote Control Deck */}
+          <div className="bg-[#FFFFFF] dark:bg-[#181C22] border border-[#E2E8F0] dark:border-[#2D3542] rounded-lg p-4 space-y-4">
+            {/* Transport & Emergency Row */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={currentIdx <= 0}
+                  onClick={handlePrev}
+                  className="h-9 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                  <span>上一条</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!currentCue}
+                  onClick={() =>
+                    onSendLivePatch({
+                      projectId: project.id,
+                      cueIndex: currentIdx,
+                      cueId: currentCue?.id || null,
+                      status: isPlaying ? 'paused' : 'playing',
+                      blackout: false,
+                    })
+                  }
+                  className="h-9 px-4 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                  <span>{isPlaying ? '暂停' : '开始放映'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={currentIdx >= items.length - 1}
+                  onClick={handleNext}
+                  className="h-9 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <span>下一条</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={items.length === 0}
+                  onClick={() => jumpToCue(0)}
+                  className="h-9 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>回首项</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSendLivePatch({ blackout: !liveState.blackout })
+                  }
+                  className={`h-9 px-3 rounded-md border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                    liveState.blackout
+                      ? 'bg-[#DC2626] border-[#DC2626] text-white'
+                      : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+                  }`}
+                >
+                  <MonitorOff className="w-3.5 h-3.5" />
+                  <span>黑屏</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSendLivePatch({ fallbackActive: !liveState.fallbackActive })
+                  }
+                  className={`h-9 px-3 rounded-md border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                    liveState.fallbackActive
+                      ? 'bg-[#D97706] border-[#D97706] text-white'
+                      : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+                  }`}
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                  <span>备用画面</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSendLivePatch({
+                      status: 'standby',
+                      blackout: false,
+                      fallbackActive: false,
+                    })
+                  }
+                  className={`h-9 px-3 rounded-md border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                    isStandby
+                      ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                      : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>待机时钟</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Audio, Brightness & Fit Sliders */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-3 border-t border-[#E2E8F0] dark:border-[#2D3542]">
+              {/* Master Volume */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                    大屏音量
+                  </span>
+                  <span className="font-mono-tabular text-[#64748B] dark:text-[#94A3B8]">
+                    {liveState.muted ? '静音' : `${liveState.masterVolume}%`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSendLivePatch({ muted: !liveState.muted })}
+                    className="w-8 h-8 rounded border border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-center shrink-0 cursor-pointer"
+                    aria-label="静音切换"
+                  >
+                    {liveState.muted ? (
+                      <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={liveState.masterVolume}
+                    onChange={(e) =>
+                      onSendLivePatch({
+                        masterVolume: Number(e.target.value),
+                        muted: false,
+                      })
+                    }
+                    className="flex-1 accent-[#2563EB]"
+                  />
+                </div>
+              </div>
+
+              {/* Brightness */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                    画面亮度
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onSendLivePatch({ brightness: 100 })}
+                    className="font-mono-tabular text-[#2563EB] cursor-pointer"
+                    title="重置为100%"
+                  >
+                    {liveState.brightness}%
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Sun className="w-4 h-4 text-[#64748B] shrink-0" />
+                  <input
+                    type="range"
+                    min={20}
+                    max={150}
+                    value={liveState.brightness}
+                    onChange={(e) =>
+                      onSendLivePatch({ brightness: Number(e.target.value) })
+                    }
+                    className="flex-1 accent-[#2563EB]"
+                  />
+                </div>
+              </div>
+
+              {/* Fit Mode Override */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                    画幅比例
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'auto', label: '跟随节目' },
+                      { id: 'contain', label: '保持比例' },
+                      { id: 'cover', label: '全屏拉伸' },
+                    ] as { id: 'auto' | 'contain' | 'cover'; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onSendLivePatch({ fitModeOverride: opt.id })}
+                      className={`h-8 px-1.5 rounded border text-xs font-medium whitespace-nowrap cursor-pointer ${
+                        liveState.fitModeOverride === opt.id
+                          ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                          : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Column: Live Cue Switch List */}
+        <aside className="flex flex-col min-h-0 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#181C22]">
+          <div className="h-11 px-4 border-b border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-between shrink-0">
+            <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+              演出节目单
+            </span>
+            <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8]">
+              {items.length} 条
+            </span>
+          </div>
+          <div className="flex-1 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#2D3542]">
+            {items.map((it, idx) => {
+              const isCurrent = !isStandby && idx === currentIdx;
+              const isNext = idx === currentIdx + 1;
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  onClick={() => jumpToCue(idx)}
+                  className={`w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer ${
+                    isCurrent
+                      ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
+                      : 'hover:bg-[#F8FAFC] dark:hover:bg-[#1F252E]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`text-xs font-mono-tabular shrink-0 ${
+                        isCurrent
+                          ? 'text-[#DC2626] font-semibold'
+                          : isNext
+                            ? 'text-[#16A34A] font-semibold'
+                            : 'text-[#64748B]'
+                      }`}
+                    >
+                      {String(idx + 1).padStart(2, '0')}
+                    </span>
+                    <span className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                      {it.name}
+                    </span>
+                  </div>
+                  <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] shrink-0">
+                    {isCurrent ? '实播' : isNext ? '预监' : getProgramTypeLabel(it.type)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}

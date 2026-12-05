@@ -12,6 +12,15 @@ interface StoredMediaRecord {
 
 const urlCache = new Map<string, string>();
 let dbPromise: Promise<IDBDatabase> | null = null;
+let activeServerBaseUrl = '';
+
+export function setMediaServerBaseUrl(url: string): void {
+  activeServerBaseUrl = url.replace(/\/+$/, '');
+}
+
+export function getMediaServerBaseUrl(): string {
+  return activeServerBaseUrl;
+}
 
 function openMediaDatabase(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
@@ -79,13 +88,19 @@ export async function getMediaObjectUrl(id?: string): Promise<string | null> {
 
   try {
     const record = await getMediaRecord(id);
-    if (!record || !record.blob) return null;
-    const objectUrl = URL.createObjectURL(record.blob);
-    urlCache.set(id, objectUrl);
-    return objectUrl;
+    if (record && record.blob) {
+      const objectUrl = URL.createObjectURL(record.blob);
+      urlCache.set(id, objectUrl);
+      return objectUrl;
+    }
   } catch {
-    return null;
+    // Ignore IDB errors and fall back to remote server stream
   }
+
+  if (activeServerBaseUrl) {
+    return `${activeServerBaseUrl}/api/media/file/${encodeURIComponent(id)}`;
+  }
+  return null;
 }
 
 export async function hasMediaBlob(id?: string): Promise<boolean> {

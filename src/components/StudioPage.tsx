@@ -41,6 +41,7 @@ import { ingestFileToAsset } from '../services/mediaLibraryStore';
 import { MediaStage } from './MediaStage';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { saveMediaBlob } from '../services/mediaStore';
+import { syncClient } from '../services/syncClient';
 
 export interface StudioHandle {
   triggerAddVideo: (insertAtIndex?: number) => void;
@@ -641,6 +642,12 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     if (!selectedItem) return;
     const fbId = createId('fb');
     await saveMediaBlob(fbId, file, file.name);
+    void syncClient.syncRawMediaToServerAndPeers(
+      fbId,
+      file.name,
+      file.type || 'application/octet-stream',
+      file
+    );
     updateSelectedItem({
       fallbackMediaId: fbId,
       fallbackMediaName: file.name,

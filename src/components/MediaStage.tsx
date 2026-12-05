@@ -24,6 +24,13 @@ interface MediaStageProps {
   forceFallback?: boolean;
   transitionTrigger?: number;
   seekRequest?: { time: number; seq: number; layerId?: string } | null;
+  masterVolume?: number;
+  masterMuted?: boolean;
+  brightness?: number;
+  fitModeOverride?: 'auto' | 'contain' | 'cover';
+  blackout?: boolean;
+  previewMuted?: boolean;
+  mediaRefreshKey?: number;
   onTimeUpdate?: (currentTime: number, effectiveDuration: number) => void;
   onEnded?: () => void;
   onErrorFallback?: (reason: string) => void;
@@ -41,6 +48,10 @@ interface LayerRendererProps {
   layer: ProgramLayer;
   isPlaying: boolean;
   isPrimaryTimeDriver: boolean;
+  masterVolume: number;
+  masterMuted: boolean;
+  fitModeOverride: 'auto' | 'contain' | 'cover';
+  mediaRefreshKey: number;
   seekRequest?: { time: number; seq: number; layerId?: string } | null;
   onTimeUpdate?: (currentTime: number, effectiveDuration: number) => void;
   onPrimaryEnded?: () => void;
@@ -51,6 +62,10 @@ function LayerContent({
   layer,
   isPlaying,
   isPrimaryTimeDriver,
+  masterVolume,
+  masterMuted,
+  fitModeOverride,
+  mediaRefreshKey,
   seekRequest,
   onTimeUpdate,
   onPrimaryEnded,
@@ -78,20 +93,21 @@ function LayerContent({
     return () => {
       cancelled = true;
     };
-  }, [layer.id, layer.mediaId, layer.type]);
+  }, [layer.id, layer.mediaId, layer.type, mediaRefreshKey]);
 
   useEffect(() => {
     const v = videoRef.current;
     if (!v || layer.type !== 'video') return;
-    v.volume = Math.max(0, Math.min(1, layer.volume / 100));
-    v.muted = layer.muted;
+    const effectiveVol = (layer.volume / 100) * (masterVolume / 100);
+    v.volume = Math.max(0, Math.min(1, effectiveVol));
+    v.muted = layer.muted || masterMuted;
 
     if (isPlaying) {
       v.play().catch(() => {});
     } else {
       v.pause();
     }
-  }, [isPlaying, layer.id, layer.volume, layer.muted, url]);
+  }, [isPlaying, layer.id, layer.volume, layer.muted, masterVolume, masterMuted, url]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -108,7 +124,8 @@ function LayerContent({
     v.currentTime = Math.max(minT, Math.min(maxT, seekRequest.time));
   }, [seekRequest?.seq]);
 
-  const objectFitClass = layer.fitMode === 'cover' ? 'object-cover' : 'object-contain';
+  const resolvedFit = fitModeOverride === 'auto' ? layer.fitMode : fitModeOverride;
+  const objectFitClass = resolvedFit === 'cover' ? 'object-cover' : 'object-contain';
 
   if (layer.type === 'color') {
     return <div className="w-full h-full" style={{ backgroundColor: layer.color }} />;
@@ -207,6 +224,13 @@ export function MediaStage({
   forceFallback = false,
   transitionTrigger = 0,
   seekRequest,
+  masterVolume = 100,
+  masterMuted = false,
+  brightness = 100,
+  fitModeOverride = 'auto',
+  blackout = false,
+  previewMuted = false,
+  mediaRefreshKey = 0,
   onTimeUpdate,
   onEnded,
   onErrorFallback,
@@ -471,7 +495,10 @@ export function MediaStage({
     <div
       ref={stageRef}
       className="relative w-full h-full overflow-hidden select-none"
-      style={{ backgroundColor: stageBg }}
+      style={{
+        backgroundColor: blackout ? '#000000' : stageBg,
+        filter: !blackout && brightness !== 100 ? `brightness(${brightness}%)` : undefined,
+      }}
       onDragOver={(e) => {
         if (editable) {
           e.preventDefault();
@@ -604,6 +631,10 @@ export function MediaStage({
                       layer={layer}
                       isPlaying={isPlaying}
                       isPrimaryTimeDriver={primaryVideoLayer?.id === layer.id}
+                      masterVolume={masterVolume}
+                      masterMuted={masterMuted || previewMuted || blackout}
+                      fitModeOverride={fitModeOverride}
+                      mediaRefreshKey={mediaRefreshKey}
                       seekRequest={seekRequest}
                       onTimeUpdate={onTimeUpdate}
                       onPrimaryEnded={onEnded}
@@ -622,6 +653,10 @@ export function MediaStage({
           )}
         </motion.div>
       </AnimatePresence>
+
+      {blackout && (
+        <div className="absolute inset-0 bg-[#000000] z-40 pointer-events-none" />
+      )}
 
       {/* Snap Alignment Guides */}
       {editable && snapGuides.x !== null && (

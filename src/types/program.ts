@@ -8,12 +8,93 @@ export type ProjectSnapshotTag = 'draft' | 'rehearsal' | 'live';
 
 export type MediaAssetType = 'video' | 'image';
 
+export type AppMode = 'director' | 'screen';
+
+export type StandbyClockStyle = 'modern' | 'minimal' | 'dual';
+
+export interface StandbyConfig {
+  bgColor: string;
+  textColor: string;
+  clockStyle: StandbyClockStyle;
+  showSeconds: boolean;
+  showDate: boolean;
+  promptText: string;
+}
+
+export interface LiveControlState {
+  status: 'standby' | 'playing' | 'paused';
+  projectId: string | null;
+  cueIndex: number;
+  cueId: string | null;
+  masterVolume: number;
+  muted: boolean;
+  brightness: number; // 20 - 150 (%)
+  fitModeOverride: 'auto' | 'contain' | 'cover';
+  blackout: boolean;
+  fallbackActive: boolean;
+  seekTime?: number;
+  seekSeq?: number;
+  updatedBy: AppMode;
+  updatedAt: string;
+  revision: number;
+}
+
+export interface ScreenRuntimeReport {
+  clientId: string;
+  projectId: string | null;
+  cueIndex: number;
+  cueId: string | null;
+  status: 'standby' | 'playing' | 'paused';
+  currentSec: number;
+  effectiveDuration: number;
+  preloadStatus: 'idle' | 'downloading' | 'ready' | 'error';
+  preloadProgress: number;
+  preloadReadyCount: number;
+  preloadTotalCount: number;
+  preloadCurrentFile?: string;
+  updatedAt: string;
+}
+
+export interface PeerInfo {
+  clientId: string;
+  mode: AppMode;
+  label: string;
+  connectedAt: string;
+}
+
+export const DEFAULT_STANDBY_CONFIG: StandbyConfig = {
+  bgColor: '#0B0E14',
+  textColor: '#F8FAFC',
+  clockStyle: 'modern',
+  showSeconds: true,
+  showDate: true,
+  promptText: '等待演播开始',
+};
+
+export const DEFAULT_LIVE_CONTROL_STATE: LiveControlState = {
+  status: 'standby',
+  projectId: null,
+  cueIndex: 0,
+  cueId: null,
+  masterVolume: 85,
+  muted: false,
+  brightness: 100,
+  fitModeOverride: 'auto',
+  blackout: false,
+  fallbackActive: false,
+  updatedBy: 'director',
+  updatedAt: new Date(0).toISOString(),
+  revision: 0,
+};
+
 export interface MediaAsset {
   id: string;
   name: string;
   type: MediaAssetType;
   mediaId: string;
   fileName: string;
+  mimeType?: string;
+  sizeBytes?: number;
   thumbnailDataUrl?: string;
   duration?: number;
   width?: number;

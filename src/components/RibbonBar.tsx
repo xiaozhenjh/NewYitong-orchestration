@@ -4,15 +4,19 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   FilePlus,
   FileUp,
   Film,
   FolderOpen,
+  Globe,
   Image as ImageIcon,
   Layers,
+  Monitor,
   Moon,
   Play,
+  Radio,
   Redo2,
   Save,
   ShieldAlert,
@@ -28,6 +32,7 @@ import {
   TransitionType,
 } from '../types/program';
 import { ThemeMode } from '../services/projectStore';
+import { ConnectionStatus } from '../services/syncClient';
 
 export type RibbonTab = 'home' | 'insert' | 'transition' | 'show';
 
@@ -73,6 +78,15 @@ interface RibbonBarProps {
   onToggleFallbackTest: () => void;
   onStartRehearsalFromStart: () => void;
   onStartRehearsalFromCurrent: () => void;
+  // Sync, Dual-Mode & Live Screen controls
+  connectionStatus: ConnectionStatus;
+  rttMs: number | null;
+  screenCount: number;
+  onOpenConnectionModal: () => void;
+  onSwitchToScreenMode: () => void;
+  onOpenStandbyModal: () => void;
+  onStartLiveBroadcast: () => void;
+  onPushScreenStandby: () => void;
 }
 
 export function RibbonBar({
@@ -115,6 +129,14 @@ export function RibbonBar({
   onToggleFallbackTest,
   onStartRehearsalFromStart,
   onStartRehearsalFromCurrent,
+  connectionStatus,
+  rttMs,
+  screenCount,
+  onOpenConnectionModal,
+  onSwitchToScreenMode,
+  onOpenStandbyModal,
+  onStartLiveBroadcast,
+  onPushScreenStandby,
 }: RibbonBarProps) {
   const [activeTab, setActiveTab] = useState<RibbonTab>('home');
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
@@ -354,17 +376,43 @@ export function RibbonBar({
           )}
         </div>
 
-        {/* Right: Rehearsal Launch & Theme Switch */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Right: Connection, Mode Switch, Live Broadcast & Theme */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenConnectionModal}
+            title="服务器连接设置"
+            className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span className="font-mono-tabular">
+              {connectionStatus === 'connected'
+                ? `${rttMs ?? 1}ms`
+                : connectionStatus === 'connecting'
+                  ? '连接中'
+                  : '未连接'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onSwitchToScreenMode}
+            title="切换至大屏幕播放模式"
+            className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Monitor className="w-3.5 h-3.5" />
+            <span>大屏幕</span>
+          </button>
+
           {activeProjectName && (
             <button
               type="button"
               disabled={itemCount === 0}
-              onClick={onStartRehearsalFromStart}
+              onClick={onStartLiveBroadcast}
               className="h-7 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Play className="w-3 h-3" />
-              <span>排练放映</span>
+              <Radio className="w-3.5 h-3.5" />
+              <span>开始放映</span>
             </button>
           )}
 
@@ -638,11 +686,42 @@ export function RibbonBar({
                 <button
                   type="button"
                   disabled={itemCount === 0}
-                  onClick={onStartRehearsalFromStart}
+                  onClick={onStartLiveBroadcast}
                   className="h-7 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
+                  <Radio className="w-3.5 h-3.5" />
+                  <span>开始放映</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onPushScreenStandby}
+                  className="h-7 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>大屏待机</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenStandbyModal}
+                  className="h-7 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>待机配置...</span>
+                </button>
+                <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
+                  大屏 {screenCount} 台
+                </span>
+
+                <div className="h-5 w-px bg-[#E2E8F0] dark:bg-[#2D3542] shrink-0" />
+
+                <button
+                  type="button"
+                  disabled={itemCount === 0}
+                  onClick={onStartRehearsalFromStart}
+                  className="h-7 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
                   <Play className="w-3.5 h-3.5" />
-                  <span>从头排练</span>
+                  <span>本地排练</span>
                 </button>
                 <button
                   type="button"
@@ -651,11 +730,8 @@ export function RibbonBar({
                   className="h-7 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>从当前项排练</span>
+                  <span>从当前排练</span>
                 </button>
-
-                <div className="h-5 w-px bg-[#E2E8F0] dark:bg-[#2D3542] shrink-0" />
-
                 <button
                   type="button"
                   disabled={!hasSelection}

@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AppMode,
+  DEFAULT_LIVE_CONTROL_STATE,
+  DEFAULT_STANDBY_CONFIG,
   GlobalDefaults,
+  LiveControlState,
   MediaAsset,
+  PeerInfo,
   ProgramItem,
   ProgramLayer,
   Project,
   ProjectSnapshotTag,
+  ScreenRuntimeReport,
+  StandbyConfig,
   TransitionType,
   createId,
   createLayerFromAsset,
@@ -29,17 +36,43 @@ import {
   loadMediaLibrary,
   saveMediaLibrary,
 } from './services/mediaLibraryStore';
+import {
+  loadSavedServerUrl,
+  resolveStartupParams,
+  saveServerUrl,
+} from './services/startupConfig';
+import {
+  ConnectionStatus,
+  deleteMediaFromServer,
+  syncClient,
+} from './services/syncClient';
 import { RibbonBar } from './components/RibbonBar';
 import { ProjectsPage } from './components/ProjectsPage';
 import { StudioHandle, StudioPage } from './components/StudioPage';
 import { ImportPage } from './components/ImportPage';
 import { RehearsalPage } from './components/RehearsalPage';
 import { DefaultsPage } from './components/DefaultsPage';
+import { LiveControlPage } from './components/LiveControlPage';
+import { ScreenPage } from './components/ScreenPage';
+import { ConnectionModal } from './components/ConnectionModal';
+import { StandbyConfigModal } from './components/StandbyConfigModal';
 import { Modal } from './components/Modal';
 import { NewProjectModal } from './components/NewProjectModal';
 import { BatchEditModal } from './components/BatchEditModal';
 import { MediaLibraryModal } from './components/MediaLibraryModal';
 import { AssetPickerDrawer } from './components/AssetPickerDrawer';
+
+const STANDBY_STORAGE_KEY = 'xinyitong_standby_v1';
+
+function loadSavedStandby(): StandbyConfig {
+  try {
+    const raw = localStorage.getItem(STANDBY_STORAGE_KEY);
+    if (!raw) return DEFAULT_STANDBY_CONFIG;
+    return { ...DEFAULT_STANDBY_CONFIG, ...(JSON.parse(raw) as Partial<StandbyConfig>) };
+  } catch {
+    return DEFAULT_STANDBY_CONFIG;
+  }
+}
 
 const MAX_UNDO_STEPS = 20;
 
@@ -55,8 +88,22 @@ export default function App() {
     return loaded.some((p) => p.id === lastId) ? lastId : null;
   });
 
+  // Dual-Mode (Director vs Big Screen) & Sync State
+  const [appMode, setAppMode] = useState<AppMode>('director');
+  const [serverUrl, setServerUrl] = useState<string>(() => loadSavedServerUrl());
+  const [startupResolved, setStartupResolved] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
+  const [rttMs, setRttMs] = useState<number | null>(null);
+  const [p2pReady, setP2pReady] = useState(false);
+  const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [standbyConfig, setStandbyConfig] = useState<StandbyConfig>(() => loadSavedStandby());
+  const [liveState, setLiveState] = useState<LiveControlState>(DEFAULT_LIVE_CONTROL_STATE);
+  const [screenReport, setScreenReport] = useState<ScreenRuntimeReport | null>(null);
+  const [mediaRefreshKey, setMediaRefreshKey] = useState(0);
+  const [burstNotice, setBurstNotice] = useState<string | null>(null);
+
   // Start on Projects screen when no project is active
-  const [viewMode, setViewMode] = useState<'projects' | 'studio' | 'rehearsal'>('projects');
+  const [viewMode, setViewMode] = useState<'projects' | 'studio' | 'rehearsal' | 'live'>('projects');
   const [rehearsalStartIndex, setRehearsalStartIndex] = useState(0);
 
   // Studio selection & multi-select state
@@ -75,6 +122,8 @@ export default function App() {
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [assetPickerMode, setAssetPickerMode] = useState<'add_layers' | 'create_cue'>('add_layers');
   const [assetPickerInsertIndex, setAssetPickerInsertIndex] = useState<number | undefined>(undefined);
+  const [connectionModalOpen, setConnectionModalOpen] = useState(false);
+  const [standbyModalOpen, setStandbyModalOpen] = useState(false);
 
   // 20-step undo / redo stacks
   const [undoStack, setUndoStack] = useState<ProgramItem[][]>([]);
@@ -85,6 +134,12 @@ export default function App() {
 
   const studioRef = useRef<StudioHandle>(null);
   const configFileInputRef = useRef<HTMLInputElement>(null);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const mediaAssetsRef = useRef(mediaAssets);
+  mediaAssetsRef.current = mediaAssets;
+  const appModeRef = useRef(appMode);
+  appModeRef.current = appMode;
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
 
@@ -102,8 +157,114 @@ export default function App() {
   }, [mediaAssets]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(STANDBY_STORAGE_KEY, JSON.stringify(standbyConfig));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [standbyConfig]);
+
+  useEffect(() => {
     saveLastActiveProjectId(activeProjectId);
   }, [activeProjectId]);
+
+  // Resolve URL & Tauri Desktop CLI launch parameters
+  useEffect(() => {
+    let active = true;
+    resolveStartupParams().then((params) => {
+      if (!active) return;
+      if (params.explicitMode) {
+        setAppMode(params.mode);
+      }
+      if (params.serverUrl) {
+        setServerUrl(params.serverUrl);
+        saveServerUrl(params.serverUrl);
+      }
+      if (params.projectId) {
+        setActiveProjectId(params.projectId);
+        if (params.mode === 'screen') {
+          setLiveState((prev) => ({ ...prev, projectId: params.projectId }));
+        }
+      }
+      setStartupResolved(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Wire WebSocket + WebRTC sync client
+  useEffect(() => {
+    syncClient.setCallbacks({
+      onStatusChange: (status, rtt, p2p) => {
+        setConnectionStatus(status);
+        setRttMs(rtt);
+        setP2pReady(p2p);
+      },
+      onInitState: (payload) => {
+        setPeers(payload.peers);
+        if (payload.standbyConfig) {
+          setStandbyConfig(payload.standbyConfig);
+        }
+        if (payload.liveState) {
+          setLiveState(payload.liveState);
+        }
+        if (payload.lastScreenReport) {
+          setScreenReport(payload.lastScreenReport);
+        }
+        // Reconcile projects & assets
+        if (payload.projects.length > 0) {
+          setProjects(payload.projects);
+        } else if (appModeRef.current === 'director' && projectsRef.current.length > 0) {
+          syncClient.pushProjects(projectsRef.current);
+        }
+
+        if (payload.assets.length > 0) {
+          setMediaAssets(payload.assets);
+        } else if (appModeRef.current === 'director' && mediaAssetsRef.current.length > 0) {
+          syncClient.pushAssets(mediaAssetsRef.current);
+          mediaAssetsRef.current.forEach((a) => {
+            void syncClient.syncMediaAssetToServerAndPeers(a);
+          });
+        }
+      },
+      onProjectsSync: (nextProjects) => {
+        setProjects(nextProjects);
+      },
+      onAssetsSync: (nextAssets) => {
+        setMediaAssets(nextAssets);
+      },
+      onStandbySync: (nextStandby) => {
+        setStandbyConfig(nextStandby);
+      },
+      onLiveSync: (nextLive) => {
+        setLiveState((prev) => (nextLive.revision >= prev.revision ? nextLive : prev));
+      },
+      onPeersUpdate: (nextPeers) => {
+        setPeers(nextPeers);
+      },
+      onScreenTelemetry: (report) => {
+        setScreenReport(report);
+      },
+      onBurstMediaReceived: (_mediaId, fileName) => {
+        setMediaRefreshKey((k) => k + 1);
+        const msg = `新素材已就绪: ${fileName}`;
+        setBurstNotice(msg);
+        window.setTimeout(() => {
+          setBurstNotice((curr) => (curr === msg ? null : curr));
+        }, 3500);
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!startupResolved) return;
+    if (serverUrl) {
+      syncClient.connect(serverUrl, appMode);
+    } else {
+      syncClient.disconnect();
+    }
+  }, [startupResolved, serverUrl, appMode]);
 
   useEffect(() => {
     if (!activeProject || activeProject.items.length === 0) {
@@ -119,7 +280,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (activeProject) {
+        if (activeProject && appMode === 'director') {
           handleQuickSave();
         }
       }
@@ -135,9 +296,28 @@ export default function App() {
     }, 2600);
   };
 
+  const setProjectsAndSync = (updater: (prev: Project[]) => Project[]) => {
+    setProjects((prev) => {
+      const next = updater(prev);
+      syncClient.pushProjects(next);
+      return next;
+    });
+  };
+
+  const setAssetsAndSync = (updater: (prev: MediaAsset[]) => MediaAsset[]) => {
+    setMediaAssets((prev) => {
+      const next = updater(prev);
+      syncClient.pushAssets(next);
+      return next;
+    });
+  };
+
   const registerAssets = (newAssets: MediaAsset[]) => {
     if (newAssets.length === 0) return;
-    setMediaAssets((prev) => [...newAssets, ...prev]);
+    setAssetsAndSync((prev) => [...newAssets, ...prev]);
+    newAssets.forEach((asset) => {
+      void syncClient.syncMediaAssetToServerAndPeers(asset);
+    });
   };
 
   const handleUploadToLibrary = async (files: FileList) => {
@@ -148,16 +328,20 @@ export default function App() {
     }
     if (added.length > 0) {
       registerAssets(added);
-      showToast(`已入库 ${added.length} 项素材`);
+      showToast(`已入库并同步 ${added.length} 项素材`);
     }
   };
 
   const handleRenameAsset = (id: string, name: string) => {
-    setMediaAssets((prev) => prev.map((a) => (a.id === id ? { ...a, name } : a)));
+    setAssetsAndSync((prev) => prev.map((a) => (a.id === id ? { ...a, name } : a)));
   };
 
   const handleDeleteAsset = (id: string) => {
-    setMediaAssets((prev) => prev.filter((a) => a.id !== id));
+    const target = mediaAssets.find((a) => a.id === id);
+    setAssetsAndSync((prev) => prev.filter((a) => a.id !== id));
+    if (target?.mediaId && serverUrl) {
+      void deleteMediaFromServer(serverUrl, target.mediaId);
+    }
     showToast('已从素材库移除');
   };
 
@@ -179,7 +363,7 @@ export default function App() {
     tag: ProjectSnapshotTag
   ) => {
     const created = createBlankProject(name, notes, tag);
-    setProjects((prev) => [created, ...prev]);
+    setProjectsAndSync((prev) => [created, ...prev]);
     setActiveProjectId(created.id);
     setUndoStack([]);
     setRedoStack([]);
@@ -193,18 +377,18 @@ export default function App() {
   const handleSaveSnapshot = (project: Project, tag: ProjectSnapshotTag) => {
     const suffix = tag === 'rehearsal' ? '彩排版' : '正式版';
     const snapshot = cloneProject(project, `${project.name} - ${suffix}`, tag);
-    setProjects((prev) => [snapshot, ...prev]);
+    setProjectsAndSync((prev) => [snapshot, ...prev]);
     showToast(`已另存 ${snapshot.name}`);
   };
 
   const handleDuplicateProject = (project: Project) => {
     const copy = cloneProject(project, `${project.name} 副本`);
-    setProjects((prev) => [copy, ...prev]);
+    setProjectsAndSync((prev) => [copy, ...prev]);
     showToast(`已复制 ${copy.name}`);
   };
 
   const handleDeleteProject = (id: string) => {
-    setProjects((prev) => prev.filter((p) => p.id !== id));
+    setProjectsAndSync((prev) => prev.filter((p) => p.id !== id));
     if (activeProjectId === id) {
       setActiveProjectId(null);
       setUndoStack([]);
@@ -218,7 +402,7 @@ export default function App() {
   const handleImportProjectFile = async (file: File) => {
     try {
       const imported = await importProjectConfig(file);
-      setProjects((prev) => [imported, ...prev]);
+      setProjectsAndSync((prev) => [imported, ...prev]);
       setActiveProjectId(imported.id);
       setUndoStack([]);
       setRedoStack([]);
@@ -238,7 +422,7 @@ export default function App() {
     const validIds = new Set(nextItems.map((it) => it.id));
     setCheckedIds((prev) => prev.filter((id) => validIds.has(id)));
     const now = new Date().toISOString();
-    setProjects((prev) =>
+    setProjectsAndSync((prev) =>
       prev.map((p) =>
         p.id === activeProject.id ? { ...p, items: nextItems, updatedAt: now } : p
       )
@@ -251,7 +435,7 @@ export default function App() {
     setUndoStack((prev) => prev.slice(0, -1));
     setRedoStack((prev) => [...prev.slice(-(MAX_UNDO_STEPS - 1)), activeProject.items]);
     const now = new Date().toISOString();
-    setProjects((prev) =>
+    setProjectsAndSync((prev) =>
       prev.map((p) =>
         p.id === activeProject.id ? { ...p, items: previousItems, updatedAt: now } : p
       )
@@ -264,7 +448,7 @@ export default function App() {
     setRedoStack((prev) => prev.slice(0, -1));
     setUndoStack((prev) => [...prev.slice(-(MAX_UNDO_STEPS - 1)), activeProject.items]);
     const now = new Date().toISOString();
-    setProjects((prev) =>
+    setProjectsAndSync((prev) =>
       prev.map((p) =>
         p.id === activeProject.id ? { ...p, items: nextItems, updatedAt: now } : p
       )
@@ -274,7 +458,7 @@ export default function App() {
   const handleUpdateDefaults = (nextDefaults: GlobalDefaults) => {
     if (!activeProject) return;
     const now = new Date().toISOString();
-    setProjects((prev) =>
+    setProjectsAndSync((prev) =>
       prev.map((p) =>
         p.id === activeProject.id
           ? { ...p, defaults: nextDefaults, updatedAt: now }
@@ -301,10 +485,10 @@ export default function App() {
   const handleQuickSave = () => {
     if (!activeProject) return;
     const now = new Date().toISOString();
-    setProjects((prev) =>
+    setProjectsAndSync((prev) =>
       prev.map((p) => (p.id === activeProject.id ? { ...p, updatedAt: now } : p))
     );
-    showToast('已保存');
+    showToast('已保存并同步');
   };
 
   const handleImportItemsFromModal = (newItems: ProgramItem[], summaryText: string) => {
@@ -539,8 +723,99 @@ export default function App() {
     ? activeProject.items.findIndex((it) => it.id === selectedId)
     : -1;
 
+  const handleSendLivePatch = (patch: Partial<LiveControlState>, sourceMode?: AppMode) => {
+    const modeUsed = sourceMode || appMode;
+    setLiveState((prev) => {
+      const next: LiveControlState = {
+        ...prev,
+        ...patch,
+        updatedBy: modeUsed,
+        updatedAt: new Date().toISOString(),
+        revision: prev.revision + 1,
+      };
+      syncClient.sendLiveCommand(patch, next);
+      return next;
+    });
+  };
+
+  const handleStartLiveBroadcast = () => {
+    if (!activeProject || activeProject.items.length === 0) return;
+    syncClient.pushProjects(projects);
+    const startIdx = Math.max(0, selectedIndex);
+    const startItem = activeProject.items[startIdx] || activeProject.items[0];
+    handleSendLivePatch(
+      {
+        status: 'playing',
+        projectId: activeProject.id,
+        cueIndex: startIdx,
+        cueId: startItem?.id || null,
+        blackout: false,
+        fallbackActive: false,
+      },
+      'director'
+    );
+    setViewMode('live');
+  };
+
+  const handleUpdateStandbyConfig = (next: StandbyConfig) => {
+    setStandbyConfig(next);
+    syncClient.pushStandbyConfig(next);
+  };
+
+  const handleSwitchMode = (nextMode: AppMode) => {
+    setAppMode(nextMode);
+    syncClient.switchMode(nextMode);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('mode', nextMode);
+      window.history.replaceState({}, '', url.toString());
+    }
+  };
+
+  const screenCount = peers.filter((p) => p.mode === 'screen').length;
+
+  if (appMode === 'screen') {
+    return (
+      <>
+        <ScreenPage
+          clientId={syncClient.getClientId()}
+          projects={projects}
+          assets={mediaAssets}
+          standbyConfig={standbyConfig}
+          liveState={liveState}
+          serverUrl={serverUrl}
+          connectionStatus={connectionStatus}
+          rttMs={rttMs}
+          mediaRefreshKey={mediaRefreshKey}
+          burstNotice={burstNotice}
+          onSendLivePatch={(patch) => handleSendLivePatch(patch, 'screen')}
+          onReportRuntime={(report) => syncClient.sendScreenReport(report)}
+          onSwitchToDirector={() => handleSwitchMode('director')}
+          onOpenConnectionModal={() => setConnectionModalOpen(true)}
+        />
+
+        <ConnectionModal
+          open={connectionModalOpen}
+          serverUrl={serverUrl}
+          connectionStatus={connectionStatus}
+          rttMs={rttMs}
+          p2pReady={p2pReady}
+          peers={peers}
+          currentMode={appMode}
+          onClose={() => setConnectionModalOpen(false)}
+          onSaveServerUrl={(nextUrl) => {
+            setServerUrl(nextUrl);
+            saveServerUrl(nextUrl);
+          }}
+          onSwitchMode={handleSwitchMode}
+        />
+      </>
+    );
+  }
+
   const isStudioVisible = Boolean(activeProject && viewMode === 'studio');
   const isRehearsalVisible = Boolean(activeProject && viewMode === 'rehearsal');
+  const isLiveVisible = Boolean(activeProject && viewMode === 'live');
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F8FAFC] text-[#0F172A] dark:bg-[#111418] dark:text-[#F3F4F6]">
@@ -556,7 +831,7 @@ export default function App() {
         }}
       />
 
-      {!isRehearsalVisible && (
+      {!isRehearsalVisible && !isLiveVisible && (
         <RibbonBar
           activeProjectName={isStudioVisible && activeProject ? activeProject.name : null}
           theme={theme}
@@ -624,10 +899,41 @@ export default function App() {
             setRehearsalStartIndex(Math.max(0, selectedIndex));
             setViewMode('rehearsal');
           }}
+          connectionStatus={connectionStatus}
+          rttMs={rttMs}
+          screenCount={screenCount}
+          onOpenConnectionModal={() => setConnectionModalOpen(true)}
+          onSwitchToScreenMode={() => handleSwitchMode('screen')}
+          onOpenStandbyModal={() => setStandbyModalOpen(true)}
+          onStartLiveBroadcast={handleStartLiveBroadcast}
+          onPushScreenStandby={() => {
+            handleSendLivePatch({ status: 'standby', blackout: false }, 'director');
+            showToast('大屏幕已切换待机画面');
+          }}
         />
       )}
 
-      {isRehearsalVisible && activeProject ? (
+      {isLiveVisible && activeProject ? (
+        <LiveControlPage
+          project={activeProject}
+          liveState={liveState}
+          standbyConfig={standbyConfig}
+          screenReport={screenReport}
+          connectionStatus={connectionStatus}
+          rttMs={rttMs}
+          p2pReady={p2pReady}
+          screenCount={screenCount}
+          mediaRefreshKey={mediaRefreshKey}
+          onSendLivePatch={(patch) => handleSendLivePatch(patch, 'director')}
+          onOpenStandbyModal={() => setStandbyModalOpen(true)}
+          onOpenConnectionModal={() => setConnectionModalOpen(true)}
+          onPushProjectSync={() => {
+            syncClient.pushProjects(projects);
+            showToast('已同步最新方案至大屏幕');
+          }}
+          onBackToStudio={() => setViewMode('studio')}
+        />
+      ) : isRehearsalVisible && activeProject ? (
         <RehearsalPage
           items={activeProject.items}
           defaults={activeProject.defaults}
@@ -784,6 +1090,29 @@ export default function App() {
           />
         </>
       )}
+
+      <ConnectionModal
+        open={connectionModalOpen}
+        serverUrl={serverUrl}
+        connectionStatus={connectionStatus}
+        rttMs={rttMs}
+        p2pReady={p2pReady}
+        peers={peers}
+        currentMode={appMode}
+        onClose={() => setConnectionModalOpen(false)}
+        onSaveServerUrl={(nextUrl) => {
+          setServerUrl(nextUrl);
+          saveServerUrl(nextUrl);
+        }}
+        onSwitchMode={handleSwitchMode}
+      />
+
+      <StandbyConfigModal
+        open={standbyModalOpen}
+        config={standbyConfig}
+        onClose={() => setStandbyModalOpen(false)}
+        onChange={handleUpdateStandbyConfig}
+      />
 
       {toastMsg && (
         <div className="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-md bg-[#0F172A] dark:bg-[#F3F4F6] text-[#FFFFFF] dark:text-[#0F172A] text-xs font-medium border border-[#334155] dark:border-[#CBD5E1]">
