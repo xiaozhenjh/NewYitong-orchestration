@@ -5,9 +5,13 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import JSZip from 'jszip';
 import { WebSocketServer, WebSocket } from 'ws';
 
 type AppMode = 'director' | 'screen';
+
+const SERVER_VERSION = '1.2.0';
+const startedAt = new Date().toISOString();
 
 interface MediaFileMeta {
   mediaId: string;
@@ -81,12 +85,54 @@ const DATA_DIR = path.resolve(
 );
 const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const COMPAT_DIR = path.resolve(DATA_DIR, 'compat');
+const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
+const UPDATE_DIR = path.resolve(DATA_DIR, 'updates');
 
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 const ASSETS_FILE = path.join(DATA_DIR, 'assets.json');
 const MEDIA_INDEX_FILE = path.join(DATA_DIR, 'media-index.json');
 const STANDBY_FILE = path.join(DATA_DIR, 'standby.json');
 const LIVE_FILE = path.join(DATA_DIR, 'live.json');
+const UPDATE_CONFIG_FILE = path.join(DATA_DIR, 'update-config.json');
+
+export interface UpdateConfig {
+  checkUrl: string;
+  autoCheck: boolean;
+  lastCheckedAt: string | null;
+  latestVersion: string | null;
+  releaseNotes: string | null;
+  downloadUrl: string | null;
+}
+
+export interface UpdateProgress {
+  status: 'idle' | 'checking' | 'downloading' | 'applying' | 'ready' | 'restarting' | 'error';
+  progress: number;
+  message: string;
+  error?: string;
+}
+
+export interface BackupMeta {
+  id: string;
+  fileName: string;
+  sizeBytes: number;
+  createdAt: string;
+  versionTag: string;
+}
+
+const DEFAULT_UPDATE_CONFIG: UpdateConfig = {
+  checkUrl: 'https://raw.githubusercontent.com/xinyitong/releases/main/version.json',
+  autoCheck: false,
+  lastCheckedAt: null,
+  latestVersion: null,
+  releaseNotes: null,
+  downloadUrl: null,
+};
+
+let updateProgress: UpdateProgress = {
+  status: 'idle',
+  progress: 0,
+  message: '就绪',
+};
 
 const ALLOWED_MEDIA_EXTENSIONS = new Set([
   '.mp4',
@@ -151,6 +197,8 @@ function ensureDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
   fs.mkdirSync(COMPAT_DIR, { recursive: true });
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  fs.mkdirSync(UPDATE_DIR, { recursive: true });
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -602,6 +650,217 @@ function applyLivePatch(
   return next;
 }
 
+const updateConfig: UpdateConfig = {
+  ...DEFAULT_UPDATE_CONFIG,
+  ...readJsonSafe<Partial<UpdateConfig>>(UPDATE_CONFIG_FILE, {}),
+};
+
+function compareSemver(v1: string, v2: string): number {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, '')
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const p1 = parse(v1);
+  const p2 = parse(v2);
+  for (let i = 0; i < Math.max(p1.length, p2.length); i++) {
+    const n1 = p1[i] ?? 0;
+    const n2 = p2[i] ?? 0;
+    if (n1 > n2) return 1;
+    if (n1 < n2) return -1;
+  }
+  return 0;
+}
+
+function listBackups(): BackupMeta[] {
+  if (!fs.existsSync(BACKUP_DIR)) return [];
+  const files = fs.readdirSync(BACKUP_DIR);
+  return files
+    .filter((f) => f.endsWith('.zip'))
+    .map((f) => {
+      const fullPath = path.join(BACKUP_DIR, f);
+      const stat = fs.statSync(fullPath);
+      const match = f.match(/^backup-v([^-]+)-(\d+)\.zip$/);
+      return {
+        id: f,
+        fileName: f,
+        sizeBytes: stat.size,
+        createdAt: match
+          ? new Date(parseInt(match[2], 10)).toISOString()
+          : stat.mtime.toISOString(),
+        versionTag: match ? match[1] : 'unknown',
+      };
+    })
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+}
+
+async function createCodeBackup(versionTag = SERVER_VERSION): Promise<BackupMeta> {
+  const zip = new JSZip();
+  const timestamp = Date.now();
+  const safeTag = versionTag.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const backupName = `backup-v${safeTag}-${timestamp}.zip`;
+  const backupPath = path.join(BACKUP_DIR, backupName);
+
+  const filesToInclude = [
+    'package.json',
+    'server.ts',
+    'tsconfig.json',
+    'vite.config.ts',
+    'index.html',
+  ];
+
+  for (const f of filesToInclude) {
+    const full = path.resolve(process.cwd(), f);
+    if (fs.existsSync(full)) {
+      zip.file(f, fs.readFileSync(full));
+    }
+  }
+
+  function addDirToZip(baseDir: string, zipFolder: JSZip) {
+    if (!fs.existsSync(baseDir)) return;
+    const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    for (const e of entries) {
+      if (e.name === 'node_modules' || e.name === '.git' || e.name === 'server-data') {
+        continue;
+      }
+      const full = path.join(baseDir, e.name);
+      if (e.isDirectory()) {
+        addDirToZip(full, zipFolder.folder(e.name)!);
+      } else if (e.isFile()) {
+        zipFolder.file(e.name, fs.readFileSync(full));
+      }
+    }
+  }
+
+  const srcDir = path.resolve(process.cwd(), 'src');
+  if (fs.existsSync(srcDir)) {
+    addDirToZip(srcDir, zip.folder('src')!);
+  }
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(distDir)) {
+    addDirToZip(distDir, zip.folder('dist')!);
+  }
+
+  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  fs.writeFileSync(backupPath, buf);
+
+  return {
+    id: backupName,
+    fileName: backupName,
+    sizeBytes: buf.length,
+    createdAt: new Date().toISOString(),
+    versionTag,
+  };
+}
+
+async function applyZipPayload(buf: Buffer) {
+  const zip = await JSZip.loadAsync(buf);
+  const entries = Object.keys(zip.files);
+  if (entries.length === 0) {
+    throw new Error('升级包为空');
+  }
+
+  // 1. Create a safety backup of current codebase
+  const backup = await createCodeBackup(SERVER_VERSION);
+
+  // 2. Extract files with Zip Slip containment checks
+  for (const [relPath, file] of Object.entries(zip.files)) {
+    if (file.dir) continue;
+    const target = path.resolve(process.cwd(), relPath);
+
+    // Strict containment inside process.cwd()
+    if (!target.startsWith(process.cwd() + path.sep)) {
+      throw new Error(`非法路径穿透尝试: ${relPath}`);
+    }
+
+    // Protect user data & media directory from being overwritten by update
+    if (target.startsWith(DATA_DIR + path.sep) || target === DATA_DIR) {
+      continue;
+    }
+
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const content = await file.async('nodebuffer');
+    fs.writeFileSync(target, content);
+  }
+
+  return backup;
+}
+
+async function checkRemoteUpdate(customUrl?: string): Promise<{
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseNotes: string;
+  downloadUrl: string;
+}> {
+  const targetUrl = customUrl || updateConfig.checkUrl;
+  if (!targetUrl) {
+    throw new Error('未配置更新源地址');
+  }
+
+  updateProgress = { status: 'checking', progress: 10, message: '正在检查最新版本...' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const resp = await fetch(targetUrl, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      throw new Error(`更新源响应错误: HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as {
+      version?: string;
+      tag_name?: string;
+      latestVersion?: string;
+      releaseNotes?: string;
+      body?: string;
+      downloadUrl?: string;
+      assets?: Array<{ browser_download_url?: string; name?: string }>;
+    };
+
+    const latest =
+      data.version ||
+      data.latestVersion ||
+      data.tag_name?.replace(/^v/i, '') ||
+      SERVER_VERSION;
+    const notes = data.releaseNotes || data.body || '常规优化与稳定性提升';
+    let dlUrl = data.downloadUrl || '';
+
+    if (!dlUrl && Array.isArray(data.assets)) {
+      const zipAsset = data.assets.find((a) => a.name?.endsWith('.zip'));
+      if (zipAsset?.browser_download_url) {
+        dlUrl = zipAsset.browser_download_url;
+      }
+    }
+
+    const hasUpdate = compareSemver(latest, SERVER_VERSION) > 0;
+    updateConfig.lastCheckedAt = new Date().toISOString();
+    updateConfig.latestVersion = latest;
+    updateConfig.releaseNotes = notes;
+    updateConfig.downloadUrl = dlUrl;
+    writeJsonAtomic(UPDATE_CONFIG_FILE, updateConfig);
+
+    updateProgress = {
+      status: 'idle',
+      progress: 100,
+      message: hasUpdate ? `发现新版本 v${latest}` : '已是最新版本',
+    };
+
+    return {
+      hasUpdate,
+      currentVersion: SERVER_VERSION,
+      latestVersion: latest,
+      releaseNotes: notes,
+      downloadUrl: dlUrl,
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    const msg = err instanceof Error ? err.message : '检查更新失败';
+    updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
+    throw new Error(msg);
+  }
+}
+
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
@@ -985,7 +1244,215 @@ async function startServer() {
     res.json({ ok: true, liveState: next });
   });
 
-  // Attach WebSocket Server on /ws
+  function triggerServerRestart() {
+    broadcast({
+      type: 'server:restarting',
+      message: '服务端升级完成，正在重启服务...',
+    });
+    updateProgress = { status: 'restarting', progress: 100, message: '服务重启中...' };
+    setTimeout(() => {
+      try {
+        server.close();
+      } catch {
+        // Ignore
+      }
+      try {
+        const child = spawn(process.argv[0], process.argv.slice(1), {
+          env: process.env,
+          cwd: process.cwd(),
+          detached: true,
+          stdio: 'inherit',
+        });
+        child.unref();
+      } catch {
+        // Ignore spawn error
+      }
+      process.exit(0);
+    }, 1200);
+  }
+
+  // System Info & Update Management Endpoints
+  app.get('/api/system/info', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      version: SERVER_VERSION,
+      nodeVersion: process.version,
+      platform: process.platform,
+      uptime: Math.floor(process.uptime()),
+      startedAt,
+      updateConfig,
+      updateProgress,
+      backups: listBackups(),
+    });
+  });
+
+  app.put('/api/system/update/config', (req: Request, res: Response) => {
+    const checkUrl =
+      typeof req.body?.checkUrl === 'string' ? req.body.checkUrl.trim() : updateConfig.checkUrl;
+    const autoCheck =
+      typeof req.body?.autoCheck === 'boolean' ? req.body.autoCheck : updateConfig.autoCheck;
+    updateConfig.checkUrl = checkUrl;
+    updateConfig.autoCheck = autoCheck;
+    writeJsonAtomic(UPDATE_CONFIG_FILE, updateConfig);
+    res.json({ ok: true, updateConfig });
+  });
+
+  app.post('/api/system/update/check', async (req: Request, res: Response) => {
+    const customUrl =
+      typeof req.body?.checkUrl === 'string' && req.body.checkUrl.trim()
+        ? req.body.checkUrl.trim()
+        : undefined;
+    try {
+      const result = await checkRemoteUpdate(customUrl);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '检查更新失败',
+      });
+    }
+  });
+
+  app.post('/api/system/update/apply', async (req: Request, res: Response) => {
+    const downloadUrl =
+      typeof req.body?.downloadUrl === 'string' && req.body.downloadUrl.trim()
+        ? req.body.downloadUrl.trim()
+        : updateConfig.downloadUrl;
+
+    if (!downloadUrl) {
+      res.status(400).json({ error: '缺少更新包下载地址' });
+      return;
+    }
+
+    updateProgress = { status: 'downloading', progress: 20, message: '正在下载升级包...' };
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 60000);
+      const resp = await fetch(downloadUrl, { signal: controller.signal });
+      clearTimeout(timer);
+
+      if (!resp.ok) {
+        throw new Error(`下载更新包失败: HTTP ${resp.status}`);
+      }
+
+      updateProgress = { status: 'applying', progress: 70, message: '正在备份并应用更新...' };
+      const arrayBuf = await resp.arrayBuffer();
+      const buf = Buffer.from(arrayBuf);
+      const backup = await applyZipPayload(buf);
+
+      updateProgress = { status: 'ready', progress: 95, message: '更新已就绪，正在重启服务...' };
+      res.json({ ok: true, backupFile: backup.fileName });
+      triggerServerRestart();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '应用更新失败';
+      updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Direct offline update package upload (supports up to 200MB)
+  app.post('/api/system/update/upload', (req: Request, res: Response) => {
+    updateProgress = { status: 'downloading', progress: 30, message: '正在接收升级包...' };
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const MAX_ZIP_BYTES = 200 * 1024 * 1024;
+    let aborted = false;
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_ZIP_BYTES) {
+        aborted = true;
+        req.destroy();
+        updateProgress = { status: 'error', progress: 0, message: '升级包超过 200MB 限制' };
+        res.status(413).json({ error: '升级包超过 200MB 限制' });
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', async () => {
+      if (aborted) return;
+      updateProgress = { status: 'applying', progress: 75, message: '正在解压并替换文件...' };
+      try {
+        const buf = Buffer.concat(chunks);
+        const backup = await applyZipPayload(buf);
+        updateProgress = { status: 'ready', progress: 95, message: '升级包已安装，重启中...' };
+        res.json({ ok: true, backupFile: backup.fileName });
+        triggerServerRestart();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '解压升级包失败';
+        updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
+        res.status(500).json({ error: msg });
+      }
+    });
+
+    req.on('error', () => {
+      if (!aborted) {
+        updateProgress = { status: 'error', progress: 0, message: '传输中断' };
+        res.status(500).json({ error: '传输中断' });
+      }
+    });
+  });
+
+  // Rollback to a previous backup
+  app.post('/api/system/update/rollback', async (req: Request, res: Response) => {
+    const backupId = sanitizeMediaId(String(req.body?.backupId || ''));
+    if (!backupId || !backupId.endsWith('.zip')) {
+      res.status(400).json({ error: '无效的备份文件标识' });
+      return;
+    }
+
+    const backupPath = resolveSafePathInDir(BACKUP_DIR, backupId);
+    if (!backupPath || !fs.existsSync(backupPath)) {
+      res.status(404).json({ error: '未找到该备份文件' });
+      return;
+    }
+
+    updateProgress = { status: 'applying', progress: 50, message: '正在恢复历史备份...' };
+    try {
+      const buf = fs.readFileSync(backupPath);
+      await applyZipPayload(buf);
+      updateProgress = { status: 'ready', progress: 95, message: '已回滚，正在重启服务...' };
+      res.json({ ok: true, backupId });
+      triggerServerRestart();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '回滚失败';
+      updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Create manual backup snapshot
+  app.post('/api/system/backup', async (_req: Request, res: Response) => {
+    try {
+      const backup = await createCodeBackup(SERVER_VERSION);
+      res.json({ ok: true, backup, backups: listBackups() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '创建备份失败' });
+    }
+  });
+
+  // Export current build as update bundle for deployment
+  app.get('/api/system/update/export-bundle', async (_req: Request, res: Response) => {
+    try {
+      const backup = await createCodeBackup(SERVER_VERSION);
+      const backupPath = path.join(BACKUP_DIR, backup.fileName);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="xinyitong-update-v${SERVER_VERSION}.zip"`
+      );
+      fs.createReadStream(backupPath).pipe(res);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '生成更新包失败' });
+    }
+  });
+
+  // Graceful restart trigger
+  app.post('/api/system/restart', (_req: Request, res: Response) => {
+    res.json({ ok: true, message: '服务端即将重启' });
+    triggerServerRestart();
+  });
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (ws: WebSocket) => {

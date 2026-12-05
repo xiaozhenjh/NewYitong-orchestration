@@ -56,6 +56,7 @@ import { LiveControlPage } from './components/LiveControlPage';
 import { ScreenPage } from './components/ScreenPage';
 import { ConnectionModal } from './components/ConnectionModal';
 import { StandbyConfigModal } from './components/StandbyConfigModal';
+import { ServerUpdateModal } from './components/ServerUpdateModal';
 import { Modal } from './components/Modal';
 import { NewProjectModal } from './components/NewProjectModal';
 import { BatchEditModal } from './components/BatchEditModal';
@@ -124,6 +125,7 @@ export default function App() {
   const [assetPickerInsertIndex, setAssetPickerInsertIndex] = useState<number | undefined>(undefined);
   const [connectionModalOpen, setConnectionModalOpen] = useState(false);
   const [standbyModalOpen, setStandbyModalOpen] = useState(false);
+  const [serverUpdateModalOpen, setServerUpdateModalOpen] = useState(false);
 
   // 20-step undo / redo stacks
   const [undoStack, setUndoStack] = useState<ProgramItem[][]>([]);
@@ -808,6 +810,13 @@ export default function App() {
             saveServerUrl(nextUrl);
           }}
           onSwitchMode={handleSwitchMode}
+          onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
+        />
+
+        <ServerUpdateModal
+          open={serverUpdateModalOpen}
+          serverUrl={serverUrl}
+          onClose={() => setServerUpdateModalOpen(false)}
         />
       </>
     );
@@ -910,6 +919,7 @@ export default function App() {
             handleSendLivePatch({ status: 'standby', blackout: false }, 'director');
             showToast('大屏幕已切换待机画面');
           }}
+          onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
         />
       )}
 
@@ -1105,6 +1115,7 @@ export default function App() {
           saveServerUrl(nextUrl);
         }}
         onSwitchMode={handleSwitchMode}
+        onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
       />
 
       <StandbyConfigModal
@@ -1112,6 +1123,12 @@ export default function App() {
         config={standbyConfig}
         onClose={() => setStandbyModalOpen(false)}
         onChange={handleUpdateStandbyConfig}
+      />
+
+      <ServerUpdateModal
+        open={serverUpdateModalOpen}
+        serverUrl={serverUrl}
+        onClose={() => setServerUpdateModalOpen(false)}
       />
 
       {toastMsg && (

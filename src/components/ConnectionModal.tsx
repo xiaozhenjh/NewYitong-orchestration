@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Globe, Monitor, RefreshCw, XCircle } from 'lucide-react';
+import { ArrowUpCircle, CheckCircle2, Globe, Monitor, RefreshCw, XCircle } from 'lucide-react';
 import { AppMode, PeerInfo } from '../types/program';
 import { ConnectionStatus, testServerConnection } from '../services/syncClient';
 import { normalizeServerUrl } from '../services/startupConfig';
@@ -16,6 +16,7 @@ interface ConnectionModalProps {
   onClose: () => void;
   onSaveServerUrl: (url: string) => void;
   onSwitchMode: (mode: AppMode) => void;
+  onOpenServerUpdateModal?: () => void;
 }
 
 export function ConnectionModal({
@@ -29,6 +30,7 @@ export function ConnectionModal({
   onClose,
   onSaveServerUrl,
   onSwitchMode,
+  onOpenServerUpdateModal,
 }: ConnectionModalProps) {
   const [inputUrl, setInputUrl] = useState(serverUrl);
   const [testing, setTesting] = useState(false);
@@ -103,9 +105,24 @@ export function ConnectionModal({
           </div>
           <div className="flex items-center justify-between">
             <span className="text-[#64748B] dark:text-[#94A3B8]">在线终端</span>
-            <span className="font-mono-tabular text-[#0F172A] dark:text-[#F3F4F6]">
-              {peers.length} 台
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono-tabular text-[#0F172A] dark:text-[#F3F4F6]">
+                {peers.length} 台
+              </span>
+              {onOpenServerUpdateModal && connectionStatus === 'connected' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenServerUpdateModal();
+                  }}
+                  className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-xs flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <ArrowUpCircle className="w-3 h-3 text-[#2563EB]" />
+                  <span>升级</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
 

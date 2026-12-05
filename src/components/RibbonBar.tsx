@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpCircle,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -87,6 +88,7 @@ interface RibbonBarProps {
   onOpenStandbyModal: () => void;
   onStartLiveBroadcast: () => void;
   onPushScreenStandby: () => void;
+  onOpenServerUpdateModal?: () => void;
 }
 
 export function RibbonBar({
@@ -137,6 +139,7 @@ export function RibbonBar({
   onOpenStandbyModal,
   onStartLiveBroadcast,
   onPushScreenStandby,
+  onOpenServerUpdateModal,
 }: RibbonBarProps) {
   const [activeTab, setActiveTab] = useState<RibbonTab>('home');
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
@@ -315,6 +318,20 @@ export function RibbonBar({
                 >
                   <Layers className="w-3.5 h-3.5" />
                   <span>导出方案配置</span>
+                </button>
+
+                <div className="my-1 border-t border-[#E2E8F0] dark:border-[#2D3542]" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    onOpenServerUpdateModal?.();
+                  }}
+                  className="w-full px-3 py-2 text-xs text-left flex items-center gap-2.5 hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white whitespace-nowrap cursor-pointer"
+                >
+                  <ArrowUpCircle className="w-3.5 h-3.5" />
+                  <span>服务端升级...</span>
                 </button>
 
                 {activeProjectName && (
