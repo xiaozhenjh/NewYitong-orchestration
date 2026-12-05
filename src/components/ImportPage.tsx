@@ -1,22 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, FileUp, Film, Image as ImageIcon } from 'lucide-react';
-import { GlobalDefaults, ProgramItem, createId } from '../types/program';
-import { ParsedPptSlide, parsePptxToSlides } from '../services/pptxParser';
 import {
-  createImageThumbnail,
-  extractVideoMetadata,
-  saveMediaBlob,
-} from '../services/mediaStore';
+  GlobalDefaults,
+  MediaAsset,
+  ProgramItem,
+  createId,
+  createLayerFromAsset,
+} from '../types/program';
+import { ParsedPptSlide, parsePptxToSlides } from '../services/pptxParser';
+import { ingestBlobToAsset, ingestFileToAsset } from '../services/mediaLibraryStore';
 
 interface ImportPageProps {
   defaults: GlobalDefaults;
   onImportProgramItems: (newItems: ProgramItem[], summaryText: string) => void;
+  onRegisterAssets?: (assets: MediaAsset[]) => void;
   onBackToStudio: () => void;
 }
 
 export function ImportPage({
   defaults,
   onImportProgramItems,
+  onRegisterAssets,
   onBackToStudio,
 }: ImportPageProps) {
   const [slides, setSlides] = useState<ParsedPptSlide[]>([]);
@@ -59,25 +63,23 @@ export function ImportPage({
     setErrorMsg(null);
     setImportingToProject(true);
     try {
+      const registeredAssets: MediaAsset[] = [];
       const created: ProgramItem[] = [];
       for (const file of Array.from(files)) {
-        const isVideo = file.type.startsWith('video/');
-        const isImage = file.type.startsWith('image/');
-        if (!isVideo && !isImage) continue;
+        const asset = await ingestFileToAsset(file);
+        if (!asset) continue;
+        registeredAssets.push(asset);
 
-        const mediaId = createId(isVideo ? 'vid' : 'img');
-        await saveMediaBlob(mediaId, file, file.name);
-
-        if (isVideo) {
-          const { duration, thumbnailDataUrl } = await extractVideoMetadata(file);
-          const rounded = Math.round(duration * 10) / 10;
+        const layer = createLayerFromAsset(asset, defaults, true);
+        if (asset.type === 'video') {
+          const rounded = asset.duration || 10;
           created.push({
             id: createId('cue'),
-            name: file.name.replace(/\.[^.]+$/, ''),
+            name: asset.name,
             type: 'video',
-            mediaId,
-            mediaName: file.name,
-            thumbnailDataUrl,
+            mediaId: asset.mediaId,
+            mediaName: asset.fileName,
+            thumbnailDataUrl: asset.thumbnailDataUrl,
             duration: rounded,
             naturalDuration: rounded,
             startTime: 0,
@@ -93,16 +95,16 @@ export function ImportPage({
             transitionDuration: defaults.transitionDuration,
             fallbackBgColor: '#000000',
             notes: '',
+            layers: [layer],
           });
         } else {
-          const thumbnailDataUrl = await createImageThumbnail(file);
           created.push({
             id: createId('cue'),
-            name: file.name.replace(/\.[^.]+$/, ''),
+            name: asset.name,
             type: 'image',
-            mediaId,
-            mediaName: file.name,
-            thumbnailDataUrl,
+            mediaId: asset.mediaId,
+            mediaName: asset.fileName,
+            thumbnailDataUrl: asset.thumbnailDataUrl,
             duration: stayDuration,
             startTime: 0,
             endTime: 0,
@@ -117,8 +119,12 @@ export function ImportPage({
             transitionDuration: defaults.transitionDuration,
             fallbackBgColor: '#000000',
             notes: '',
+            layers: [layer],
           });
         }
+      }
+      if (registeredAssets.length > 0) {
+        onRegisterAssets?.(registeredAssets);
       }
       if (created.length > 0) {
         onImportProgramItems(created, `已批量导入 ${created.length} 个媒体节目`);
@@ -144,16 +150,24 @@ export function ImportPage({
 
     setImportingToProject(true);
     try {
+      const registeredAssets: MediaAsset[] = [];
       const created: ProgramItem[] = [];
       for (const slide of picked) {
-        const mediaId = createId('ppt');
         const fileName = `${sourceFileName || 'slide'}_p${slide.pageNumber}.png`;
-        await saveMediaBlob(mediaId, slide.blob, fileName);
+        const asset = await ingestBlobToAsset(
+          slide.blob,
+          slide.title,
+          fileName,
+          'image',
+          slide.thumbnailDataUrl
+        );
+        registeredAssets.push(asset);
+        const layer = createLayerFromAsset(asset, defaults, true);
         created.push({
           id: createId('cue'),
           name: slide.title,
           type: 'ppt',
-          mediaId,
+          mediaId: asset.mediaId,
           mediaName: fileName,
           thumbnailDataUrl: slide.thumbnailDataUrl,
           duration: Math.max(1, stayDuration),
@@ -170,7 +184,11 @@ export function ImportPage({
           transitionDuration: defaults.transitionDuration,
           fallbackBgColor: '#000000',
           notes: '',
+          layers: [layer],
         });
+      }
+      if (registeredAssets.length > 0) {
+        onRegisterAssets?.(registeredAssets);
       }
       onImportProgramItems(created, `一共导入 ${created.length} 页`);
     } finally {
@@ -236,7 +254,7 @@ export function ImportPage({
           >
             <div>
               <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
-                批量添加视频与图片
+                批量添加媒体
               </h2>
               <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
                 支持多选本地 MP4、WebM 视频与常见图片格式

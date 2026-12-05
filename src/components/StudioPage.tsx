@@ -1,116 +1,171 @@
-import { useEffect, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
-  Copy,
+  Eye,
+  EyeOff,
   Film,
+  FolderOpen,
+  GripVertical,
   Image as ImageIcon,
   Layers,
+  Lock,
   Pause,
   Play,
   Plus,
-  Redo2,
   Repeat,
   RotateCcw,
   ShieldAlert,
   Square,
   Trash2,
-  Undo2,
+  Unlock,
   Upload,
   Volume2,
   VolumeX,
-  GripVertical,
 } from 'lucide-react';
 import {
   FitMode,
   GlobalDefaults,
+  MediaAsset,
   ProgramItem,
+  ProgramLayer,
   TransitionType,
   createId,
   formatDurationCompact,
   formatTimecode,
+  getProgramLayers,
   getProgramTypeLabel,
   getTransitionLabel,
 } from '../types/program';
-import {
-  createImageThumbnail,
-  extractVideoMetadata,
-  saveMediaBlob,
-} from '../services/mediaStore';
+import { ingestFileToAsset } from '../services/mediaLibraryStore';
 import { MediaStage } from './MediaStage';
+import { ContextMenu, ContextMenuItem } from './ContextMenu';
+import { saveMediaBlob } from '../services/mediaStore';
+
+export interface StudioHandle {
+  triggerAddVideo: (insertAtIndex?: number) => void;
+  triggerAddImage: (insertAtIndex?: number) => void;
+  triggerAddBlank: (insertAtIndex?: number) => void;
+  triggerMoveUp: () => void;
+  triggerMoveDown: () => void;
+  triggerDuplicate: () => void;
+  triggerDelete: () => void;
+  triggerSimulateTransition: () => void;
+  triggerToggleFallbackTest: () => void;
+}
 
 interface StudioPageProps {
   items: ProgramItem[];
   defaults: GlobalDefaults;
+  selectedId: string | null;
+  onSelectId: (id: string | null) => void;
+  multiSelectMode: boolean;
+  checkedIds: string[];
+  onToggleCheckId: (id: string) => void;
+  onToggleMultiSelect: () => void;
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
   onCommitItems: (nextItems: ProgramItem[]) => void;
-  onOpenImportPage: () => void;
-  onOpenRehearsalPage: () => void;
+  onRegisterAssets: (assets: MediaAsset[]) => void;
+  onOpenImportModal: (insertAtIndex?: number) => void;
+  onOpenMediaLibrary: () => void;
+  onOpenAssetPicker: (targetMode: 'add_layers' | 'create_cue', insertAtIndex?: number) => void;
+  onDropAssetOnStage: (assetId: string, xPct: number, yPct: number) => void;
+  onStartRehearsalAt: (index: number) => void;
+  onOpenBatchModal: () => void;
 }
 
 type MobilePane = 'list' | 'preview' | 'inspector';
+type InspectorTab = 'layer' | 'program';
 
-export function StudioPage({
-  items,
-  defaults,
-  canUndo,
-  canRedo,
-  onUndo,
-  onRedo,
-  onCommitItems,
-  onOpenImportPage,
-  onOpenRehearsalPage,
-}: StudioPageProps) {
-  const [selectedId, setSelectedId] = useState<string | null>(items[0]?.id || null);
-  const [multiSelectMode, setMultiSelectMode] = useState(false);
-  const [checkedIds, setCheckedIds] = useState<string[]>([]);
-  const [confirmClear, setConfirmClear] = useState(false);
-
-  // Batch edit bar controls
-  const [batchTransition, setBatchTransition] = useState<TransitionType>(defaults.transitionType);
-  const [batchTransitionDur, setBatchTransitionDur] = useState<number>(defaults.transitionDuration);
-  const [batchVolume, setBatchVolume] = useState<number>(defaults.volume);
-
-  // Drag reorder state
+export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function StudioPage(
+  {
+    items,
+    defaults,
+    selectedId,
+    onSelectId,
+    multiSelectMode,
+    checkedIds,
+    onToggleCheckId,
+    onToggleMultiSelect,
+    canUndo,
+    canRedo,
+    onUndo,
+    onRedo,
+    onCommitItems,
+    onRegisterAssets,
+    onOpenImportModal,
+    onOpenMediaLibrary,
+    onOpenAssetPicker,
+    onDropAssetOnStage,
+    onStartRehearsalAt,
+    onOpenBatchModal,
+  },
+  ref
+) {
+  // Drag reorder state for cues & layers
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropTargetIndex, setDropTargetIndex] = useState<number | null>(null);
+  const [dragLayerIndex, setDragLayerIndex] = useState<number | null>(null);
+  const [dropLayerIndex, setDropLayerIndex] = useState<number | null>(null);
 
-  // Isolated Preview State (Never mutates items)
+  // Layer selection & Inspector tab
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('layer');
+
+  // Context menu state (cue list or OBS layer)
+  const [ctxMenu, setCtxMenu] = useState<
+    | { kind: 'cue'; x: number; y: number; targetIndex: number | null }
+    | { kind: 'layer'; x: number; y: number; layerId: string }
+    | null
+  >(null);
+
+  // Isolated Preview State
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewLoopTest, setPreviewLoopTest] = useState(false);
   const [previewFallbackTest, setPreviewFallbackTest] = useState(false);
   const [previewTransitionSeq, setPreviewTransitionSeq] = useState(0);
   const [previewCurrentSec, setPreviewCurrentSec] = useState(0);
   const [previewEffectiveDur, setPreviewEffectiveDur] = useState(0);
-  const [seekReq, setSeekReq] = useState<{ time: number; seq: number } | null>(null);
+  const [seekReq, setSeekReq] = useState<{ time: number; seq: number; layerId?: string } | null>(
+    null
+  );
   const [previewNotice, setPreviewNotice] = useState<string | null>(null);
 
   // Mobile pane switcher
   const [mobilePane, setMobilePane] = useState<MobilePane>('list');
 
-  // Hidden file inputs
+  // Hidden file pickers
   const videoInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
-  const rebindInputRef = useRef<HTMLInputElement>(null);
   const fallbackInputRef = useRef<HTMLInputElement>(null);
-  const insertAfterRef = useRef<number | null>(null);
-
-  // Keep selectedId valid when items change
-  useEffect(() => {
-    if (items.length === 0) {
-      setSelectedId(null);
-      return;
-    }
-    if (!selectedId || !items.some((it) => it.id === selectedId)) {
-      setSelectedId(items[0].id);
-    }
-  }, [items, selectedId]);
+  const insertAtRef = useRef<number | null>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
   const selectedIndex = items.findIndex((it) => it.id === selectedId);
   const selectedItem = selectedIndex >= 0 ? items[selectedIndex] : null;
+  const activeLayers = selectedItem ? getProgramLayers(selectedItem) : [];
+  const selectedLayer =
+    activeLayers.find((l) => l.id === selectedLayerId) || activeLayers[0] || null;
+
+  // Keep selectedLayerId synced with selectedItem
+  useEffect(() => {
+    if (!selectedItem) {
+      setSelectedLayerId(null);
+      return;
+    }
+    const layers = getProgramLayers(selectedItem);
+    if (layers.length === 0) {
+      setSelectedLayerId(null);
+      setInspectorTab('program');
+      return;
+    }
+    if (!selectedLayerId || !layers.some((l) => l.id === selectedLayerId)) {
+      setSelectedLayerId(layers[0].id);
+    }
+  }, [selectedItem?.id, selectedItem?.layers?.length]);
 
   // Reset transient preview state on cue selection change
   useEffect(() => {
@@ -118,10 +173,12 @@ export function StudioPage({
     setPreviewFallbackTest(false);
     setPreviewNotice(null);
     if (selectedItem) {
-      if (selectedItem.type === 'video') {
-        const start = selectedItem.startTime || 0;
-        const natural = selectedItem.naturalDuration || selectedItem.duration;
-        const end = selectedItem.endTime > start ? selectedItem.endTime : natural;
+      const layers = getProgramLayers(selectedItem);
+      const vid = layers.find((l) => l.visible && l.type === 'video');
+      if (vid) {
+        const start = vid.startTime || 0;
+        const natural = vid.naturalDuration || selectedItem.duration;
+        const end = vid.endTime > start ? vid.endTime : natural;
         setPreviewCurrentSec(start);
         setPreviewEffectiveDur(Math.max(0.1, end - start));
       } else {
@@ -131,9 +188,12 @@ export function StudioPage({
     }
   }, [selectedItem?.id]);
 
-  // Image / PPT / Blank timer in isolated preview
+  // Non-video timer in isolated preview
   useEffect(() => {
-    if (!previewPlaying || !selectedItem || selectedItem.type === 'video') return;
+    if (!previewPlaying || !selectedItem) return;
+    const hasVideoLayer = activeLayers.some((l) => l.visible && l.type === 'video');
+    if (hasVideoLayer) return;
+
     const dur = Math.max(1, selectedItem.duration);
     const interval = window.setInterval(() => {
       setPreviewCurrentSec((prev) => {
@@ -150,7 +210,7 @@ export function StudioPage({
       });
     }, 100);
     return () => window.clearInterval(interval);
-  }, [previewPlaying, selectedItem?.id, selectedItem?.type, selectedItem?.duration, previewLoopTest]);
+  }, [previewPlaying, selectedItem?.id, selectedItem?.duration, previewLoopTest, activeLayers.length]);
 
   // Desktop Keyboard Shortcuts
   useEffect(() => {
@@ -182,108 +242,199 @@ export function StudioPage({
 
       if (isInput) return;
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+        if (inspectorTab === 'layer' && selectedLayer) {
+          e.preventDefault();
+          duplicateLayer(selectedLayer.id);
+          return;
+        }
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         if (selectedItem) {
           setPreviewPlaying((p) => !p);
         }
-      } else if (e.key === 'ArrowUp' && items.length > 0) {
-        e.preventDefault();
-        const nextIdx = Math.max(0, selectedIndex - 1);
-        setSelectedId(items[nextIdx].id);
-      } else if (e.key === 'ArrowDown' && items.length > 0) {
-        e.preventDefault();
-        const nextIdx = Math.min(items.length - 1, selectedIndex + 1);
-        setSelectedId(items[nextIdx].id);
+      } else if (inspectorTab === 'layer' && selectedLayer && !selectedLayer.locked) {
+        const step = e.shiftKey ? 2.5 : 0.5;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          updateLayer(selectedLayer.id, { x: Math.round((selectedLayer.x - step) * 10) / 10 });
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          updateLayer(selectedLayer.id, { x: Math.round((selectedLayer.x + step) * 10) / 10 });
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          updateLayer(selectedLayer.id, { y: Math.round((selectedLayer.y - step) * 10) / 10 });
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          updateLayer(selectedLayer.id, { y: Math.round((selectedLayer.y + step) * 10) / 10 });
+        } else if (e.key === 'Delete') {
+          e.preventDefault();
+          removeLayer(selectedLayer.id);
+        }
+      } else {
+        if (e.key === 'ArrowUp' && items.length > 0) {
+          e.preventDefault();
+          const nextIdx = Math.max(0, selectedIndex - 1);
+          onSelectId(items[nextIdx].id);
+        } else if (e.key === 'ArrowDown' && items.length > 0) {
+          e.preventDefault();
+          const nextIdx = Math.min(items.length - 1, selectedIndex + 1);
+          onSelectId(items[nextIdx].id);
+        } else if (e.key === 'Delete' && selectedIndex >= 0) {
+          e.preventDefault();
+          handleDeleteItem(selectedIndex);
+        }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canUndo, canRedo, onUndo, onRedo, items, selectedIndex, selectedItem]);
+  }, [
+    canUndo,
+    canRedo,
+    onUndo,
+    onRedo,
+    items,
+    selectedIndex,
+    selectedItem,
+    inspectorTab,
+    selectedLayer,
+  ]);
 
-  const insertItemsAtTarget = (newItems: ProgramItem[]) => {
+  const insertItemsAt = (newItems: ProgramItem[], explicitIdx?: number | null) => {
     if (newItems.length === 0) return;
     const next = [...items];
-    const insertIdx =
-      insertAfterRef.current !== null
-        ? Math.min(next.length, insertAfterRef.current + 1)
+    const targetIdx =
+      explicitIdx !== undefined && explicitIdx !== null
+        ? Math.max(0, Math.min(next.length, explicitIdx))
         : next.length;
-    insertAfterRef.current = null;
-    next.splice(insertIdx, 0, ...newItems);
+    next.splice(targetIdx, 0, ...newItems);
     onCommitItems(next);
-    setSelectedId(newItems[0].id);
+    onSelectId(newItems[0].id);
   };
 
-  const handleAddVideos = async (files: FileList | null) => {
+  const assetToProgramItem = (asset: MediaAsset): ProgramItem => {
+    const isVid = asset.type === 'video';
+    const dur = isVid ? asset.duration || 10 : defaults.imageStayDuration;
+    const layer: ProgramLayer = {
+      id: createId('lyr'),
+      name: asset.name,
+      type: asset.type,
+      assetId: asset.id,
+      mediaId: asset.mediaId,
+      mediaName: asset.fileName,
+      thumbnailDataUrl: asset.thumbnailDataUrl,
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      opacity: 100,
+      visible: true,
+      locked: false,
+      fitMode: defaults.fitMode,
+      color: defaults.bgColor,
+      naturalDuration: isVid ? dur : undefined,
+      startTime: 0,
+      endTime: isVid ? dur : 0,
+      loop: false,
+      volume: defaults.volume,
+      muted: false,
+    };
+    return {
+      id: createId('cue'),
+      name: asset.name,
+      type: asset.type,
+      mediaId: asset.mediaId,
+      mediaName: asset.fileName,
+      thumbnailDataUrl: asset.thumbnailDataUrl,
+      duration: dur,
+      naturalDuration: isVid ? dur : undefined,
+      startTime: 0,
+      endTime: isVid ? dur : 0,
+      loop: false,
+      autoNext: true,
+      volume: defaults.volume,
+      muted: false,
+      fitMode: defaults.fitMode,
+      bgColor: defaults.bgColor,
+      inheritGlobalTransition: true,
+      transitionType: defaults.transitionType,
+      transitionDuration: defaults.transitionDuration,
+      fallbackBgColor: '#000000',
+      notes: '',
+      layers: [layer],
+    };
+  };
+
+  const handleAddFilesAsCues = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    const created: ProgramItem[] = [];
-    for (const file of Array.from(files)) {
-      const mediaId = createId('vid');
-      await saveMediaBlob(mediaId, file, file.name);
-      const { duration, thumbnailDataUrl } = await extractVideoMetadata(file);
-      const roundedDur = Math.round(duration * 10) / 10;
-      created.push({
-        id: createId('cue'),
-        name: file.name.replace(/\.[^.]+$/, ''),
-        type: 'video',
-        mediaId,
-        mediaName: file.name,
-        thumbnailDataUrl,
-        duration: roundedDur,
-        naturalDuration: roundedDur,
+    const idx = insertAtRef.current;
+    insertAtRef.current = null;
+    const assets: MediaAsset[] = [];
+    for (const f of Array.from(files)) {
+      const a = await ingestFileToAsset(f);
+      if (a) assets.push(a);
+    }
+    if (assets.length === 0) return;
+    onRegisterAssets(assets);
+    const created = assets.map(assetToProgramItem);
+    insertItemsAt(created, idx);
+  };
+
+  const handleDropFilesOnStage = async (
+    files: FileList,
+    xPct: number,
+    yPct: number
+  ) => {
+    if (!selectedItem) return;
+    const assets: MediaAsset[] = [];
+    for (const f of Array.from(files)) {
+      const a = await ingestFileToAsset(f);
+      if (a) assets.push(a);
+    }
+    if (assets.length === 0) return;
+    onRegisterAssets(assets);
+
+    const existingLayers = getProgramLayers(selectedItem);
+    const newLayers: ProgramLayer[] = assets.map((asset, i) => {
+      const isVid = asset.type === 'video';
+      const dur = isVid ? asset.duration || 10 : defaults.imageStayDuration;
+      const isEmptyCanvas = existingLayers.length === 0 && i === 0;
+      return {
+        id: createId('lyr'),
+        name: asset.name,
+        type: asset.type,
+        assetId: asset.id,
+        mediaId: asset.mediaId,
+        mediaName: asset.fileName,
+        thumbnailDataUrl: asset.thumbnailDataUrl,
+        x: isEmptyCanvas ? 0 : Math.min(70, xPct + i * 3),
+        y: isEmptyCanvas ? 0 : Math.min(70, yPct + i * 3),
+        width: isEmptyCanvas ? 100 : 40,
+        height: isEmptyCanvas ? 100 : 40,
+        opacity: 100,
+        visible: true,
+        locked: false,
+        fitMode: defaults.fitMode,
+        color: defaults.bgColor,
+        naturalDuration: isVid ? dur : undefined,
         startTime: 0,
-        endTime: roundedDur,
+        endTime: isVid ? dur : 0,
         loop: false,
-        autoNext: true,
         volume: defaults.volume,
         muted: false,
-        fitMode: defaults.fitMode,
-        bgColor: defaults.bgColor,
-        inheritGlobalTransition: true,
-        transitionType: defaults.transitionType,
-        transitionDuration: defaults.transitionDuration,
-        fallbackBgColor: '#000000',
-        notes: '',
-      });
-    }
-    insertItemsAtTarget(created);
+      };
+    });
+
+    const combined = [...newLayers, ...existingLayers];
+    commitLayersForSelected(combined);
+    setSelectedLayerId(newLayers[0].id);
+    setInspectorTab('layer');
   };
 
-  const handleAddImages = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const created: ProgramItem[] = [];
-    for (const file of Array.from(files)) {
-      const mediaId = createId('img');
-      await saveMediaBlob(mediaId, file, file.name);
-      const thumbnailDataUrl = await createImageThumbnail(file);
-      created.push({
-        id: createId('cue'),
-        name: file.name.replace(/\.[^.]+$/, ''),
-        type: 'image',
-        mediaId,
-        mediaName: file.name,
-        thumbnailDataUrl,
-        duration: defaults.imageStayDuration,
-        startTime: 0,
-        endTime: 0,
-        loop: false,
-        autoNext: true,
-        volume: defaults.volume,
-        muted: false,
-        fitMode: defaults.fitMode,
-        bgColor: defaults.bgColor,
-        inheritGlobalTransition: true,
-        transitionType: defaults.transitionType,
-        transitionDuration: defaults.transitionDuration,
-        fallbackBgColor: '#000000',
-        notes: '',
-      });
-    }
-    insertItemsAtTarget(created);
-  };
-
-  const handleAddBlank = () => {
+  const handleAddBlank = (insertAtIndex?: number) => {
     const blankItem: ProgramItem = {
       id: createId('cue'),
       name: `空白兜底 ${items.length + 1}`,
@@ -302,8 +453,9 @@ export function StudioPage({
       transitionDuration: defaults.transitionDuration,
       fallbackBgColor: defaults.bgColor,
       notes: '',
+      layers: [],
     };
-    insertItemsAtTarget([blankItem]);
+    insertItemsAt([blankItem], insertAtIndex);
   };
 
   const handleMoveItem = (index: number, delta: -1 | 1) => {
@@ -318,30 +470,51 @@ export function StudioPage({
   const handleDuplicateItem = (index: number) => {
     if (index < 0 || index >= items.length) return;
     const src = items[index];
+    const copiedLayers = getProgramLayers(src).map((l) => ({
+      ...l,
+      id: createId('lyr'),
+    }));
     const copy: ProgramItem = {
       ...src,
       id: createId('cue'),
       name: `${src.name} 副本`,
+      layers: copiedLayers,
     };
     const next = [...items];
     next.splice(index + 1, 0, copy);
     onCommitItems(next);
-    setSelectedId(copy.id);
+    onSelectId(copy.id);
   };
 
   const handleDeleteItem = (index: number) => {
     if (index < 0 || index >= items.length) return;
-    const removedId = items[index].id;
     const next = items.filter((_, i) => i !== index);
     onCommitItems(next);
-    setCheckedIds((prev) => prev.filter((id) => id !== removedId));
     if (next.length > 0) {
       const nextSel = next[Math.min(index, next.length - 1)];
-      setSelectedId(nextSel.id);
+      onSelectId(nextSel.id);
     } else {
-      setSelectedId(null);
+      onSelectId(null);
     }
   };
+
+  useImperativeHandle(ref, () => ({
+    triggerAddVideo: (idx?: number) => {
+      insertAtRef.current = idx ?? null;
+      videoInputRef.current?.click();
+    },
+    triggerAddImage: (idx?: number) => {
+      insertAtRef.current = idx ?? null;
+      imageInputRef.current?.click();
+    },
+    triggerAddBlank: (idx?: number) => handleAddBlank(idx),
+    triggerMoveUp: () => handleMoveItem(selectedIndex, -1),
+    triggerMoveDown: () => handleMoveItem(selectedIndex, 1),
+    triggerDuplicate: () => handleDuplicateItem(selectedIndex),
+    triggerDelete: () => handleDeleteItem(selectedIndex),
+    triggerSimulateTransition: () => setPreviewTransitionSeq((s) => s + 1),
+    triggerToggleFallbackTest: () => setPreviewFallbackTest((f) => !f),
+  }));
 
   const updateSelectedItem = (patch: Partial<ProgramItem>) => {
     if (!selectedItem) return;
@@ -349,32 +522,118 @@ export function StudioPage({
     onCommitItems(next);
   };
 
-  const handleRebindMedia = async (file: File) => {
+  const commitLayersForSelected = (nextLayers: ProgramLayer[]) => {
     if (!selectedItem) return;
-    const isVid = file.type.startsWith('video/');
-    const mediaId = createId(isVid ? 'vid' : 'img');
-    await saveMediaBlob(mediaId, file, file.name);
-    if (isVid) {
-      const { duration, thumbnailDataUrl } = await extractVideoMetadata(file);
-      const roundedDur = Math.round(duration * 10) / 10;
-      updateSelectedItem({
-        type: 'video',
-        mediaId,
-        mediaName: file.name,
-        thumbnailDataUrl,
-        duration: roundedDur,
-        naturalDuration: roundedDur,
-        startTime: 0,
-        endTime: roundedDur,
-      });
-    } else {
-      const thumbnailDataUrl = await createImageThumbnail(file);
-      updateSelectedItem({
-        type: selectedItem.type === 'ppt' ? 'ppt' : 'image',
-        mediaId,
-        mediaName: file.name,
-        thumbnailDataUrl,
-      });
+    const primary = nextLayers[0];
+    const patch: Partial<ProgramItem> = {
+      layers: nextLayers,
+    };
+    if (primary) {
+      patch.thumbnailDataUrl = primary.thumbnailDataUrl || selectedItem.thumbnailDataUrl;
+      if (primary.type === 'video') {
+        patch.type = 'video';
+        patch.naturalDuration = primary.naturalDuration;
+        patch.startTime = primary.startTime;
+        patch.endTime = primary.endTime;
+      } else if (selectedItem.type === 'blank' && nextLayers.length > 0) {
+        patch.type = 'image';
+      }
+    }
+    updateSelectedItem(patch);
+  };
+
+  const updateLayer = (layerId: string, patch: Partial<ProgramLayer>) => {
+    if (!selectedItem) return;
+    const current = getProgramLayers(selectedItem);
+    const nextLayers = current.map((l) => (l.id === layerId ? { ...l, ...patch } : l));
+    commitLayersForSelected(nextLayers);
+  };
+
+  const addColorBlockLayer = () => {
+    if (!selectedItem) return;
+    const existing = getProgramLayers(selectedItem);
+    const newLayer: ProgramLayer = {
+      id: createId('lyr'),
+      name: `色块 ${existing.length + 1}`,
+      type: 'color',
+      x: existing.length === 0 ? 0 : 20,
+      y: existing.length === 0 ? 0 : 20,
+      width: existing.length === 0 ? 100 : 40,
+      height: existing.length === 0 ? 100 : 40,
+      opacity: 100,
+      visible: true,
+      locked: false,
+      fitMode: 'contain',
+      color: '#1E293B',
+      startTime: 0,
+      endTime: 0,
+      loop: false,
+      volume: 85,
+      muted: false,
+    };
+    commitLayersForSelected([newLayer, ...existing]);
+    setSelectedLayerId(newLayer.id);
+    setInspectorTab('layer');
+  };
+
+  const moveLayerOrder = (layerId: string, mode: 'up' | 'down' | 'top' | 'bottom') => {
+    if (!selectedItem) return;
+    const list = [...getProgramLayers(selectedItem)];
+    const idx = list.findIndex((l) => l.id === layerId);
+    if (idx < 0) return;
+    const [target] = list.splice(idx, 1);
+    if (mode === 'top') list.unshift(target);
+    else if (mode === 'bottom') list.push(target);
+    else if (mode === 'up') list.splice(Math.max(0, idx - 1), 0, target);
+    else list.splice(Math.min(list.length, idx + 1), 0, target);
+    commitLayersForSelected(list);
+  };
+
+  const duplicateLayer = (layerId: string) => {
+    if (!selectedItem) return;
+    const list = [...getProgramLayers(selectedItem)];
+    const idx = list.findIndex((l) => l.id === layerId);
+    if (idx < 0) return;
+    const src = list[idx];
+    const copy: ProgramLayer = {
+      ...src,
+      id: createId('lyr'),
+      name: `${src.name} 副本`,
+      x: Math.min(80, src.x + 4),
+      y: Math.min(80, src.y + 4),
+    };
+    list.splice(idx, 0, copy);
+    commitLayersForSelected(list);
+    setSelectedLayerId(copy.id);
+  };
+
+  const removeLayer = (layerId: string) => {
+    if (!selectedItem) return;
+    const list = getProgramLayers(selectedItem).filter((l) => l.id !== layerId);
+    commitLayersForSelected(list);
+    setSelectedLayerId(list[0]?.id || null);
+  };
+
+  const applyLayerPreset = (
+    layerId: string,
+    preset: 'full' | 'center' | 'left' | 'right' | 'pip'
+  ) => {
+    switch (preset) {
+      case 'full':
+        updateLayer(layerId, { x: 0, y: 0, width: 100, height: 100 });
+        break;
+      case 'center':
+        updateLayer(layerId, { x: 15, y: 15, width: 70, height: 70 });
+        break;
+      case 'left':
+        updateLayer(layerId, { x: 0, y: 0, width: 50, height: 100 });
+        break;
+      case 'right':
+        updateLayer(layerId, { x: 50, y: 0, width: 50, height: 100 });
+        break;
+      case 'pip':
+        updateLayer(layerId, { x: 66, y: 62, width: 30, height: 30 });
+        break;
     }
   };
 
@@ -388,44 +647,262 @@ export function StudioPage({
     });
   };
 
-  // Batch operations
-  const toggleCheck = (id: string) => {
-    setCheckedIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
+  const buildCueContextMenu = (idx: number | null): ContextMenuItem[] => {
+    if (idx === null || idx < 0 || idx >= items.length) {
+      return [
+        {
+          id: 'open-lib',
+          label: '从素材库添加...',
+          onClick: onOpenMediaLibrary,
+        },
+        {
+          id: 'add-video',
+          label: '上传视频...',
+          onClick: () => {
+            insertAtRef.current = null;
+            videoInputRef.current?.click();
+          },
+        },
+        {
+          id: 'add-image',
+          label: '上传图片...',
+          onClick: () => {
+            insertAtRef.current = null;
+            imageInputRef.current?.click();
+          },
+        },
+        {
+          id: 'add-blank',
+          label: '新建空白页',
+          onClick: () => handleAddBlank(),
+        },
+        {
+          id: 'import-pptx',
+          label: '导入 PPTX...',
+          onClick: () => onOpenImportModal(),
+        },
+        { id: 'div-1', divider: true },
+        {
+          id: 'toggle-multi',
+          label: multiSelectMode ? '退出多选' : '开启多选模式',
+          onClick: onToggleMultiSelect,
+        },
+      ];
+    }
+
+    const item = items[idx];
+    return [
+      {
+        id: 'rehearse-here',
+        label: '从此处排练',
+        onClick: () => onStartRehearsalAt(idx),
+      },
+      {
+        id: 'sim-transition',
+        label: '模拟切入预览',
+        onClick: () => {
+          onSelectId(item.id);
+          setPreviewTransitionSeq((s) => s + 1);
+        },
+      },
+      { id: 'div-a', divider: true },
+      {
+        id: 'insert-before',
+        label: '在上方插入',
+        children: [
+          {
+            id: 'ins-b-vid',
+            label: '视频...',
+            onClick: () => {
+              insertAtRef.current = idx;
+              videoInputRef.current?.click();
+            },
+          },
+          {
+            id: 'ins-b-img',
+            label: '图片...',
+            onClick: () => {
+              insertAtRef.current = idx;
+              imageInputRef.current?.click();
+            },
+          },
+          {
+            id: 'ins-b-blank',
+            label: '空白页',
+            onClick: () => handleAddBlank(idx),
+          },
+          {
+            id: 'ins-b-pptx',
+            label: '导入 PPTX...',
+            onClick: () => onOpenImportModal(idx),
+          },
+        ],
+      },
+      {
+        id: 'insert-after',
+        label: '在下方插入',
+        children: [
+          {
+            id: 'ins-a-vid',
+            label: '视频...',
+            onClick: () => {
+              insertAtRef.current = idx + 1;
+              videoInputRef.current?.click();
+            },
+          },
+          {
+            id: 'ins-a-img',
+            label: '图片...',
+            onClick: () => {
+              insertAtRef.current = idx + 1;
+              imageInputRef.current?.click();
+            },
+          },
+          {
+            id: 'ins-a-blank',
+            label: '空白页',
+            onClick: () => handleAddBlank(idx + 1),
+          },
+          {
+            id: 'ins-a-pptx',
+            label: '导入 PPTX...',
+            onClick: () => onOpenImportModal(idx + 1),
+          },
+        ],
+      },
+      { id: 'div-b', divider: true },
+      {
+        id: 'move-up',
+        label: '上移一项',
+        disabled: idx <= 0,
+        onClick: () => handleMoveItem(idx, -1),
+      },
+      {
+        id: 'move-down',
+        label: '下移一项',
+        disabled: idx >= items.length - 1,
+        onClick: () => handleMoveItem(idx, 1),
+      },
+      {
+        id: 'duplicate',
+        label: '复制节目',
+        onClick: () => handleDuplicateItem(idx),
+      },
+      {
+        id: 'rename',
+        label: '编辑参数',
+        onClick: () => {
+          onSelectId(item.id);
+          setInspectorTab('program');
+          setMobilePane('inspector');
+          window.setTimeout(() => {
+            nameInputRef.current?.focus();
+            nameInputRef.current?.select();
+          }, 40);
+        },
+      },
+      { id: 'div-c', divider: true },
+      {
+        id: 'delete',
+        label: '删除',
+        shortcut: 'Del',
+        danger: true,
+        onClick: () => handleDeleteItem(idx),
+      },
+    ];
   };
 
-  const handleBatchDelete = () => {
-    if (checkedIds.length === 0) return;
-    const set = new Set(checkedIds);
-    const next = items.filter((it) => !set.has(it.id));
-    onCommitItems(next);
-    setCheckedIds([]);
-  };
+  const buildLayerContextMenu = (layerId: string): ContextMenuItem[] => {
+    const layerIdx = activeLayers.findIndex((l) => l.id === layerId);
+    const layer = layerIdx >= 0 ? activeLayers[layerIdx] : null;
+    if (!layer) return [];
 
-  const handleBatchApplyTransition = () => {
-    if (checkedIds.length === 0) return;
-    const set = new Set(checkedIds);
-    const next = items.map((it) =>
-      set.has(it.id)
-        ? {
-            ...it,
-            inheritGlobalTransition: false,
-            transitionType: batchTransition,
-            transitionDuration: batchTransitionDur,
-          }
-        : it
-    );
-    onCommitItems(next);
-  };
-
-  const handleBatchApplyVolume = () => {
-    if (checkedIds.length === 0) return;
-    const set = new Set(checkedIds);
-    const next = items.map((it) =>
-      set.has(it.id) ? { ...it, volume: batchVolume } : it
-    );
-    onCommitItems(next);
+    return [
+      {
+        id: 'lyr-layout',
+        label: '画布布局',
+        children: [
+          {
+            id: 'preset-full',
+            label: '铺满全屏',
+            onClick: () => applyLayerPreset(layerId, 'full'),
+          },
+          {
+            id: 'preset-center',
+            label: '居中缩放',
+            onClick: () => applyLayerPreset(layerId, 'center'),
+          },
+          {
+            id: 'preset-left',
+            label: '左半屏',
+            onClick: () => applyLayerPreset(layerId, 'left'),
+          },
+          {
+            id: 'preset-right',
+            label: '右半屏',
+            onClick: () => applyLayerPreset(layerId, 'right'),
+          },
+          {
+            id: 'preset-pip',
+            label: '右下角画中画',
+            onClick: () => applyLayerPreset(layerId, 'pip'),
+          },
+        ],
+      },
+      {
+        id: 'lyr-order',
+        label: '图层层级',
+        children: [
+          {
+            id: 'ord-top',
+            label: '置于顶层',
+            disabled: layerIdx <= 0,
+            onClick: () => moveLayerOrder(layerId, 'top'),
+          },
+          {
+            id: 'ord-up',
+            label: '上移一层',
+            disabled: layerIdx <= 0,
+            onClick: () => moveLayerOrder(layerId, 'up'),
+          },
+          {
+            id: 'ord-down',
+            label: '下移一层',
+            disabled: layerIdx >= activeLayers.length - 1,
+            onClick: () => moveLayerOrder(layerId, 'down'),
+          },
+          {
+            id: 'ord-bot',
+            label: '置于底层',
+            disabled: layerIdx >= activeLayers.length - 1,
+            onClick: () => moveLayerOrder(layerId, 'bottom'),
+          },
+        ],
+      },
+      { id: 'div-l1', divider: true },
+      {
+        id: 'lyr-vis',
+        label: layer.visible ? '隐藏图层' : '显示图层',
+        onClick: () => updateLayer(layerId, { visible: !layer.visible }),
+      },
+      {
+        id: 'lyr-lock',
+        label: layer.locked ? '解锁位置' : '锁定位置',
+        onClick: () => updateLayer(layerId, { locked: !layer.locked }),
+      },
+      {
+        id: 'lyr-dup',
+        label: '复制图层',
+        onClick: () => duplicateLayer(layerId),
+      },
+      { id: 'div-l2', divider: true },
+      {
+        id: 'lyr-del',
+        label: '移除图层',
+        danger: true,
+        onClick: () => removeLayer(layerId),
+      },
+    ];
   };
 
   const renderThumbnail = (item: ProgramItem) => {
@@ -434,13 +911,13 @@ export function StudioPage({
         <img
           src={item.thumbnailDataUrl}
           alt={item.name}
-          className="w-14 h-8 rounded object-cover bg-[#0B0D11] shrink-0"
+          className="w-12 h-7 rounded object-cover bg-[#0B0D11] shrink-0"
         />
       );
     }
     return (
       <div
-        className="w-14 h-8 rounded border border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-center shrink-0"
+        className="w-12 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-center shrink-0"
         style={{ backgroundColor: item.type === 'blank' ? item.bgColor : '#1E293B' }}
       >
         {item.type === 'video' ? (
@@ -455,6 +932,12 @@ export function StudioPage({
   };
 
   const computeDisplayDuration = (item: ProgramItem) => {
+    const layers = getProgramLayers(item);
+    const vid = layers.find((l) => l.visible && l.type === 'video');
+    if (vid) {
+      const end = vid.endTime > 0 ? vid.endTime : vid.naturalDuration || item.duration;
+      return formatDurationCompact(Math.max(0, end - vid.startTime));
+    }
     if (item.type === 'video') {
       const end = item.endTime > 0 ? item.endTime : item.naturalDuration || item.duration;
       return formatDurationCompact(Math.max(0, end - item.startTime));
@@ -468,8 +951,13 @@ export function StudioPage({
       : selectedItem.transitionType
     : defaults.transitionType;
 
+  const primaryVideoLayer =
+    activeLayers.find((l) => l.visible && l.type === 'video' && l.id === selectedLayerId) ||
+    activeLayers.find((l) => l.visible && l.type === 'video') ||
+    null;
+
   return (
-    <div className="flex-1 flex flex-col min-h-0 overflow-hidden pb-14 md:pb-0">
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Mobile Sub-Pane Switcher */}
       <div className="lg:hidden shrink-0 border-b border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#181C22] px-3 py-2 grid grid-cols-3 gap-1.5">
         {(
@@ -502,7 +990,7 @@ export function StudioPage({
         multiple
         className="hidden"
         onChange={(e) => {
-          void handleAddVideos(e.target.files);
+          void handleAddFilesAsCues(e.target.files);
           e.target.value = '';
         }}
       />
@@ -513,18 +1001,7 @@ export function StudioPage({
         multiple
         className="hidden"
         onChange={(e) => {
-          void handleAddImages(e.target.files);
-          e.target.value = '';
-        }}
-      />
-      <input
-        ref={rebindInputRef}
-        type="file"
-        accept="video/*,image/*"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void handleRebindMedia(f);
+          void handleAddFilesAsCues(e.target.files);
           e.target.value = '';
         }}
       />
@@ -540,388 +1017,379 @@ export function StudioPage({
         }}
       />
 
-      {/* 3-Column Workstation Grid */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[360px_1fr_340px]">
-        {/* LEFT COLUMN: Cue List */}
+      {/* 3-Column OBS-inspired Studio Workstation */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr_320px]">
+        {/* LEFT COLUMN: Stacked Cues (Scenes) + Layers (Sources) */}
         <aside
           className={`${
             mobilePane === 'list' ? 'flex' : 'hidden lg:flex'
           } flex-col min-h-0 border-r border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#181C22]`}
         >
-          {/* Add Material Toolbar */}
-          <div className="p-3 border-b border-[#E2E8F0] dark:border-[#2D3542] space-y-2 shrink-0">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                onClick={() => {
-                  insertAfterRef.current = null;
-                  videoInputRef.current?.click();
-                }}
-                className="h-8 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>视频</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  insertAfterRef.current = null;
-                  imageInputRef.current?.click();
-                }}
-                className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] hover:bg-[#E2E8F0] dark:hover:bg-[#2D3542] text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>图片</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  insertAfterRef.current = null;
-                  handleAddBlank();
-                }}
-                className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] hover:bg-[#E2E8F0] dark:hover:bg-[#2D3542] text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                空白页
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenImportPage}
-                className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] hover:bg-[#E2E8F0] dark:hover:bg-[#2D3542] text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                导入PPT
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={!canUndo}
-                  onClick={onUndo}
-                  title="撤销 (Ctrl+Z)"
-                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] disabled:opacity-40 text-xs text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  <span>撤销</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!canRedo}
-                  onClick={onRedo}
-                  title="重做 (Ctrl+Y)"
-                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] disabled:opacity-40 text-xs text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Redo2 className="w-3.5 h-3.5" />
-                  <span>重做</span>
-                </button>
+          {/* TOP HALF: Cue / Scene List */}
+          <div className="flex-[55] min-h-0 flex flex-col border-b border-[#E2E8F0] dark:border-[#2D3542]">
+            <div className="h-10 px-3 border-b border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                  节目列表
+                </span>
+                <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8]">
+                  {items.length}
+                </span>
               </div>
 
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => {
-                    setMultiSelectMode((m) => !m);
-                    setCheckedIds([]);
+                    insertAtRef.current = null;
+                    handleAddBlank();
                   }}
-                  className={`h-7 px-2 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                    multiSelectMode
-                      ? 'bg-[#2563EB] text-white'
-                      : 'border border-[#E2E8F0] dark:border-[#2D3542] text-[#475569] dark:text-[#94A3B8]'
-                  }`}
+                  title="新建空白节目"
+                  className="h-7 px-2 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  多选
+                  <Plus className="w-3 h-3" />
+                  <span>新建空白</span>
                 </button>
-
-                {confirmClear ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenAssetPicker('create_cue')}
+                  title="从素材库选择素材新建节目"
+                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  从素材建
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenImportModal()}
+                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  PPT
+                </button>
+                {multiSelectMode && checkedIds.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => {
-                      onCommitItems([]);
-                      setConfirmClear(false);
-                    }}
-                    className="h-7 px-2 rounded bg-[#DC2626] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={onOpenBatchModal}
+                    className="h-7 px-2 rounded bg-[#2563EB] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    确认清空
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={items.length === 0}
-                    onClick={() => setConfirmClear(true)}
-                    onMouseLeave={() => setConfirmClear(false)}
-                    className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] disabled:opacity-40 text-xs text-[#64748B] dark:text-[#94A3B8] hover:text-[#DC2626] whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    清空
+                    批改
                   </button>
                 )}
               </div>
             </div>
-          </div>
 
-          {/* Batch Edit Bar */}
-          {multiSelectMode && (
-            <div className="p-3 border-b border-[#E2E8F0] dark:border-[#2D3542] bg-[#F1F5F9] dark:bg-[#111418] space-y-2 shrink-0">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCheckedIds(
-                        checkedIds.length === items.length ? [] : items.map((i) => i.id)
-                      )
-                    }
-                    className="h-7 px-2 rounded border border-[#CBD5E1] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {checkedIds.length === items.length ? '取消全选' : '全选'}
-                  </button>
-                  <span className="text-xs font-mono-tabular text-[#475569] dark:text-[#94A3B8]">
-                    已选 {checkedIds.length}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={checkedIds.length === 0}
-                  onClick={handleBatchDelete}
-                  className="h-7 px-2.5 rounded bg-[#DC2626] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  批量删除
-                </button>
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <select
-                  value={batchTransition}
-                  onChange={(e) => setBatchTransition(e.target.value as TransitionType)}
-                  className="h-7 px-2 rounded bg-[#FFFFFF] dark:bg-[#222832] border border-[#CBD5E1] dark:border-[#2D3542] text-xs flex-1 min-w-0"
-                >
-                  <option value="fade">淡入淡出</option>
-                  <option value="slide">水平滑动</option>
-                  <option value="dissolve">交叉溶解</option>
-                  <option value="none">直接切换</option>
-                </select>
-                <input
-                  type="number"
-                  min={0}
-                  max={5}
-                  step={0.5}
-                  value={batchTransitionDur}
-                  onChange={(e) => setBatchTransitionDur(Number(e.target.value) || 0)}
-                  className="h-7 w-14 px-2 rounded bg-[#FFFFFF] dark:bg-[#222832] border border-[#CBD5E1] dark:border-[#2D3542] text-xs font-mono-tabular"
-                />
-                <button
-                  type="button"
-                  disabled={checkedIds.length === 0}
-                  onClick={handleBatchApplyTransition}
-                  className="h-7 px-2.5 rounded bg-[#2563EB] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  改转场
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-[#475569] dark:text-[#94A3B8] whitespace-nowrap">
-                  音量
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={batchVolume}
-                  onChange={(e) => setBatchVolume(Number(e.target.value))}
-                  className="flex-1 accent-[#2563EB]"
-                />
-                <span className="text-xs font-mono-tabular w-8 text-right">{batchVolume}</span>
-                <button
-                  type="button"
-                  disabled={checkedIds.length === 0}
-                  onClick={handleBatchApplyVolume}
-                  className="h-7 px-2.5 rounded bg-[#2563EB] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  改音量
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Selected Cue Quick Actions */}
-          {selectedItem && !multiSelectMode && (
-            <div className="px-3 py-2 border-b border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#14181F] flex items-center justify-between gap-1 shrink-0">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={selectedIndex <= 0}
-                  onClick={() => handleMoveItem(selectedIndex, -1)}
-                  title="上移"
-                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] disabled:opacity-40 text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <ArrowUp className="w-3 h-3" />
-                  <span>上移</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={selectedIndex < 0 || selectedIndex >= items.length - 1}
-                  onClick={() => handleMoveItem(selectedIndex, 1)}
-                  title="下移"
-                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] disabled:opacity-40 text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <ArrowDown className="w-3 h-3" />
-                  <span>下移</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    insertAfterRef.current = selectedIndex;
-                    videoInputRef.current?.click();
+            <div
+              className="flex-1 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#2D3542]"
+              onContextMenu={(e) => {
+                if (e.target === e.currentTarget) {
+                  e.preventDefault();
+                  setCtxMenu({ kind: 'cue', x: e.clientX, y: e.clientY, targetIndex: null });
+                }
+              }}
+            >
+              {items.length === 0 ? (
+                <div
+                  className="h-full min-h-[160px] flex flex-col items-center justify-center p-4 text-center"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setCtxMenu({ kind: 'cue', x: e.clientX, y: e.clientY, targetIndex: null });
                   }}
-                  title="在此项后插入视频"
-                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-xs whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  插入
-                </button>
-              </div>
+                  <p className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                    暂无节目
+                  </p>
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-1">
+                    右键或使用上方工具栏添加
+                  </p>
+                </div>
+              ) : (
+                items.map((item, idx) => {
+                  const isSelected = item.id === selectedId;
+                  const isChecked = checkedIds.includes(item.id);
+                  const isDropTarget = dropTargetIndex === idx && dragIndex !== idx;
+                  const layerCount = getProgramLayers(item).length;
 
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => handleDuplicateItem(selectedIndex)}
-                  title="复制"
-                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Copy className="w-3 h-3" />
-                  <span>复制</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDeleteItem(selectedIndex)}
-                  title="删除"
-                  className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] hover:border-[#DC2626] hover:text-[#DC2626] text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>删除</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Cue List Items */}
-          <div className="flex-1 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#2D3542]">
-            {items.length === 0 ? (
-              <div className="py-16 px-4 text-center">
-                <p className="text-sm font-medium text-[#0F172A] dark:text-[#F3F4F6]">
-                  节目列表为空
-                </p>
-                <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
-                  请从上方添加视频、图片或导入 PPT
-                </p>
-              </div>
-            ) : (
-              items.map((item, idx) => {
-                const isSelected = item.id === selectedId;
-                const isChecked = checkedIds.includes(item.id);
-                const isDropTarget = dropTargetIndex === idx && dragIndex !== idx;
-
-                return (
-                  <div
-                    key={item.id}
-                    draggable={!multiSelectMode}
-                    onDragStart={() => setDragIndex(idx)}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDropTargetIndex(idx);
-                    }}
-                    onDragLeave={() => {
-                      if (dropTargetIndex === idx) setDropTargetIndex(null);
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      if (dragIndex !== null && dragIndex !== idx) {
-                        const next = [...items];
-                        const [moved] = next.splice(dragIndex, 1);
-                        next.splice(idx, 0, moved);
-                        onCommitItems(next);
-                      }
-                      setDragIndex(null);
-                      setDropTargetIndex(null);
-                    }}
-                    onDragEnd={() => {
-                      setDragIndex(null);
-                      setDropTargetIndex(null);
-                    }}
-                    onClick={() => {
-                      if (multiSelectMode) {
-                        toggleCheck(item.id);
-                      } else {
-                        setSelectedId(item.id);
-                      }
-                    }}
-                    className={`px-3 py-2.5 flex items-center gap-2.5 cursor-pointer transition-colors ${
-                      isDropTarget ? 'border-t-2 border-t-[#2563EB]' : ''
-                    } ${
-                      isSelected && !multiSelectMode
-                        ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
-                        : 'hover:bg-[#F8FAFC] dark:hover:bg-[#1F252E]'
-                    }`}
-                  >
-                    {multiSelectMode ? (
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        onChange={() => toggleCheck(item.id)}
-                        onClick={(e) => e.stopPropagation()}
-                        className="w-4 h-4 accent-[#2563EB] shrink-0"
-                      />
-                    ) : (
-                      <GripVertical className="w-3.5 h-3.5 text-[#94A3B8] shrink-0 cursor-grab" />
-                    )}
-
-                    <span
-                      className={`w-5 text-xs font-mono-tabular shrink-0 ${
-                        isSelected
-                          ? 'text-[#2563EB] font-semibold'
-                          : 'text-[#64748B] dark:text-[#94A3B8]'
+                  return (
+                    <div
+                      key={item.id}
+                      draggable={!multiSelectMode}
+                      onDragStart={() => setDragIndex(idx)}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDropTargetIndex(idx);
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetIndex === idx) setDropTargetIndex(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragIndex !== null && dragIndex !== idx) {
+                          const next = [...items];
+                          const [moved] = next.splice(dragIndex, 1);
+                          next.splice(idx, 0, moved);
+                          onCommitItems(next);
+                        }
+                        setDragIndex(null);
+                        setDropTargetIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragIndex(null);
+                        setDropTargetIndex(null);
+                      }}
+                      onClick={() => {
+                        if (multiSelectMode) {
+                          onToggleCheckId(item.id);
+                        } else {
+                          onSelectId(item.id);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSelectId(item.id);
+                        setCtxMenu({ kind: 'cue', x: e.clientX, y: e.clientY, targetIndex: idx });
+                      }}
+                      className={`px-3 py-2 flex items-center gap-2 cursor-pointer transition-colors ${
+                        isDropTarget ? 'border-t-2 border-t-[#2563EB]' : ''
+                      } ${
+                        isSelected && !multiSelectMode
+                          ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
+                          : 'hover:bg-[#F8FAFC] dark:hover:bg-[#1F252E]'
                       }`}
                     >
-                      {String(idx + 1).padStart(2, '0')}
-                    </span>
+                      {multiSelectMode ? (
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => onToggleCheckId(item.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="w-4 h-4 accent-[#2563EB] shrink-0"
+                        />
+                      ) : (
+                        <GripVertical className="w-3.5 h-3.5 text-[#94A3B8] shrink-0 cursor-grab" />
+                      )}
 
-                    {renderThumbnail(item)}
+                      <span
+                        className={`w-5 text-xs font-mono-tabular shrink-0 ${
+                          isSelected
+                            ? 'text-[#2563EB] font-semibold'
+                            : 'text-[#64748B] dark:text-[#94A3B8]'
+                        }`}
+                      >
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium text-[#0F172A] dark:text-[#F3F4F6] truncate">
-                        {item.name}
-                      </div>
-                      <div className="text-xs text-[#64748B] dark:text-[#94A3B8] font-mono-tabular flex items-center gap-1.5">
-                        <span>{getProgramTypeLabel(item.type)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{computeDisplayDuration(item)}</span>
-                        {item.notes ? (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>有备注</span>
-                          </>
-                        ) : null}
+                      {renderThumbnail(item)}
+
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                          {item.name}
+                        </div>
+                        <div className="text-[11px] text-[#64748B] dark:text-[#94A3B8] font-mono-tabular flex items-center gap-1.5">
+                          <span>{getProgramTypeLabel(item.type)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{computeDisplayDuration(item)}</span>
+                          {layerCount > 1 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{layerCount}层</span>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })
-            )}
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* BOTTOM HALF: OBS Sources / Layers for Selected Cue */}
+          <div className="flex-[45] min-h-0 flex flex-col">
+            <div className="h-10 px-3 border-b border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-between gap-2 shrink-0 bg-[#F8FAFC] dark:bg-[#14181F]">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                  图层来源
+                </span>
+                {selectedItem && (
+                  <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8]">
+                    {activeLayers.length}
+                  </span>
+                )}
+              </div>
+
+              {selectedItem && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenAssetPicker('add_layers')}
+                    className="h-7 px-2 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3 h-3" />
+                    <span>选择素材</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={addColorBlockLayer}
+                    className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    色块
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#2D3542]">
+              {!selectedItem ? (
+                <div className="p-4 text-center text-xs text-[#64748B] dark:text-[#94A3B8]">
+                  选择节目查看图层
+                </div>
+              ) : activeLayers.length === 0 ? (
+                <div className="p-4 text-center text-xs text-[#64748B] dark:text-[#94A3B8]">
+                  当前为空白画布，可从素材库置入图层
+                </div>
+              ) : (
+                activeLayers.map((layer, lIdx) => {
+                  const isLayerSel = layer.id === selectedLayer?.id;
+                  const isLayerDrop =
+                    dropLayerIndex === lIdx && dragLayerIndex !== lIdx;
+                  return (
+                    <div
+                      key={layer.id}
+                      draggable
+                      onDragStart={() => setDragLayerIndex(lIdx)}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDropLayerIndex(lIdx);
+                      }}
+                      onDragLeave={() => {
+                        if (dropLayerIndex === lIdx) setDropLayerIndex(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragLayerIndex !== null && dragLayerIndex !== lIdx) {
+                          const list = [...activeLayers];
+                          const [moved] = list.splice(dragLayerIndex, 1);
+                          list.splice(lIdx, 0, moved);
+                          commitLayersForSelected(list);
+                        }
+                        setDragLayerIndex(null);
+                        setDropLayerIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragLayerIndex(null);
+                        setDropLayerIndex(null);
+                      }}
+                      onClick={() => {
+                        setSelectedLayerId(layer.id);
+                        setInspectorTab('layer');
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedLayerId(layer.id);
+                        setCtxMenu({ kind: 'layer', x: e.clientX, y: e.clientY, layerId: layer.id });
+                      }}
+                      className={`px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                        isLayerDrop ? 'border-t-2 border-t-[#2563EB]' : ''
+                      } ${
+                        isLayerSel
+                          ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
+                          : 'hover:bg-[#F8FAFC] dark:hover:bg-[#1F252E]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <GripVertical className="w-3 h-3 text-[#94A3B8] shrink-0 cursor-grab" />
+                        {layer.type === 'video' ? (
+                          <Film className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                        ) : layer.type === 'image' ? (
+                          <ImageIcon className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                        )}
+                        <span
+                          className={`text-xs truncate ${
+                            layer.visible
+                              ? 'text-[#0F172A] dark:text-[#F3F4F6] font-medium'
+                              : 'text-[#94A3B8] line-through'
+                          }`}
+                        >
+                          {layer.name}
+                        </span>
+                      </div>
+
+                      <div
+                        className="flex items-center gap-0.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          disabled={lIdx <= 0}
+                          onClick={() => moveLayerOrder(layer.id, 'up')}
+                          title="上移图层"
+                          className="w-6 h-6 rounded flex items-center justify-center text-[#64748B] disabled:opacity-30 hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer"
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={lIdx >= activeLayers.length - 1}
+                          onClick={() => moveLayerOrder(layer.id, 'down')}
+                          title="下移图层"
+                          className="w-6 h-6 rounded flex items-center justify-center text-[#64748B] disabled:opacity-30 hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer"
+                        >
+                          <ArrowDown className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateLayer(layer.id, { visible: !layer.visible })}
+                          title={layer.visible ? '隐藏' : '显示'}
+                          className="w-6 h-6 rounded flex items-center justify-center text-[#64748B] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer"
+                        >
+                          {layer.visible ? (
+                            <Eye className="w-3.5 h-3.5" />
+                          ) : (
+                            <EyeOff className="w-3.5 h-3.5 text-[#94A3B8]" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateLayer(layer.id, { locked: !layer.locked })}
+                          title={layer.locked ? '解锁' : '锁定'}
+                          className="w-6 h-6 rounded flex items-center justify-center text-[#64748B] hover:text-[#0F172A] dark:hover:text-[#F3F4F6] cursor-pointer"
+                        >
+                          {layer.locked ? (
+                            <Lock className="w-3 h-3 text-[#D97706]" />
+                          ) : (
+                            <Unlock className="w-3 h-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeLayer(layer.id)}
+                          title="移除"
+                          className="w-6 h-6 rounded flex items-center justify-center text-[#64748B] hover:text-[#DC2626] cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
         </aside>
 
-        {/* CENTER COLUMN: Isolated Preview Window */}
+        {/* CENTER COLUMN: Interactive OBS Canvas + Transport */}
         <main
           className={`${
             mobilePane === 'preview' ? 'flex' : 'hidden lg:flex'
           } flex-col min-h-0 bg-[#F1F5F9] dark:bg-[#111418] p-4 lg:p-5 overflow-y-auto`}
         >
-          <div className="flex items-center justify-between gap-3 mb-3 shrink-0">
+          <div className="w-full max-w-4xl mx-auto flex items-center justify-between gap-3 mb-2.5 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
-                {selectedItem ? selectedItem.name : '编排预览'}
+                {selectedItem ? selectedItem.name : '预览画布'}
               </span>
               {selectedItem && (
                 <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap">
@@ -932,16 +1400,16 @@ export function StudioPage({
 
             <button
               type="button"
-              disabled={items.length === 0}
-              onClick={onOpenRehearsalPage}
-              className="h-8 px-3 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={!selectedItem}
+              onClick={onOpenMediaLibrary}
+              className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#181C22] disabled:opacity-40 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Play className="w-3.5 h-3.5" />
-              <span>排练模拟</span>
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>素材库</span>
             </button>
           </div>
 
-          {/* 16:9 Stage Container */}
+          {/* 16:9 Interactive Multi-Layer OBS Canvas */}
           <div className="w-full max-w-4xl mx-auto aspect-video bg-[#0A0C10] border border-[#E2E8F0] dark:border-[#2D3542] rounded-lg overflow-hidden shrink-0">
             <MediaStage
               item={selectedItem}
@@ -950,6 +1418,22 @@ export function StudioPage({
               forceFallback={previewFallbackTest}
               transitionTrigger={previewTransitionSeq}
               seekRequest={seekReq}
+              editable
+              selectedLayerId={selectedLayer?.id || null}
+              onSelectLayer={(lid) => {
+                setSelectedLayerId(lid);
+                setInspectorTab('layer');
+              }}
+              onCommitLayerRect={(lid, rect) => updateLayer(lid, rect)}
+              onLayerContextMenu={(e, lid) =>
+                setCtxMenu({ kind: 'layer', x: e.clientX, y: e.clientY, layerId: lid })
+              }
+              onDropFilesOnStage={(files, xPct, yPct) => {
+                void handleDropFilesOnStage(files, xPct, yPct);
+              }}
+              onDropAssetIdOnStage={(assetId, xPct, yPct) => {
+                onDropAssetOnStage(assetId, xPct, yPct);
+              }}
               onTimeUpdate={(curr, dur) => {
                 setPreviewCurrentSec(curr);
                 setPreviewEffectiveDur(dur);
@@ -965,21 +1449,21 @@ export function StudioPage({
               <div className="flex items-center gap-3">
                 <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] w-14 shrink-0">
                   {formatTimecode(
-                    selectedItem.type === 'video'
-                      ? Math.max(0, previewCurrentSec - selectedItem.startTime)
+                    primaryVideoLayer
+                      ? Math.max(0, previewCurrentSec - primaryVideoLayer.startTime)
                       : previewCurrentSec
                   )}
                 </span>
                 <input
                   type="range"
-                  min={selectedItem.type === 'video' ? selectedItem.startTime : 0}
+                  min={primaryVideoLayer ? primaryVideoLayer.startTime : 0}
                   max={
-                    selectedItem.type === 'video'
+                    primaryVideoLayer
                       ? Math.max(
-                          selectedItem.startTime + 0.1,
-                          selectedItem.endTime > 0
-                            ? selectedItem.endTime
-                            : selectedItem.naturalDuration || selectedItem.duration
+                          primaryVideoLayer.startTime + 0.1,
+                          primaryVideoLayer.endTime > 0
+                            ? primaryVideoLayer.endTime
+                            : primaryVideoLayer.naturalDuration || selectedItem.duration
                         )
                       : Math.max(1, selectedItem.duration)
                   }
@@ -988,8 +1472,12 @@ export function StudioPage({
                   onChange={(e) => {
                     const val = Number(e.target.value);
                     setPreviewCurrentSec(val);
-                    if (selectedItem.type === 'video') {
-                      setSeekReq((prev) => ({ time: val, seq: (prev?.seq || 0) + 1 }));
+                    if (primaryVideoLayer) {
+                      setSeekReq((prev) => ({
+                        time: val,
+                        seq: (prev?.seq || 0) + 1,
+                        layerId: primaryVideoLayer.id,
+                      }));
                     }
                   }}
                   className="flex-1 accent-[#2563EB]"
@@ -1026,11 +1514,14 @@ export function StudioPage({
                   disabled={!selectedItem}
                   onClick={() => {
                     setPreviewPlaying(false);
-                    const resetT =
-                      selectedItem?.type === 'video' ? selectedItem.startTime : 0;
+                    const resetT = primaryVideoLayer ? primaryVideoLayer.startTime : 0;
                     setPreviewCurrentSec(resetT);
-                    if (selectedItem?.type === 'video') {
-                      setSeekReq((prev) => ({ time: resetT, seq: (prev?.seq || 0) + 1 }));
+                    if (primaryVideoLayer) {
+                      setSeekReq((prev) => ({
+                        time: resetT,
+                        seq: (prev?.seq || 0) + 1,
+                        layerId: primaryVideoLayer.id,
+                      }));
                     }
                   }}
                   className="h-9 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
@@ -1087,342 +1578,552 @@ export function StudioPage({
           </div>
         </main>
 
-        {/* RIGHT COLUMN: Inspector Panel */}
+        {/* RIGHT COLUMN: Tabbed Inspector (Layer Transform vs Program Settings) */}
         <aside
           className={`${
             mobilePane === 'inspector' ? 'flex' : 'hidden lg:flex'
-          } flex-col min-h-0 border-l border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#181C22] overflow-y-auto`}
+          } flex-col min-h-0 border-l border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#181C22]`}
         >
           {!selectedItem ? (
             <div className="p-6 text-center text-sm text-[#64748B] dark:text-[#94A3B8]">
               选中节目以配置参数
             </div>
           ) : (
-            <div className="divide-y divide-[#E2E8F0] dark:divide-[#2D3542]">
-              {/* Basic Info */}
-              <div className="p-4 space-y-3">
-                <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                  基础信息
-                </h3>
-                <div>
-                  <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
-                    节目名称
-                  </label>
-                  <input
-                    type="text"
-                    value={selectedItem.name}
-                    onChange={(e) => updateSelectedItem({ name: e.target.value })}
-                    className="w-full h-9 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-sm focus:outline-none focus:border-[#2563EB]"
-                  />
-                </div>
-
-                {selectedItem.type !== 'blank' && (
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
-                      {selectedItem.mediaName || '未关联本地素材'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => rebindInputRef.current?.click()}
-                      className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Upload className="w-3 h-3" />
-                      <span>替换素材</span>
-                    </button>
-                  </div>
-                )}
+            <>
+              <div className="h-10 px-3 border-b border-[#E2E8F0] dark:border-[#2D3542] grid grid-cols-2 gap-1.5 items-center shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab('layer')}
+                  className={`h-7 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                    inspectorTab === 'layer'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
+                  }`}
+                >
+                  图层属性
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab('program')}
+                  className={`h-7 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                    inspectorTab === 'program'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
+                  }`}
+                >
+                  节目参数
+                </button>
               </div>
 
-              {/* Type-specific Playback Parameters */}
-              {selectedItem.type === 'video' ? (
-                <div className="p-4 space-y-3">
-                  <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                    视频参数
-                  </h3>
-
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
-                        起始秒数
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        step={0.5}
-                        max={
-                          selectedItem.endTime > 0
-                            ? Math.max(0, selectedItem.endTime - 0.5)
-                            : undefined
-                        }
-                        value={selectedItem.startTime}
-                        onChange={(e) =>
-                          updateSelectedItem({
-                            startTime: Math.max(0, Number(e.target.value) || 0),
-                          })
-                        }
-                        className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
-                        结束秒数
-                      </label>
-                      <input
-                        type="number"
-                        min={selectedItem.startTime + 0.5}
-                        step={0.5}
-                        max={selectedItem.naturalDuration || undefined}
-                        value={selectedItem.endTime}
-                        onChange={(e) =>
-                          updateSelectedItem({
-                            endTime: Math.max(
-                              selectedItem.startTime + 0.5,
-                              Number(e.target.value) || 0
-                            ),
-                          })
-                        }
-                        className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs text-[#0F172A] dark:text-[#F3F4F6]">循环播放</span>
-                    <input
-                      type="checkbox"
-                      checked={selectedItem.loop}
-                      onChange={(e) => updateSelectedItem({ loop: e.target.checked })}
-                      className="w-4 h-4 accent-[#2563EB]"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs text-[#0F172A] dark:text-[#F3F4F6]">
-                      播完切下条
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={selectedItem.autoNext}
-                      onChange={(e) => updateSelectedItem({ autoNext: e.target.checked })}
-                      className="w-4 h-4 accent-[#2563EB]"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                        音量
-                      </span>
+              <div className="flex-1 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#2D3542]">
+                {inspectorTab === 'layer' ? (
+                  !selectedLayer ? (
+                    <div className="p-6 text-center space-y-3">
+                      <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+                        当前节目暂无图层
+                      </p>
                       <button
                         type="button"
-                        onClick={() => updateSelectedItem({ muted: !selectedItem.muted })}
-                        className="text-xs text-[#475569] dark:text-[#94A3B8] hover:text-[#2563EB] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                        onClick={onOpenMediaLibrary}
+                        className="h-8 px-3 rounded bg-[#2563EB] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
                       >
-                        {selectedItem.muted ? (
-                          <>
-                            <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />
-                            <span>已静音</span>
-                          </>
-                        ) : (
-                          <>
-                            <Volume2 className="w-3.5 h-3.5" />
-                            <span className="font-mono-tabular">{selectedItem.volume}%</span>
-                          </>
-                        )}
+                        从素材库添加
                       </button>
                     </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      disabled={selectedItem.muted}
-                      value={selectedItem.volume}
-                      onChange={(e) => updateSelectedItem({ volume: Number(e.target.value) })}
-                      className="w-full accent-[#2563EB]"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="p-4 space-y-3">
-                  <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                    画面参数
-                  </h3>
+                  ) : (
+                    <>
+                      <div className="p-4 space-y-3">
+                        <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                          图层信息
+                        </h3>
+                        <div>
+                          <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
+                            图层名称
+                          </label>
+                          <input
+                            type="text"
+                            value={selectedLayer.name}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, { name: e.target.value })
+                            }
+                            className="w-full h-8 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs focus:outline-none focus:border-[#2563EB]"
+                          />
+                        </div>
+                      </div>
 
-                  <div>
-                    <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
-                      停留时长（秒）
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={3600}
-                      step={1}
-                      value={selectedItem.duration}
-                      onChange={(e) =>
-                        updateSelectedItem({ duration: Math.max(1, Number(e.target.value) || 1) })
-                      }
-                      className="w-full h-8 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
-                    />
-                  </div>
+                      <div className="p-4 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            画布变换
+                          </h3>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => applyLayerPreset(selectedLayer.id, 'full')}
+                              className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] whitespace-nowrap cursor-pointer"
+                            >
+                              铺满
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyLayerPreset(selectedLayer.id, 'center')}
+                              className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] whitespace-nowrap cursor-pointer"
+                            >
+                              居中
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyLayerPreset(selectedLayer.id, 'pip')}
+                              className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] whitespace-nowrap cursor-pointer"
+                            >
+                              画中画
+                            </button>
+                          </div>
+                        </div>
 
-                  {selectedItem.type !== 'blank' && (
-                    <div>
-                      <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
-                        缩放模式
-                      </label>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {(
-                          [
-                            { id: 'contain', label: '保持比例' },
-                            { id: 'cover', label: '拉伸填充' },
-                          ] as { id: FitMode; label: string }[]
-                        ).map((mode) => (
-                          <button
-                            key={mode.id}
-                            type="button"
-                            onClick={() => updateSelectedItem({ fitMode: mode.id })}
-                            className={`h-8 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
-                              selectedItem.fitMode === mode.id
-                                ? 'bg-[#2563EB] text-white'
-                                : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
-                            }`}
-                          >
-                            {mode.label}
-                          </button>
-                        ))}
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] text-[#475569] dark:text-[#94A3B8] mb-1">
+                              X 位置 (%)
+                            </label>
+                            <input
+                              type="number"
+                              step={1}
+                              value={selectedLayer.x}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, { x: Number(e.target.value) || 0 })
+                              }
+                              className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#475569] dark:text-[#94A3B8] mb-1">
+                              Y 位置 (%)
+                            </label>
+                            <input
+                              type="number"
+                              step={1}
+                              value={selectedLayer.y}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, { y: Number(e.target.value) || 0 })
+                              }
+                              className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#475569] dark:text-[#94A3B8] mb-1">
+                              宽度 (%)
+                            </label>
+                            <input
+                              type="number"
+                              min={4}
+                              max={200}
+                              step={1}
+                              value={selectedLayer.width}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  width: Math.max(4, Number(e.target.value) || 4),
+                                })
+                              }
+                              className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#475569] dark:text-[#94A3B8] mb-1">
+                              高度 (%)
+                            </label>
+                            <input
+                              type="number"
+                              min={4}
+                              max={200}
+                              step={1}
+                              value={selectedLayer.height}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  height: Math.max(4, Number(e.target.value) || 4),
+                                })
+                              }
+                              className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-[#475569] dark:text-[#94A3B8]">不透明度</span>
+                            <span className="font-mono-tabular">{selectedLayer.opacity}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={selectedLayer.opacity}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, { opacity: Number(e.target.value) })
+                            }
+                            className="w-full accent-[#2563EB]"
+                          />
+                        </div>
+
+                        {selectedLayer.type === 'color' ? (
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                              色块颜色
+                            </span>
+                            <input
+                              type="color"
+                              value={selectedLayer.color}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, { color: e.target.value })
+                              }
+                              className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-transparent cursor-pointer"
+                            />
+                          </div>
+                        ) : (
+                          <div>
+                            <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
+                              缩放模式
+                            </label>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {(
+                                [
+                                  { id: 'contain', label: '保持比例' },
+                                  { id: 'cover', label: '拉伸填充' },
+                                ] as { id: FitMode; label: string }[]
+                              ).map((mode) => (
+                                <button
+                                  key={mode.id}
+                                  type="button"
+                                  onClick={() =>
+                                    updateLayer(selectedLayer.id, { fitMode: mode.id })
+                                  }
+                                  className={`h-8 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                                    selectedLayer.fitMode === mode.id
+                                      ? 'bg-[#2563EB] text-white'
+                                      : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
+                                  }`}
+                                >
+                                  {mode.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {selectedLayer.type === 'video' && (
+                        <div className="p-4 space-y-3">
+                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            视频切片
+                          </h3>
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] text-[#475569] dark:text-[#94A3B8] mb-1">
+                                起始秒数
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step={0.5}
+                                value={selectedLayer.startTime}
+                                onChange={(e) =>
+                                  updateLayer(selectedLayer.id, {
+                                    startTime: Math.max(0, Number(e.target.value) || 0),
+                                  })
+                                }
+                                className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-[#475569] dark:text-[#94A3B8] mb-1">
+                                结束秒数
+                              </label>
+                              <input
+                                type="number"
+                                min={selectedLayer.startTime + 0.5}
+                                step={0.5}
+                                max={selectedLayer.naturalDuration || undefined}
+                                value={selectedLayer.endTime}
+                                onChange={(e) =>
+                                  updateLayer(selectedLayer.id, {
+                                    endTime: Math.max(
+                                      selectedLayer.startTime + 0.5,
+                                      Number(e.target.value) || 0
+                                    ),
+                                  })
+                                }
+                                className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs text-[#0F172A] dark:text-[#F3F4F6]">
+                              循环播放
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={selectedLayer.loop}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, { loop: e.target.checked })
+                              }
+                              className="w-4 h-4 accent-[#2563EB]"
+                            />
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                                音量
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateLayer(selectedLayer.id, { muted: !selectedLayer.muted })
+                                }
+                                className="text-xs text-[#475569] dark:text-[#94A3B8] hover:text-[#2563EB] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                {selectedLayer.muted ? (
+                                  <>
+                                    <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />
+                                    <span>已静音</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="w-3.5 h-3.5" />
+                                    <span className="font-mono-tabular">
+                                      {selectedLayer.volume}%
+                                    </span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              disabled={selectedLayer.muted}
+                              value={selectedLayer.volume}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, { volume: Number(e.target.value) })
+                              }
+                              className="w-full accent-[#2563EB]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )
+                ) : (
+                  <>
+                    <div className="p-4 space-y-3">
+                      <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                        基础信息
+                      </h3>
+                      <div>
+                        <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
+                          节目名称
+                        </label>
+                        <input
+                          ref={nameInputRef}
+                          type="text"
+                          value={selectedItem.name}
+                          onChange={(e) => updateSelectedItem({ name: e.target.value })}
+                          className="w-full h-9 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-sm focus:outline-none focus:border-[#2563EB]"
+                        />
+                      </div>
+
+                      {!primaryVideoLayer && (
+                        <div>
+                          <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
+                            停留时长（秒）
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={3600}
+                            value={selectedItem.duration}
+                            onChange={(e) =>
+                              updateSelectedItem({
+                                duration: Math.max(1, Number(e.target.value) || 1),
+                              })
+                            }
+                            className="w-full h-8 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                          />
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs text-[#0F172A] dark:text-[#F3F4F6]">
+                          播完切下条
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={selectedItem.autoNext}
+                          onChange={(e) =>
+                            updateSelectedItem({ autoNext: e.target.checked })
+                          }
+                          className="w-4 h-4 accent-[#2563EB]"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                          舞台底色
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="color"
+                            value={selectedItem.bgColor}
+                            onChange={(e) => updateSelectedItem({ bgColor: e.target.value })}
+                            className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-transparent cursor-pointer"
+                          />
+                          <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8]">
+                            {selectedItem.bgColor}
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  )}
 
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs text-[#475569] dark:text-[#94A3B8]">背景填充色</span>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="color"
-                        value={selectedItem.bgColor}
-                        onChange={(e) => updateSelectedItem({ bgColor: e.target.value })}
-                        className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-transparent cursor-pointer"
-                      />
-                      <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8]">
-                        {selectedItem.bgColor}
-                      </span>
+                    <div className="p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                          转场效果
+                        </h3>
+                        <label className="flex items-center gap-1.5 text-xs text-[#475569] dark:text-[#94A3B8] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={selectedItem.inheritGlobalTransition}
+                            onChange={(e) =>
+                              updateSelectedItem({
+                                inheritGlobalTransition: e.target.checked,
+                              })
+                            }
+                            className="w-3.5 h-3.5 accent-[#2563EB]"
+                          />
+                          <span>继承模板</span>
+                        </label>
+                      </div>
+
+                      {!selectedItem.inheritGlobalTransition && (
+                        <div className="space-y-2.5">
+                          <select
+                            value={selectedItem.transitionType}
+                            onChange={(e) =>
+                              updateSelectedItem({
+                                transitionType: e.target.value as TransitionType,
+                              })
+                            }
+                            className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs"
+                          >
+                            <option value="fade">淡入淡出</option>
+                            <option value="slide">水平滑动</option>
+                            <option value="dissolve">交叉溶解</option>
+                            <option value="none">直接切换</option>
+                          </select>
+
+                          <div className="flex items-center gap-1.5">
+                            {[0.5, 1, 2].map((sec) => (
+                              <button
+                                key={sec}
+                                type="button"
+                                onClick={() =>
+                                  updateSelectedItem({ transitionDuration: sec })
+                                }
+                                className={`h-7 flex-1 rounded text-xs font-mono-tabular whitespace-nowrap cursor-pointer ${
+                                  selectedItem.transitionDuration === sec
+                                    ? 'bg-[#2563EB] text-white'
+                                    : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
+                                }`}
+                              >
+                                {sec}s
+                              </button>
+                            ))}
+                            <input
+                              type="number"
+                              min={0}
+                              max={5}
+                              step={0.1}
+                              value={selectedItem.transitionDuration}
+                              onChange={(e) =>
+                                updateSelectedItem({
+                                  transitionDuration: Math.max(
+                                    0,
+                                    Number(e.target.value) || 0
+                                  ),
+                                })
+                              }
+                              className="h-7 w-16 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                </div>
-              )}
 
-              {/* Transition Settings */}
-              <div className="p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                    转场效果
-                  </h3>
-                  <label className="flex items-center gap-1.5 text-xs text-[#475569] dark:text-[#94A3B8] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={selectedItem.inheritGlobalTransition}
-                      onChange={(e) =>
-                        updateSelectedItem({ inheritGlobalTransition: e.target.checked })
-                      }
-                      className="w-3.5 h-3.5 accent-[#2563EB]"
-                    />
-                    <span>继承模板</span>
-                  </label>
-                </div>
-
-                {!selectedItem.inheritGlobalTransition && (
-                  <div className="space-y-2.5">
-                    <select
-                      value={selectedItem.transitionType}
-                      onChange={(e) =>
-                        updateSelectedItem({ transitionType: e.target.value as TransitionType })
-                      }
-                      className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs"
-                    >
-                      <option value="fade">淡入淡出</option>
-                      <option value="slide">水平滑动</option>
-                      <option value="dissolve">交叉溶解</option>
-                      <option value="none">直接切换</option>
-                    </select>
-
-                    <div className="flex items-center gap-1.5">
-                      {[0.5, 1, 2].map((sec) => (
+                    <div className="p-4 space-y-2.5">
+                      <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                        备用兜底
+                      </h3>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
+                          {selectedItem.fallbackMediaName || '纯色兜底画面'}
+                        </span>
                         <button
-                          key={sec}
                           type="button"
-                          onClick={() => updateSelectedItem({ transitionDuration: sec })}
-                          className={`h-7 flex-1 rounded text-xs font-mono-tabular whitespace-nowrap cursor-pointer ${
-                            selectedItem.transitionDuration === sec
-                              ? 'bg-[#2563EB] text-white'
-                              : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
-                          }`}
+                          onClick={() => fallbackInputRef.current?.click()}
+                          className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                         >
-                          {sec}s
+                          选择图片
                         </button>
-                      ))}
-                      <input
-                        type="number"
-                        min={0}
-                        max={5}
-                        step={0.1}
-                        value={selectedItem.transitionDuration}
-                        onChange={(e) =>
-                          updateSelectedItem({
-                            transitionDuration: Math.max(0, Number(e.target.value) || 0),
-                          })
-                        }
-                        className="h-7 w-16 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                          兜底纯色
+                        </span>
+                        <input
+                          type="color"
+                          value={selectedItem.fallbackBgColor}
+                          onChange={(e) =>
+                            updateSelectedItem({ fallbackBgColor: e.target.value })
+                          }
+                          className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-transparent cursor-pointer"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-4 space-y-2">
+                      <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                        导播备注
+                      </h3>
+                      <textarea
+                        rows={3}
+                        value={selectedItem.notes}
+                        onChange={(e) => updateSelectedItem({ notes: e.target.value })}
+                        placeholder="例如：主持人话音落再切下一条"
+                        className="w-full p-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs text-[#0F172A] dark:text-[#F3F4F6] placeholder-[#94A3B8] focus:outline-none focus:border-[#2563EB] resize-none"
                       />
                     </div>
-                  </div>
+                  </>
                 )}
               </div>
-
-              {/* Fallback Backup Asset */}
-              <div className="p-4 space-y-2.5">
-                <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                  备用兜底
-                </h3>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
-                    {selectedItem.fallbackMediaName || '纯色兜底画面'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => fallbackInputRef.current?.click()}
-                    className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    选择图片
-                  </button>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-[#475569] dark:text-[#94A3B8]">兜底纯色</span>
-                  <input
-                    type="color"
-                    value={selectedItem.fallbackBgColor}
-                    onChange={(e) => updateSelectedItem({ fallbackBgColor: e.target.value })}
-                    className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-transparent cursor-pointer"
-                  />
-                </div>
-              </div>
-
-              {/* Director Notes */}
-              <div className="p-4 space-y-2">
-                <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                  导播备注
-                </h3>
-                <textarea
-                  rows={3}
-                  value={selectedItem.notes}
-                  onChange={(e) => updateSelectedItem({ notes: e.target.value })}
-                  placeholder="例如：主持人话音落再切下一条"
-                  className="w-full p-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs text-[#0F172A] dark:text-[#F3F4F6] placeholder-[#94A3B8] focus:outline-none focus:border-[#2563EB] resize-none"
-                />
-              </div>
-            </div>
+            </>
           )}
         </aside>
       </div>
+
+      {/* Floating Right-Click Context Menu */}
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={
+            ctxMenu.kind === 'cue'
+              ? buildCueContextMenu(ctxMenu.targetIndex)
+              : buildLayerContextMenu(ctxMenu.layerId)
+          }
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </div>
   );
-}
+});

@@ -6,7 +6,49 @@ export type FitMode = 'contain' | 'cover';
 
 export type ProjectSnapshotTag = 'draft' | 'rehearsal' | 'live';
 
-export type AppPage = 'projects' | 'studio' | 'import' | 'rehearsal' | 'defaults';
+export type MediaAssetType = 'video' | 'image';
+
+export interface MediaAsset {
+  id: string;
+  name: string;
+  type: MediaAssetType;
+  mediaId: string;
+  fileName: string;
+  thumbnailDataUrl?: string;
+  duration?: number;
+  width?: number;
+  height?: number;
+  createdAt: string;
+}
+
+export type LayerSourceType = 'video' | 'image' | 'color';
+
+export interface ProgramLayer {
+  id: string;
+  name: string;
+  type: LayerSourceType;
+  assetId?: string;
+  mediaId?: string;
+  mediaName?: string;
+  thumbnailDataUrl?: string;
+  // Normalized stage coordinates in percentage (0 - 100)
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity: number; // 0 - 100
+  visible: boolean;
+  locked: boolean;
+  fitMode: FitMode;
+  color: string;
+  // Video playback properties for video source layers
+  naturalDuration?: number;
+  startTime: number;
+  endTime: number;
+  loop: boolean;
+  volume: number; // 0 - 100
+  muted: boolean;
+}
 
 export interface GlobalDefaults {
   transitionType: TransitionType;
@@ -41,6 +83,7 @@ export interface ProgramItem {
   fallbackMediaName?: string;
   fallbackBgColor: string;
   notes: string;
+  layers?: ProgramLayer[];
 }
 
 export interface Project {
@@ -76,6 +119,72 @@ export function createId(prefix = 'id'): string {
     return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
   }
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function getProgramLayers(item: ProgramItem): ProgramLayer[] {
+  if (item.layers && item.layers.length > 0) {
+    return item.layers;
+  }
+  if (item.type === 'blank') {
+    return [];
+  }
+  return [
+    {
+      id: `${item.id}_base`,
+      name: item.name,
+      type: item.type === 'video' ? 'video' : 'image',
+      mediaId: item.mediaId,
+      mediaName: item.mediaName,
+      thumbnailDataUrl: item.thumbnailDataUrl,
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      opacity: 100,
+      visible: true,
+      locked: false,
+      fitMode: item.fitMode,
+      color: item.bgColor,
+      naturalDuration: item.naturalDuration ?? item.duration,
+      startTime: item.startTime,
+      endTime: item.endTime,
+      loop: item.loop,
+      volume: item.volume,
+      muted: item.muted,
+    },
+  ];
+}
+
+export function createLayerFromAsset(
+  asset: MediaAsset,
+  defaults: GlobalDefaults,
+  isFullscreen = false
+): ProgramLayer {
+  const dur = asset.duration ?? defaults.imageStayDuration;
+  return {
+    id: createId('lyr'),
+    name: asset.name,
+    type: asset.type,
+    assetId: asset.id,
+    mediaId: asset.mediaId,
+    mediaName: asset.fileName,
+    thumbnailDataUrl: asset.thumbnailDataUrl,
+    x: isFullscreen ? 0 : 15,
+    y: isFullscreen ? 0 : 15,
+    width: isFullscreen ? 100 : 50,
+    height: isFullscreen ? 100 : 50,
+    opacity: 100,
+    visible: true,
+    locked: false,
+    fitMode: defaults.fitMode,
+    color: defaults.bgColor,
+    naturalDuration: asset.type === 'video' ? dur : undefined,
+    startTime: 0,
+    endTime: asset.type === 'video' ? dur : 0,
+    loop: false,
+    volume: defaults.volume,
+    muted: false,
+  };
 }
 
 export function formatTimecode(seconds: number): string {

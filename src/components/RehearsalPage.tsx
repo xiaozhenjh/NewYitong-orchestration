@@ -24,15 +24,19 @@ import { MediaStage } from './MediaStage';
 interface RehearsalPageProps {
   items: ProgramItem[];
   defaults: GlobalDefaults;
+  initialIndex?: number;
   onBackToStudio: () => void;
 }
 
 export function RehearsalPage({
   items,
   defaults,
+  initialIndex = 0,
   onBackToStudio,
 }: RehearsalPageProps) {
-  const [currentIndex, setCurrentIndex] = useState(0);
+  const [currentIndex, setCurrentIndex] = useState(() =>
+    Math.max(0, Math.min(Math.max(0, items.length - 1), initialIndex))
+  );
   const [isPlaying, setIsPlaying] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [globalFallback, setGlobalFallback] = useState(false);
@@ -149,6 +153,10 @@ export function RehearsalPage({
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
         e.preventDefault();
         handlePrev();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsPlaying(false);
+        onBackToStudio();
       }
     };
     window.addEventListener('keydown', onKeyDown);

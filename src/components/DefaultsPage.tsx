@@ -86,7 +86,7 @@ export function DefaultsPage({
 
           <div>
             <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1.5">
-              图片与PPT默认停留（秒）
+              静帧默认停留（秒）
             </label>
             <input
               type="number"
