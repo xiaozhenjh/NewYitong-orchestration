@@ -66,6 +66,7 @@ interface RibbonBarProps {
   onAddBlank: () => void;
   onOpenImportModal: () => void;
   onOpenMediaLibrary: () => void;
+  onOpenInputSourcePanel?: () => void;
   onMoveUp: () => void;
   onMoveDown: () => void;
   onDuplicate: () => void;
@@ -118,6 +119,7 @@ export function RibbonBar({
   onAddBlank,
   onOpenImportModal,
   onOpenMediaLibrary,
+  onOpenInputSourcePanel,
   onMoveUp,
   onMoveDown,
   onDuplicate,
@@ -625,6 +627,17 @@ export function RibbonBar({
                   <FolderOpen className="w-3.5 h-3.5" />
                   <span>素材库...</span>
                 </button>
+
+                {onOpenInputSourcePanel && (
+                  <button
+                    type="button"
+                    onClick={onOpenInputSourcePanel}
+                    className="h-7 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    <span>输入源...</span>
+                  </button>
+                )}
 
                 <button
                   type="button"

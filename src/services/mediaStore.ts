@@ -54,6 +54,9 @@ export function inferMediaMime(fileName?: string, fallbackMime?: string): string
     webp: 'image/webp',
     gif: 'image/gif',
     bmp: 'image/bmp',
+    html: 'text/html; charset=utf-8',
+    htm: 'text/html; charset=utf-8',
+    zip: 'application/zip',
   };
   if (cleanFallback) return cleanFallback;
   return byExt[ext] || fallbackMime || 'application/octet-stream';
@@ -141,6 +144,18 @@ export function getServerRawMediaUrl(id: string): string | null {
 export function getServerCompatMediaUrl(id: string): string | null {
   if (!activeServerBaseUrl || !id) return null;
   return `${activeServerBaseUrl}/api/media/compat/${encodeURIComponent(id)}`;
+}
+
+export function getServerHtmlBundleEntryUrl(
+  bundleId: string,
+  entryPath = 'index.html'
+): string | null {
+  if (!bundleId) return null;
+  const cleanEntry = entryPath.replace(/^\/+/, '') || 'index.html';
+  if (activeServerBaseUrl) {
+    return `${activeServerBaseUrl}/api/html/bundles/${encodeURIComponent(bundleId)}/${cleanEntry}`;
+  }
+  return `/api/html/bundles/${encodeURIComponent(bundleId)}/${cleanEntry}`;
 }
 
 function openMediaDatabase(): Promise<IDBDatabase> {

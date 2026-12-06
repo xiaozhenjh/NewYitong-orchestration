@@ -1,0 +1,1165 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Code2,
+  Film,
+  Globe,
+  Grid,
+  MonitorPlay,
+  Music,
+  Plus,
+  Radio,
+  RefreshCw,
+  Trash2,
+  Type,
+  Upload,
+  Volume2,
+  X,
+} from 'lucide-react';
+import {
+  HtmlSourceMode,
+  InputSource,
+  InputSourceType,
+  createDefaultCropConfig,
+  createId,
+  getInputSourceTypeLabel,
+} from '../types/program';
+import {
+  DiscoveredMediaDevice,
+  addInputSource,
+  deleteInputSource,
+  enumerateVideoAndAudioDevices,
+} from '../services/inputSourceStore';
+import { saveMediaBlob } from '../services/mediaStore';
+import {
+  inspectHtmlZipBlob,
+  normalizeWebUrl,
+  uploadHtmlZipToServer,
+} from '../services/htmlBundleHelper';
+import { loadSavedServerUrl } from '../services/startupConfig';
+import { syncClient } from '../services/syncClient';
+
+interface InputSourcePanelProps {
+  open: boolean;
+  sources: InputSource[];
+  hasActiveProgram: boolean;
+  onClose: () => void;
+  onAddSourceAsLayer: (source: InputSource) => void;
+  onCreateProgramFromSource: (source: InputSource) => void;
+}
+
+type PanelMode = 'pool' | 'create';
+type PoolFilter = 'all' | 'media' | 'device' | 'stream' | 'text' | 'html' | 'testpattern';
+type CreateSourceKind = 'file' | 'device' | 'stream' | 'text' | 'html' | 'testpattern';
+
+function getMediaFileDuration(file: File, isAudio: boolean): Promise<number> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const el = document.createElement(isAudio ? 'audio' : 'video');
+    el.preload = 'metadata';
+    const done = (val: number) => {
+      URL.revokeObjectURL(url);
+      resolve(val);
+    };
+    el.onloadedmetadata = () => {
+      const d = Number.isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration * 10) / 10 : 10;
+      done(d);
+    };
+    el.onerror = () => done(10);
+    el.src = url;
+  });
+}
+
+function getSourceIcon(type: InputSourceType) {
+  switch (type) {
+    case 'video':
+      return <Film className="w-4 h-4 text-[#2563EB] shrink-0" />;
+    case 'audio':
+      return <Music className="w-4 h-4 text-[#16A34A] shrink-0" />;
+    case 'device':
+      return <Camera className="w-4 h-4 text-[#D97706] shrink-0" />;
+    case 'stream':
+      return <Radio className="w-4 h-4 text-[#2563EB] shrink-0" />;
+    case 'text':
+      return <Type className="w-4 h-4 text-[#64748B] dark:text-[#94A3B8] shrink-0" />;
+    case 'testpattern':
+      return <Grid className="w-4 h-4 text-[#64748B] dark:text-[#94A3B8] shrink-0" />;
+    case 'color':
+      return <MonitorPlay className="w-4 h-4 text-[#64748B] dark:text-[#94A3B8] shrink-0" />;
+    case 'html':
+      return <Code2 className="w-4 h-4 text-[#2563EB] shrink-0" />;
+  }
+}
+
+export function InputSourcePanel({
+  open,
+  sources,
+  hasActiveProgram,
+  onClose,
+  onAddSourceAsLayer,
+  onCreateProgramFromSource,
+}: InputSourcePanelProps) {
+  const [mode, setMode] = useState<PanelMode>('pool');
+  const [filter, setFilter] = useState<PoolFilter>('all');
+  const [createKind, setCreateKind] = useState<CreateSourceKind>('device');
+
+  // File upload state
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+
+  // Device capture state
+  const [devices, setDevices] = useState<DiscoveredMediaDevice[]>([]);
+  const [scanningDevices, setScanningDevices] = useState(false);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [deviceSourceName, setDeviceSourceName] = useState('');
+  const devicePreviewRef = useRef<HTMLVideoElement>(null);
+
+  // Stream state
+  const [streamName, setStreamName] = useState('');
+  const [streamUrl, setStreamUrl] = useState('');
+  const [streamProtocol, setStreamProtocol] = useState<'hls' | 'webrtc' | 'http'>('hls');
+
+  // Text caption state
+  const [textName, setTextName] = useState('');
+  const [textContent, setTextContent] = useState('现场导播字幕测试');
+  const [textColor, setTextColor] = useState('#FFFFFF');
+  const [textBgColor, setTextBgColor] = useState('#0F172A');
+  const [textBgOpaque, setTextBgOpaque] = useState(true);
+  const [textSize, setTextSize] = useState(32);
+  const [textScroll, setTextScroll] = useState(false);
+  const [textAlignment, setTextAlignment] = useState<'left' | 'center' | 'right'>('center');
+
+  // Test pattern state
+  const [testName, setTestName] = useState('SMPTE 校色条');
+  const [testToneEnabled, setTestToneEnabled] = useState(true);
+
+  // HTML / Web state
+  const [htmlSubMode, setHtmlSubMode] = useState<HtmlSourceMode>('url');
+  const [htmlName, setHtmlName] = useState('');
+  const [htmlUrl, setHtmlUrl] = useState('');
+  const [htmlScalePct, setHtmlScalePct] = useState(100);
+  const [htmlInteractive, setHtmlInteractive] = useState(true);
+  const [uploadingHtml, setUploadingHtml] = useState(false);
+  const htmlFileInputRef = useRef<HTMLInputElement>(null);
+  const htmlZipInputRef = useRef<HTMLInputElement>(null);
+
+  // Shared volume state for new source
+  const [sourceVolume, setSourceVolume] = useState(85);
+  const [formNotice, setFormNotice] = useState<string | null>(null);
+
+  const scanHardwareDevices = async () => {
+    setScanningDevices(true);
+    setFormNotice(null);
+    try {
+      const res = await enumerateVideoAndAudioDevices();
+      setDevices(res.videoInputs);
+      if (res.videoInputs.length > 0 && !selectedDeviceId) {
+        setSelectedDeviceId(res.videoInputs[0].deviceId);
+        if (!deviceSourceName) {
+          setDeviceSourceName(res.videoInputs[0].label);
+        }
+      } else if (res.videoInputs.length === 0) {
+        setFormNotice('未检测到可用的摄像头或视频采集卡');
+      }
+    } finally {
+      setScanningDevices(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || mode !== 'create' || createKind !== 'device') return;
+    void scanHardwareDevices();
+  }, [open, mode, createKind]);
+
+  // Live camera preview in create mode
+  useEffect(() => {
+    if (!open || mode !== 'create' || createKind !== 'device' || !selectedDeviceId) {
+      return;
+    }
+    let cancelled = false;
+    let activeStream: MediaStream | null = null;
+    if (!navigator.mediaDevices?.getUserMedia) return;
+
+    (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { exact: selectedDeviceId } },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        activeStream = stream;
+        if (devicePreviewRef.current) {
+          devicePreviewRef.current.srcObject = stream;
+          devicePreviewRef.current.play().catch(() => {});
+        }
+      } catch {
+        // Ignore preview error
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+      }
+      if (devicePreviewRef.current) {
+        devicePreviewRef.current.srcObject = null;
+      }
+    };
+  }, [open, mode, createKind, selectedDeviceId]);
+
+  if (!open) return null;
+
+  const filteredSources = sources.filter((s) => {
+    if (filter === 'all') return true;
+    if (filter === 'media') return s.type === 'video' || s.type === 'audio';
+    return s.type === filter;
+  });
+
+  const handleLocalFileUpload = async (files: FileList | null, insertImmediately: boolean) => {
+    if (!files || files.length === 0) return;
+    setUploadingFile(true);
+    setFormNotice(null);
+    try {
+      for (const file of Array.from(files)) {
+        const isAudio =
+          file.type.startsWith('audio/') ||
+          /\.(mp3|wav|aac|m4a|flac|opus|oga)$/i.test(file.name);
+        const mediaId = createId('med');
+        const duration = await getMediaFileDuration(file, isAudio);
+        await saveMediaBlob(mediaId, file, file.name);
+        void syncClient.syncRawMediaToServerAndPeers(
+          mediaId,
+          file.name,
+          file.type || (isAudio ? 'audio/mpeg' : 'video/mp4'),
+          file
+        );
+
+        const cleanName = file.name.replace(/\.[^.]+$/, '') || file.name;
+        const created = addInputSource({
+          name: cleanName,
+          type: isAudio ? 'audio' : 'video',
+          mediaId,
+          fileName: file.name,
+          mimeType: file.type,
+          duration,
+          volume: sourceVolume,
+          muted: false,
+          crop: createDefaultCropConfig(),
+        });
+
+        if (insertImmediately && hasActiveProgram) {
+          onAddSourceAsLayer(created);
+        }
+      }
+      setMode('pool');
+      if (insertImmediately && hasActiveProgram) {
+        onClose();
+      }
+    } catch (err) {
+      setFormNotice(err instanceof Error ? err.message : '导入文件失败');
+    } finally {
+      setUploadingFile(false);
+    }
+  };
+
+  const handleHtmlSingleFileUpload = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setUploadingHtml(true);
+    setFormNotice(null);
+    try {
+      const mediaId = createId('html');
+      const typedBlob = new Blob([await file.arrayBuffer()], {
+        type: 'text/html; charset=utf-8',
+      });
+      await saveMediaBlob(mediaId, typedBlob, file.name);
+      void syncClient.syncRawMediaToServerAndPeers(
+        mediaId,
+        file.name,
+        'text/html; charset=utf-8',
+        typedBlob
+      );
+
+      const cleanName = htmlName.trim() || file.name.replace(/\.[^.]+$/, '') || file.name;
+      addInputSource({
+        name: cleanName,
+        type: 'html',
+        mediaId,
+        fileName: file.name,
+        mimeType: 'text/html; charset=utf-8',
+        htmlConfig: {
+          mode: 'file',
+          scalePct: htmlScalePct,
+          interactive: htmlInteractive,
+        },
+        volume: 0,
+        muted: true,
+        crop: createDefaultCropConfig(),
+      });
+      setHtmlName('');
+      setMode('pool');
+    } catch (err) {
+      setFormNotice(err instanceof Error ? err.message : '导入 HTML 文件失败');
+    } finally {
+      setUploadingHtml(false);
+    }
+  };
+
+  const handleHtmlZipUpload = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setUploadingHtml(true);
+    setFormNotice(null);
+    try {
+      const inspected = await inspectHtmlZipBlob(file);
+      const bundleId = createId('htmzip');
+      const zipBlob = new Blob([await file.arrayBuffer()], { type: 'application/zip' });
+      await saveMediaBlob(bundleId, zipBlob, file.name);
+
+      const serverBase =
+        loadSavedServerUrl() ||
+        (typeof window !== 'undefined' ? window.location.origin : '');
+      const uploaded = serverBase
+        ? await uploadHtmlZipToServer(serverBase, bundleId, zipBlob, file.name)
+        : null;
+
+      void syncClient.syncRawMediaToServerAndPeers(
+        bundleId,
+        file.name,
+        'application/zip',
+        zipBlob
+      );
+
+      const cleanName = htmlName.trim() || file.name.replace(/\.zip$/i, '') || file.name;
+      addInputSource({
+        name: cleanName,
+        type: 'html',
+        mediaId: bundleId,
+        fileName: file.name,
+        mimeType: 'application/zip',
+        htmlConfig: {
+          mode: 'zip',
+          bundleId,
+          entryPath: uploaded?.entryPath || inspected.entryPath,
+          scalePct: htmlScalePct,
+          interactive: htmlInteractive,
+        },
+        volume: 0,
+        muted: true,
+        crop: createDefaultCropConfig(),
+      });
+      setHtmlName('');
+      setMode('pool');
+    } catch (err) {
+      setFormNotice(err instanceof Error ? err.message : '解包 HTML 压缩包失败');
+    } finally {
+      setUploadingHtml(false);
+    }
+  };
+
+  const handleCreateOtherSource = (insertImmediately: boolean) => {
+    setFormNotice(null);
+    let created: InputSource | null = null;
+
+    if (createKind === 'device') {
+      if (!selectedDeviceId) {
+        setFormNotice('请先选择摄像头或采集卡设备');
+        return;
+      }
+      const dev = devices.find((d) => d.deviceId === selectedDeviceId);
+      created = addInputSource({
+        name: deviceSourceName.trim() || dev?.label || '视频采集输入',
+        type: 'device',
+        deviceId: selectedDeviceId,
+        deviceLabel: dev?.label,
+        volume: sourceVolume,
+        muted: true,
+        crop: createDefaultCropConfig(),
+      });
+    } else if (createKind === 'stream') {
+      const trimmedUrl = streamUrl.trim();
+      if (!trimmedUrl) {
+        setFormNotice('请输入网络流地址');
+        return;
+      }
+      created = addInputSource({
+        name: streamName.trim() || `网络流 (${streamProtocol.toUpperCase()})`,
+        type: 'stream',
+        streamUrl: trimmedUrl,
+        streamProtocol,
+        volume: sourceVolume,
+        muted: false,
+        crop: createDefaultCropConfig(),
+      });
+    } else if (createKind === 'text') {
+      if (!textContent.trim()) {
+        setFormNotice('请输入字幕内容');
+        return;
+      }
+      const bg = textBgOpaque ? textBgColor : 'transparent';
+      created = addInputSource({
+        name: textName.trim() || textContent.trim().slice(0, 14),
+        type: 'text',
+        textContent: textContent.trim(),
+        textColor,
+        textBgColor: bg,
+        textSize,
+        textScroll,
+        textAlignment,
+        volume: 0,
+        muted: true,
+        crop: createDefaultCropConfig(),
+      });
+    } else if (createKind === 'html') {
+      const normalized = normalizeWebUrl(htmlUrl);
+      if (!normalized) {
+        setFormNotice('请输入有效的 http:// 或 https:// 网页地址');
+        return;
+      }
+      let hostLabel = normalized;
+      try {
+        hostLabel = new URL(normalized).hostname;
+      } catch {
+        hostLabel = normalized;
+      }
+      created = addInputSource({
+        name: htmlName.trim() || `网页 · ${hostLabel}`,
+        type: 'html',
+        htmlConfig: {
+          mode: 'url',
+          url: normalized,
+          scalePct: htmlScalePct,
+          interactive: htmlInteractive,
+        },
+        volume: 0,
+        muted: true,
+        crop: createDefaultCropConfig(),
+      });
+      setHtmlName('');
+      setHtmlUrl('');
+    } else if (createKind === 'testpattern') {
+      created = addInputSource({
+        name: testName.trim() || 'SMPTE 校色条',
+        type: 'testpattern',
+        testAudioTone: testToneEnabled,
+        testAudioFrequency: 1000,
+        volume: sourceVolume,
+        muted: !testToneEnabled,
+        crop: createDefaultCropConfig(),
+      });
+    }
+
+    if (created) {
+      if (insertImmediately && hasActiveProgram) {
+        onAddSourceAsLayer(created);
+        onClose();
+      } else {
+        setMode('pool');
+      }
+    }
+  };
+
+  const isLegacyStreamUrl =
+    streamUrl.trim().toLowerCase().startsWith('rtmp://') ||
+    streamUrl.trim().toLowerCase().startsWith('rtsp://');
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 sm:p-4 select-none"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full sm:max-w-3xl max-h-[82vh] flex flex-col bg-[#FFFFFF] dark:bg-[#181C22] border-t sm:border border-[#E2E8F0] dark:border-[#2D3542] rounded-t-2xl sm:rounded-lg overflow-hidden shadow-2xl">
+        {/* Mobile Pull Bar */}
+        <div className="sm:hidden pt-2 pb-1 flex justify-center">
+          <div className="w-10 h-1 bg-[#CBD5E1] dark:bg-[#475569] rounded-full" />
+        </div>
+
+        {/* Header */}
+        <div className="h-12 px-4 sm:px-5 border-b border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F3F4F6] whitespace-nowrap">
+              输入源池
+            </span>
+            <div className="flex items-center p-0.5 rounded bg-[#F1F5F9] dark:bg-[#0F1318] border border-[#E2E8F0] dark:border-[#2D3542]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('pool');
+                  setFormNotice(null);
+                }}
+                className={`h-6 px-2.5 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                  mode === 'pool'
+                    ? 'bg-[#FFFFFF] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6]'
+                    : 'text-[#64748B] dark:text-[#94A3B8]'
+                }`}
+              >
+                全部信号 ({sources.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('create');
+                  setFormNotice(null);
+                }}
+                className={`h-6 px-2.5 rounded text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+                  mode === 'create'
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-[#64748B] dark:text-[#94A3B8]'
+                }`}
+              >
+                <Plus className="w-3 h-3" />
+                <span>新增输入</span>
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="w-8 h-8 rounded flex items-center justify-center text-[#64748B] dark:text-[#94A3B8] hover:bg-[#F1F5F9] dark:hover:bg-[#222832] cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {mode === 'pool' ? (
+          <>
+            {/* Filter Tabs */}
+            <div className="px-4 sm:px-5 py-2.5 border-b border-[#E2E8F0] dark:border-[#2D3542] flex items-center gap-1.5 overflow-x-auto shrink-0">
+              {(
+                [
+                  { id: 'all', label: '全部' },
+                  { id: 'media', label: '音视频文件' },
+                  { id: 'device', label: '采集卡/相机' },
+                  { id: 'stream', label: '网络流' },
+                  { id: 'text', label: '图文字幕' },
+                  { id: 'html', label: 'HTML网页' },
+                  { id: 'testpattern', label: '测试彩条' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilter(tab.id)}
+                  className={`h-7 px-2.5 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                    filter === tab.id
+                      ? 'bg-[#2563EB] text-white'
+                      : 'bg-[#F8FAFC] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8] border border-[#E2E8F0] dark:border-[#2D3542]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Source Pool List */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-2">
+              {filteredSources.length === 0 ? (
+                <div className="py-14 flex flex-col items-center justify-center text-center gap-3">
+                  <span className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+                    当前分类暂无输入源
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMode('create')}
+                    className="h-8 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    添加输入源
+                  </button>
+                </div>
+              ) : (
+                filteredSources.map((src) => (
+                  <div
+                    key={src.id}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData('application/x-xinyitong-input', src.id);
+                    }}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#131720] hover:border-[#2563EB] transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-8 h-8 rounded bg-[#FFFFFF] dark:bg-[#1E232B] border border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-center shrink-0">
+                        {getSourceIcon(src.type)}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                          {src.name}
+                        </div>
+                        <div className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
+                          {getInputSourceTypeLabel(src.type)}
+                          {src.streamUrl ? ` · ${src.streamUrl}` : ''}
+                          {src.deviceLabel ? ` · ${src.deviceLabel}` : ''}
+                          {src.htmlConfig?.url ? ` · ${src.htmlConfig.url}` : ''}
+                          {src.htmlConfig?.entryPath ? ` · ${src.htmlConfig.entryPath}` : ''}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {hasActiveProgram && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onAddSourceAsLayer(src);
+                            onClose();
+                          }}
+                          className="h-7 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          置入节目
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onCreateProgramFromSource(src);
+                          onClose();
+                        }}
+                        className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        建新节目
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteInputSource(src.id)}
+                        aria-label="删除输入源"
+                        className="w-7 h-7 rounded flex items-center justify-center text-[#64748B] hover:text-[#DC2626] hover:bg-[#FEE2E2] dark:hover:bg-[#7F1D1D]/30 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        ) : (
+          /* Create Source Form */
+          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+            {/* Kind Selector */}
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+              {(
+                [
+                  { id: 'file', label: '本地音视频', icon: Upload },
+                  { id: 'device', label: '采集卡/相机', icon: Camera },
+                  { id: 'stream', label: '网络流地址', icon: Radio },
+                  { id: 'text', label: '图文字幕', icon: Type },
+                  { id: 'html', label: 'HTML网页', icon: Globe },
+                  { id: 'testpattern', label: '色条测试图', icon: Grid },
+                ] as const
+              ).map((kind) => {
+                const Icon = kind.icon;
+                const active = createKind === kind.id;
+                return (
+                  <button
+                    key={kind.id}
+                    type="button"
+                    onClick={() => {
+                      setCreateKind(kind.id);
+                      setFormNotice(null);
+                    }}
+                    className={`h-9 px-2 rounded border text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                        : 'bg-[#F8FAFC] dark:bg-[#222832] border-[#E2E8F0] dark:border-[#2D3542] text-[#475569] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{kind.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {formNotice && (
+              <div className="px-3 py-2 rounded border border-[#D97706] bg-[#FEF3C7] dark:bg-[#78350F]/30 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                {formNotice}
+              </div>
+            )}
+
+            {/* 1. Local Video / Audio */}
+            {createKind === 'file' && (
+              <div className="space-y-4">
+                <div className="p-6 rounded-md border border-dashed border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#131720] flex flex-col items-center justify-center gap-3 text-center">
+                  <Film className="w-7 h-7 text-[#2563EB]" />
+                  <div className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                    支持本地视频 (.mp4/.mov/.webm) 与音频 (.mp3/.wav/.aac/.flac) 文件
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={uploadingFile}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="h-8 px-4 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      {uploadingFile ? '导入处理中...' : '选取文件导入'}
+                    </button>
+                  </div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="video/*,audio/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleLocalFileUpload(e.target.files, false);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* 2. Camera / Capture Card */}
+            {createKind === 'device' && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-[#475569] dark:text-[#94A3B8]">
+                    视频采集设备
+                  </label>
+                  <button
+                    type="button"
+                    disabled={scanningDevices}
+                    onClick={() => void scanHardwareDevices()}
+                    className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${scanningDevices ? 'animate-spin' : ''}`} />
+                    <span>刷新设备</span>
+                  </button>
+                </div>
+
+                <select
+                  value={selectedDeviceId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedDeviceId(id);
+                    const found = devices.find((d) => d.deviceId === id);
+                    if (found) setDeviceSourceName(found.label);
+                  }}
+                  className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs text-[#0F172A] dark:text-[#F3F4F6]"
+                >
+                  {devices.length === 0 ? (
+                    <option value="">请授权摄像头或连接采集卡后刷新</option>
+                  ) : (
+                    devices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    输入源名称
+                  </label>
+                  <input
+                    type="text"
+                    value={deviceSourceName}
+                    onChange={(e) => setDeviceSourceName(e.target.value)}
+                    placeholder="例如：主舞台 1号机位 / HDMI 采集卡"
+                    className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs"
+                  />
+                </div>
+
+                {selectedDeviceId && (
+                  <div className="aspect-video max-h-44 w-full bg-[#0A0C10] rounded border border-[#2D3542] overflow-hidden">
+                    <video
+                      ref={devicePreviewRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 3. Network Stream */}
+            {createKind === 'stream' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                      流名称
+                    </label>
+                    <input
+                      type="text"
+                      value={streamName}
+                      onChange={(e) => setStreamName(e.target.value)}
+                      placeholder="例如：分会场直播流"
+                      className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                      播放协议
+                    </label>
+                    <select
+                      value={streamProtocol}
+                      onChange={(e) =>
+                        setStreamProtocol(e.target.value as 'hls' | 'webrtc' | 'http')
+                      }
+                      className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs"
+                    >
+                      <option value="hls">HLS (.m3u8)</option>
+                      <option value="webrtc">WebRTC (WHEP)</option>
+                      <option value="http">HTTP 直连视频流</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    流媒体地址 URL
+                  </label>
+                  <input
+                    type="text"
+                    value={streamUrl}
+                    onChange={(e) => setStreamUrl(e.target.value)}
+                    placeholder="https://example.com/live/stream.m3u8 或 http://192.168.1.50:8889/cam/whep"
+                    className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs font-mono-tabular"
+                  />
+                  {isLegacyStreamUrl && (
+                    <div className="mt-1.5 text-xs text-[#D97706]">
+                      提示：浏览器端直解优先支持标准 HLS (.m3u8) 与 WebRTC 流；若原地址为 RTMP/RTSP，请填入媒体网关转发后的 HLS 或 WHEP 地址。
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* 4. Text Caption */}
+            {createKind === 'text' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                      源名称
+                    </label>
+                    <input
+                      type="text"
+                      value={textName}
+                      onChange={(e) => setTextName(e.target.value)}
+                      placeholder="例如：嘉宾介绍条"
+                      className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                      字号大小 ({textSize}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={14}
+                      max={72}
+                      value={textSize}
+                      onChange={(e) => setTextSize(Number(e.target.value))}
+                      className="w-full accent-[#2563EB] mt-2"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    字幕内容
+                  </label>
+                  <input
+                    type="text"
+                    value={textContent}
+                    onChange={(e) => setTextContent(e.target.value)}
+                    placeholder="输入屏幕叠加展示文字..."
+                    className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="flex items-center gap-2 text-xs">
+                    <span>字色</span>
+                    <input
+                      type="color"
+                      value={textColor}
+                      onChange={(e) => setTextColor(e.target.value)}
+                      className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] cursor-pointer"
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={textBgOpaque}
+                      onChange={(e) => setTextBgOpaque(e.target.checked)}
+                      className="accent-[#2563EB]"
+                    />
+                    <span>底板色</span>
+                    {textBgOpaque && (
+                      <input
+                        type="color"
+                        value={textBgColor}
+                        onChange={(e) => setTextBgColor(e.target.value)}
+                        className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] cursor-pointer"
+                      />
+                    )}
+                  </label>
+                  <label className="flex items-center gap-2 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={textScroll}
+                      onChange={(e) => setTextScroll(e.target.checked)}
+                      className="accent-[#2563EB]"
+                    />
+                    <span>横向跑马灯滚动</span>
+                  </label>
+                  <div className="flex items-center gap-1 ml-auto">
+                    {(['left', 'center', 'right'] as const).map((a) => (
+                      <button
+                        key={a}
+                        type="button"
+                        onClick={() => setTextAlignment(a)}
+                        className={`h-7 px-2 rounded text-xs whitespace-nowrap cursor-pointer ${
+                          textAlignment === a
+                            ? 'bg-[#2563EB] text-white'
+                            : 'border border-[#E2E8F0] dark:border-[#2D3542]'
+                        }`}
+                      >
+                        {a === 'left' ? '居左' : a === 'center' ? '居中' : '居右'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 5. HTML / ZIP Bundle / Web URL */}
+            {createKind === 'html' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'url', label: '网页链接' },
+                      { id: 'file', label: '单页 HTML' },
+                      { id: 'zip', label: 'ZIP 网页包' },
+                    ] as const
+                  ).map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => {
+                        setHtmlSubMode(sub.id);
+                        setFormNotice(null);
+                      }}
+                      className={`h-8 px-2 rounded border text-xs font-medium whitespace-nowrap cursor-pointer ${
+                        htmlSubMode === sub.id
+                          ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                          : 'bg-[#F8FAFC] dark:bg-[#222832] border-[#E2E8F0] dark:border-[#2D3542] text-[#475569] dark:text-[#94A3B8]'
+                      }`}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    显示名称
+                  </label>
+                  <input
+                    type="text"
+                    value={htmlName}
+                    onChange={(e) => setHtmlName(e.target.value)}
+                    placeholder="例如：实时数据看板 / 活动倒计时"
+                    className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs"
+                  />
+                </div>
+
+                {htmlSubMode === 'url' && (
+                  <div>
+                    <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                      网页链接地址
+                    </label>
+                    <input
+                      type="text"
+                      value={htmlUrl}
+                      onChange={(e) => setHtmlUrl(e.target.value)}
+                      placeholder="https://example.com/screen"
+                      className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs font-mono-tabular"
+                    />
+                  </div>
+                )}
+
+                {htmlSubMode === 'file' && (
+                  <div className="p-5 rounded-md border border-dashed border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#131720] flex flex-col items-center justify-center gap-2.5 text-center">
+                    <Code2 className="w-6 h-6 text-[#2563EB]" />
+                    <div className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                      选取单个 .html / .htm 网页文件导入
+                    </div>
+                    <button
+                      type="button"
+                      disabled={uploadingHtml}
+                      onClick={() => htmlFileInputRef.current?.click()}
+                      className="h-8 px-4 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      {uploadingHtml ? '处理中...' : '选取 HTML 文件'}
+                    </button>
+                    <input
+                      ref={htmlFileInputRef}
+                      type="file"
+                      accept=".html,.htm,text/html"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleHtmlSingleFileUpload(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+                )}
+
+                {htmlSubMode === 'zip' && (
+                  <div className="p-5 rounded-md border border-dashed border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#131720] flex flex-col items-center justify-center gap-2.5 text-center">
+                    <Code2 className="w-6 h-6 text-[#2563EB]" />
+                    <div className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                      选取包含 index.html、CSS、JS 的打包 .zip 压缩包
+                    </div>
+                    <button
+                      type="button"
+                      disabled={uploadingHtml}
+                      onClick={() => htmlZipInputRef.current?.click()}
+                      className="h-8 px-4 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      {uploadingHtml ? '解包导入中...' : '选取 ZIP 压缩包'}
+                    </button>
+                    <input
+                      ref={htmlZipInputRef}
+                      type="file"
+                      accept=".zip,application/zip,application/x-zip-compressed"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleHtmlZipUpload(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[#475569] dark:text-[#94A3B8]">页面缩放</span>
+                      <span className="font-mono-tabular">{htmlScalePct}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={25}
+                      max={200}
+                      step={5}
+                      value={htmlScalePct}
+                      onChange={(e) => setHtmlScalePct(Number(e.target.value))}
+                      className="w-full accent-[#2563EB]"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-[#0F172A] dark:text-[#F3F4F6] cursor-pointer sm:justify-end">
+                    <input
+                      type="checkbox"
+                      checked={htmlInteractive}
+                      onChange={(e) => setHtmlInteractive(e.target.checked)}
+                      className="accent-[#2563EB]"
+                    />
+                    <span>允许大屏端交互操作</span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* 6. SMPTE Color Bars */}
+            {createKind === 'testpattern' && (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    测试源名称
+                  </label>
+                  <input
+                    type="text"
+                    value={testName}
+                    onChange={(e) => setTestName(e.target.value)}
+                    className="w-full h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#0F1318] text-xs"
+                  />
+                </div>
+                <div className="h-24 w-full rounded border border-[#2D3542] overflow-hidden flex flex-col">
+                  <div className="flex flex-1">
+                    <div className="flex-1 bg-[#C0C0C0]" />
+                    <div className="flex-1 bg-[#C0C000]" />
+                    <div className="flex-1 bg-[#00C0C0]" />
+                    <div className="flex-1 bg-[#00C000]" />
+                    <div className="flex-1 bg-[#C000C0]" />
+                    <div className="flex-1 bg-[#C00000]" />
+                    <div className="flex-1 bg-[#0000C0]" />
+                  </div>
+                  <div className="h-3 flex">
+                    <div className="flex-1 bg-[#00214C]" />
+                    <div className="flex-1 bg-[#FFFFFF]" />
+                    <div className="flex-1 bg-[#32006A]" />
+                    <div className="flex-1 bg-[#131313]" />
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-[#0F172A] dark:text-[#F3F4F6] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={testToneEnabled}
+                    onChange={(e) => setTestToneEnabled(e.target.checked)}
+                    className="accent-[#2563EB]"
+                  />
+                  <span>放映测试图时输出 1kHz 标准校音正弦波 (-20 dBFS)</span>
+                </label>
+              </div>
+            )}
+
+            {/* Common Default Volume for audio-capable sources */}
+            {createKind !== 'text' && createKind !== 'file' && createKind !== 'html' && (
+              <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#2D3542] flex items-center gap-3">
+                <Volume2 className="w-4 h-4 text-[#64748B] shrink-0" />
+                <span className="text-xs text-[#475569] dark:text-[#94A3B8] whitespace-nowrap">
+                  初始音量 {sourceVolume}%
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={sourceVolume}
+                  onChange={(e) => setSourceVolume(Number(e.target.value))}
+                  className="flex-1 accent-[#2563EB]"
+                />
+              </div>
+            )}
+
+            {createKind !== 'file' && !(createKind === 'html' && htmlSubMode !== 'url') && (
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleCreateOtherSource(false)}
+                  className="h-8 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-medium whitespace-nowrap cursor-pointer"
+                >
+                  存入源池
+                </button>
+                {hasActiveProgram && (
+                  <button
+                    type="button"
+                    onClick={() => handleCreateOtherSource(true)}
+                    className="h-8 px-4 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    保存并置入节目
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

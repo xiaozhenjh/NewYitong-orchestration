@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
+import Hls from 'hls.js';
+import { CameraOff, Code2, Radio, Volume2 } from 'lucide-react';
 import {
   GlobalDefaults,
   ProgramItem,
@@ -9,11 +11,18 @@ import {
 import {
   fetchAndCacheCompatMedia,
   getMediaObjectUrl,
+  getMediaRecord,
   getServerCompatMediaUrl,
+  getServerHtmlBundleEntryUrl,
   getServerRawMediaUrl,
   isPreferCompat,
   markPreferCompat,
 } from '../services/mediaStore';
+import {
+  buildOfflineHtmlBundleSrcDoc,
+  normalizeWebUrl,
+} from '../services/htmlBundleHelper';
+import { toneGenerator } from '../services/inputSourceStore';
 
 export interface LayerRect {
   x: number;
@@ -49,10 +58,12 @@ interface MediaStageProps {
   onLayerContextMenu?: (e: React.MouseEvent, layerId: string) => void;
   onDropFilesOnStage?: (files: FileList, xPct: number, yPct: number) => void;
   onDropAssetIdOnStage?: (assetId: string, xPct: number, yPct: number) => void;
+  onDropInputSourceOnStage?: (sourceId: string, xPct: number, yPct: number) => void;
 }
 
 interface LayerRendererProps {
   layer: ProgramLayer;
+  editable: boolean;
   isPlaying: boolean;
   isPrimaryTimeDriver: boolean;
   masterVolume: number;
@@ -67,8 +78,49 @@ interface LayerRendererProps {
 
 type VideoRecoveryStage = 'default' | 'server_raw' | 'server_compat' | 'failed';
 
+function SmpteBarsPattern() {
+  return (
+    <div className="w-full h-full flex flex-col bg-[#131313] select-none pointer-events-none">
+      {/* Upper 67%: 7 main color bars (75% amplitude) */}
+      <div className="flex w-full" style={{ height: '67%' }}>
+        <div className="flex-1 h-full" style={{ backgroundColor: '#C0C0C0' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#C0C000' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#00C0C0' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#00C000' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#C000C0' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#C00000' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#0000C0' }} />
+      </div>
+      {/* Middle 8%: Chroma phase reverse bars */}
+      <div className="flex w-full" style={{ height: '8%' }}>
+        <div className="flex-1 h-full" style={{ backgroundColor: '#0000C0' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#131313' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#C000C0' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#131313' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#00C0C0' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#131313' }} />
+        <div className="flex-1 h-full" style={{ backgroundColor: '#C0C0C0' }} />
+      </div>
+      {/* Bottom 25%: -I, 100% White, +Q, Black, PLUGE, Black */}
+      <div className="flex w-full" style={{ height: '25%' }}>
+        <div className="h-full" style={{ width: '17.85%', backgroundColor: '#00214C' }} />
+        <div className="h-full" style={{ width: '17.85%', backgroundColor: '#FFFFFF' }} />
+        <div className="h-full" style={{ width: '17.85%', backgroundColor: '#32006A' }} />
+        <div className="h-full" style={{ width: '17.85%', backgroundColor: '#131313' }} />
+        <div className="h-full flex" style={{ width: '14.3%' }}>
+          <div className="flex-1 h-full" style={{ backgroundColor: '#090909' }} />
+          <div className="flex-1 h-full" style={{ backgroundColor: '#131313' }} />
+          <div className="flex-1 h-full" style={{ backgroundColor: '#1D1D1D' }} />
+        </div>
+        <div className="h-full" style={{ width: '14.3%', backgroundColor: '#131313' }} />
+      </div>
+    </div>
+  );
+}
+
 function LayerContent({
   layer,
+  editable,
   isPlaying,
   isPrimaryTimeDriver,
   masterVolume,
@@ -83,14 +135,32 @@ function LayerContent({
   const [url, setUrl] = useState<string | null>(null);
   const [stage, setStage] = useState<VideoRecoveryStage>('default');
   const [adapting, setAdapting] = useState(false);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'error'>('connecting');
+  const [streamErrorMsg, setStreamErrorMsg] = useState<string | null>(null);
+  const [htmlFrameSrc, setHtmlFrameSrc] = useState<string | null>(null);
+  const [htmlSrcDoc, setHtmlSrcDoc] = useState<string | null>(null);
+  const [htmlError, setHtmlError] = useState<string | null>(null);
 
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const deviceVideoRef = useRef<HTMLVideoElement>(null);
+  const streamVideoRef = useRef<HTMLVideoElement>(null);
+
+  // 1. Local file resolution (video / image / audio)
   useEffect(() => {
     let cancelled = false;
     setUrl(null);
     setStage('default');
     setAdapting(false);
-    if (layer.type === 'color' || !layer.mediaId) return;
+    if (
+      layer.type !== 'video' &&
+      layer.type !== 'image' &&
+      layer.type !== 'audio'
+    ) {
+      return;
+    }
+    if (!layer.mediaId) return;
 
     (async () => {
       const objUrl = await getMediaObjectUrl(layer.mediaId);
@@ -111,38 +181,349 @@ function LayerContent({
     };
   }, [layer.id, layer.mediaId, layer.type, mediaRefreshKey]);
 
+  // 2. Sync volume, mute & playback state for video/audio/stream
   useEffect(() => {
-    const v = videoRef.current;
-    if (!v || layer.type !== 'video') return;
-    const effectiveVol = (layer.volume / 100) * (masterVolume / 100);
-    v.volume = Math.max(0, Math.min(1, effectiveVol));
-    v.muted = layer.muted || masterMuted;
+    const effectiveVol = Math.max(0, Math.min(1, (layer.volume / 100) * (masterVolume / 100)));
+    const isMuted = layer.muted || masterMuted;
 
-    if (isPlaying) {
-      v.play().catch(() => {});
-    } else {
-      v.pause();
+    if (layer.type === 'video' && videoRef.current) {
+      const v = videoRef.current;
+      v.volume = effectiveVol;
+      v.muted = isMuted;
+      if (isPlaying) {
+        v.play().catch(() => {});
+      } else {
+        v.pause();
+      }
+    } else if (layer.type === 'audio' && audioRef.current) {
+      const a = audioRef.current;
+      a.volume = effectiveVol;
+      a.muted = isMuted;
+      if (isPlaying) {
+        a.play().catch(() => {});
+      } else {
+        a.pause();
+      }
+    } else if (layer.type === 'stream' && streamVideoRef.current) {
+      const s = streamVideoRef.current;
+      s.volume = effectiveVol;
+      s.muted = isMuted;
     }
-  }, [isPlaying, layer.id, layer.volume, layer.muted, masterVolume, masterMuted, url]);
+  }, [isPlaying, layer.id, layer.type, layer.volume, layer.muted, masterVolume, masterMuted, url]);
 
+  // 3. Seek synchronization for video / audio
   useEffect(() => {
-    const v = videoRef.current;
-    if (!v || !seekRequest || layer.type !== 'video') return;
+    if (!seekRequest) return;
     if (seekRequest.layerId && seekRequest.layerId !== layer.id) return;
     if (!seekRequest.layerId && !isPrimaryTimeDriver) return;
 
+    const el = layer.type === 'video' ? videoRef.current : layer.type === 'audio' ? audioRef.current : null;
+    if (!el) return;
+
     const minT = Math.max(0, layer.startTime || 0);
     const natural =
-      v.duration && Number.isFinite(v.duration)
-        ? v.duration
+      el.duration && Number.isFinite(el.duration)
+        ? el.duration
         : layer.naturalDuration || 10;
     const maxT = layer.endTime > minT ? Math.min(layer.endTime, natural) : natural;
     try {
-      v.currentTime = Math.max(minT, Math.min(Math.max(0, maxT - 0.05), seekRequest.time));
+      el.currentTime = Math.max(minT, Math.min(Math.max(0, maxT - 0.05), seekRequest.time));
     } catch {
       // Ignore seek before metadata ready
     }
   }, [seekRequest?.seq]);
+
+  // 4. Device / Capture Card Stream
+  useEffect(() => {
+    if (layer.type !== 'device') return;
+    let cancelled = false;
+    let activeStream: MediaStream | null = null;
+    setDeviceError(null);
+
+    const deviceId = layer.deviceConfig?.deviceId;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setDeviceError('当前浏览器不支持采集设备接入');
+      return;
+    }
+
+    (async () => {
+      try {
+        const constraints: MediaStreamConstraints = {
+          video: deviceId
+            ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+            : { width: { ideal: 1920 }, height: { ideal: 1080 } },
+          audio: false,
+        };
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        activeStream = stream;
+        if (deviceVideoRef.current) {
+          deviceVideoRef.current.srcObject = stream;
+          deviceVideoRef.current.play().catch(() => {});
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setDeviceError(err instanceof Error ? err.message : '无法打开采集设备');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+      }
+      if (deviceVideoRef.current) {
+        deviceVideoRef.current.srcObject = null;
+      }
+    };
+  }, [layer.id, layer.type, layer.deviceConfig?.deviceId]);
+
+  // 5. Network Stream (HLS / WebRTC WHEP / Direct HTTP)
+  useEffect(() => {
+    if (layer.type !== 'stream') return;
+    const streamUrl = layer.streamConfig?.url?.trim();
+    const protocol = layer.streamConfig?.protocol || 'hls';
+    const videoEl = streamVideoRef.current;
+
+    if (!streamUrl || !videoEl) {
+      setStreamStatus('error');
+      setStreamErrorMsg('未填写流地址');
+      return;
+    }
+
+    let cancelled = false;
+    let hlsInstance: Hls | null = null;
+    let pc: RTCPeerConnection | null = null;
+    setStreamStatus('connecting');
+    setStreamErrorMsg(null);
+
+    const isHlsUrl = protocol === 'hls' || streamUrl.toLowerCase().includes('.m3u8');
+    const isWebRtcUrl = protocol === 'webrtc' || streamUrl.toLowerCase().includes('whep');
+
+    if (isWebRtcUrl) {
+      (async () => {
+        try {
+          pc = new RTCPeerConnection({
+            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+          });
+          pc.addTransceiver('video', { direction: 'recvonly' });
+          pc.addTransceiver('audio', { direction: 'recvonly' });
+          pc.ontrack = (ev) => {
+            if (!cancelled && videoEl && ev.streams[0]) {
+              videoEl.srcObject = ev.streams[0];
+              videoEl.play().catch(() => {});
+              setStreamStatus('live');
+            }
+          };
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          const resp = await fetch(streamUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/sdp' },
+            body: offer.sdp,
+          });
+          if (!resp.ok) {
+            throw new Error(`信令服务器响应 HTTP ${resp.status}`);
+          }
+          const answerSdp = await resp.text();
+          if (!cancelled) {
+            await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setStreamStatus('error');
+            setStreamErrorMsg(err instanceof Error ? err.message : 'WebRTC 拉流失败');
+          }
+        }
+      })();
+    } else if (isHlsUrl && Hls.isSupported()) {
+      hlsInstance = new Hls({
+        enableWorker: true,
+        lowLatencyMode: true,
+      });
+      hlsInstance.loadSource(streamUrl);
+      hlsInstance.attachMedia(videoEl);
+      hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!cancelled) {
+          setStreamStatus('live');
+          videoEl.play().catch(() => {});
+        }
+      });
+      hlsInstance.on(Hls.Events.ERROR, (_evt, data) => {
+        if (data.fatal && !cancelled) {
+          setStreamStatus('error');
+          setStreamErrorMsg(`HLS 流异常: ${data.details || '无法连接'}`);
+        }
+      });
+    } else {
+      // Native HLS (Safari) or direct HTTP stream
+      videoEl.src = streamUrl;
+      videoEl.onloadeddata = () => {
+        if (!cancelled) {
+          setStreamStatus('live');
+          videoEl.play().catch(() => {});
+        }
+      };
+      videoEl.onerror = () => {
+        if (!cancelled) {
+          setStreamStatus('error');
+          setStreamErrorMsg('流地址无法直接解码或存在跨域限制');
+        }
+      };
+    }
+
+    return () => {
+      cancelled = true;
+      if (hlsInstance) {
+        hlsInstance.destroy();
+      }
+      if (pc) {
+        pc.close();
+      }
+      if (videoEl) {
+        videoEl.srcObject = null;
+        videoEl.removeAttribute('src');
+      }
+    };
+  }, [layer.id, layer.type, layer.streamConfig?.url, layer.streamConfig?.protocol]);
+
+  // 6. SMPTE 1kHz Test Pattern Tone Control
+  useEffect(() => {
+    if (layer.type !== 'testpattern') return;
+    const enableTone = Boolean(layer.testPatternConfig?.enableTone);
+    const freq = layer.testPatternConfig?.frequency || 1000;
+    const isMuted = layer.muted || masterMuted;
+    const effectiveVolPct = Math.round((layer.volume / 100) * masterVolume);
+
+    if (isPlaying && enableTone && !isMuted && effectiveVolPct > 0) {
+      if (toneGenerator.isActive()) {
+        toneGenerator.setVolume(effectiveVolPct);
+      } else {
+        toneGenerator.start(freq, effectiveVolPct);
+      }
+    } else {
+      toneGenerator.stop();
+    }
+
+    return () => {
+      toneGenerator.stop();
+    };
+  }, [
+    layer.id,
+    layer.type,
+    layer.testPatternConfig?.enableTone,
+    layer.testPatternConfig?.frequency,
+    layer.volume,
+    layer.muted,
+    masterVolume,
+    masterMuted,
+    isPlaying,
+  ]);
+
+  // 7. HTML File / ZIP Bundle / Web URL resolution
+  useEffect(() => {
+    if (layer.type !== 'html') return;
+    let cancelled = false;
+    let revokeOfflineUrls: (() => void) | null = null;
+    setHtmlFrameSrc(null);
+    setHtmlSrcDoc(null);
+    setHtmlError(null);
+
+    const cfg = layer.htmlConfig || { mode: 'url' as const };
+
+    if (cfg.mode === 'url') {
+      const normalized = normalizeWebUrl(cfg.url || '');
+      if (normalized) {
+        setHtmlFrameSrc(normalized);
+      } else {
+        setHtmlError('网页链接无效或未填写');
+      }
+      return;
+    }
+
+    if (cfg.mode === 'file') {
+      if (!layer.mediaId) {
+        setHtmlError('缺少 HTML 文件');
+        return;
+      }
+      (async () => {
+        const objUrl = await getMediaObjectUrl(layer.mediaId);
+        if (!cancelled) {
+          if (objUrl) {
+            setHtmlFrameSrc(objUrl);
+          } else {
+            setHtmlError(`HTML 素材未就绪：${layer.name}`);
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // cfg.mode === 'zip'
+    const bundleId = cfg.bundleId || layer.mediaId;
+    const entryPath = cfg.entryPath || 'index.html';
+    if (!bundleId) {
+      setHtmlError('缺少 HTML 压缩包标识');
+      return;
+    }
+
+    (async () => {
+      const serverEntryUrl = getServerHtmlBundleEntryUrl(bundleId, entryPath);
+      if (serverEntryUrl) {
+        try {
+          const checkResp = await fetch(serverEntryUrl, { method: 'HEAD' });
+          if (checkResp.ok && !cancelled) {
+            setHtmlFrameSrc(serverEntryUrl);
+            return;
+          }
+        } catch {
+          // Server unreachable or offline, fallback to IndexedDB ZIP extraction
+        }
+      }
+
+      if (cancelled) return;
+      try {
+        const rec = await getMediaRecord(layer.mediaId || bundleId);
+        if (!rec?.blob) {
+          if (!cancelled) {
+            setHtmlError('离线 ZIP 网页包尚未缓存');
+          }
+          return;
+        }
+        const built = await buildOfflineHtmlBundleSrcDoc(rec.blob, entryPath);
+        if (cancelled) {
+          built.revokeUrls();
+          return;
+        }
+        revokeOfflineUrls = built.revokeUrls;
+        setHtmlSrcDoc(built.srcDoc);
+      } catch (err) {
+        if (!cancelled) {
+          setHtmlError(err instanceof Error ? err.message : '解析 HTML 压缩包失败');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      revokeOfflineUrls?.();
+    };
+  }, [
+    layer.id,
+    layer.type,
+    layer.mediaId,
+    layer.htmlConfig?.mode,
+    layer.htmlConfig?.url,
+    layer.htmlConfig?.bundleId,
+    layer.htmlConfig?.entryPath,
+    mediaRefreshKey,
+  ]);
 
   const handleVideoDecodeError = async (videoEl: HTMLVideoElement) => {
     if (adapting || stage === 'failed') return;
@@ -200,6 +581,214 @@ function LayerContent({
 
   if (layer.type === 'color') {
     return <div className="w-full h-full" style={{ backgroundColor: layer.color }} />;
+  }
+
+  if (layer.type === 'testpattern') {
+    return <SmpteBarsPattern />;
+  }
+
+  if (layer.type === 'html') {
+    const cfg = layer.htmlConfig || { mode: 'url' as const, scalePct: 100, interactive: true };
+    const scale = Math.max(0.25, Math.min(2, (cfg.scalePct ?? 100) / 100));
+    const invPct = 100 / scale;
+    const allowInteract = !editable && cfg.interactive !== false;
+
+    if (htmlError) {
+      return (
+        <div className="w-full h-full bg-[#0B0E14] flex flex-col items-center justify-center gap-1.5 p-3 text-center">
+          <Code2 className="w-5 h-5 text-[#94A3B8]" />
+          <span className="text-xs font-medium text-[#E2E8F0]">{layer.name}</span>
+          <span className="text-xs text-[#94A3B8]">{htmlError}</span>
+        </div>
+      );
+    }
+
+    if (!htmlFrameSrc && htmlSrcDoc === null) {
+      return (
+        <div className="w-full h-full bg-[#0B0E14] flex items-center justify-center text-xs text-[#94A3B8]">
+          正在加载网页素材...
+        </div>
+      );
+    }
+
+    return (
+      <div className="w-full h-full overflow-hidden relative bg-transparent">
+        <iframe
+          key={`${layer.id}_${cfg.reloadSeq || 0}_${htmlFrameSrc || 'doc'}`}
+          title={layer.name}
+          src={htmlFrameSrc || undefined}
+          srcDoc={!htmlFrameSrc && htmlSrcDoc !== null ? htmlSrcDoc : undefined}
+          allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+          className={allowInteract ? 'pointer-events-auto' : 'pointer-events-none'}
+          style={{
+            width: `${invPct}%`,
+            height: `${invPct}%`,
+            transform: scale !== 1 ? `scale(${scale})` : undefined,
+            transformOrigin: 'top left',
+            border: 0,
+            backgroundColor: 'transparent',
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (layer.type === 'text') {
+    const cfg = layer.textConfig || {
+      content: layer.name,
+      color: '#FFFFFF',
+      bgColor: 'rgba(15, 23, 42, 0.88)',
+      size: 28,
+      scroll: false,
+      alignment: 'center' as const,
+    };
+    const alignCls =
+      cfg.alignment === 'left'
+        ? 'justify-start text-left'
+        : cfg.alignment === 'right'
+          ? 'justify-end text-right'
+          : 'justify-center text-center';
+
+    return (
+      <div
+        className={`w-full h-full flex items-center px-4 overflow-hidden pointer-events-none ${
+          cfg.scroll ? 'justify-start' : alignCls
+        }`}
+        style={{ backgroundColor: cfg.bgColor }}
+      >
+        <div
+          className={cfg.scroll ? 'animate-xyt-marquee font-semibold tracking-wide' : 'w-full font-semibold leading-snug'}
+          style={{
+            color: cfg.color,
+            fontSize: `${Math.max(12, Math.min(96, cfg.size))}px`,
+          }}
+        >
+          {cfg.content || '新艺通字幕条'}
+        </div>
+      </div>
+    );
+  }
+
+  if (layer.type === 'audio') {
+    return (
+      <div className="w-full h-full flex items-center justify-center pointer-events-none">
+        {url && (
+          <audio
+            ref={audioRef}
+            src={url}
+            preload={isPlaying ? 'auto' : 'metadata'}
+            onLoadedMetadata={(e) => {
+              const a = e.currentTarget;
+              const natural =
+                a.duration && Number.isFinite(a.duration)
+                  ? a.duration
+                  : layer.naturalDuration || 10;
+              const start = Math.max(0, Math.min(layer.startTime || 0, Math.max(0, natural - 0.1)));
+              if (start > 0 && a.currentTime < start) {
+                try {
+                  a.currentTime = start;
+                } catch {
+                  // Ignore
+                }
+              }
+              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
+              if (isPrimaryTimeDriver) {
+                onTimeUpdate?.(a.currentTime, Math.max(0.1, end - start));
+              }
+              if (isPlaying) {
+                a.play().catch(() => {});
+              }
+            }}
+            onTimeUpdate={(e) => {
+              const a = e.currentTarget;
+              const start = Math.max(0, layer.startTime || 0);
+              const natural =
+                a.duration && Number.isFinite(a.duration)
+                  ? a.duration
+                  : layer.naturalDuration || 10;
+              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
+              if (isPrimaryTimeDriver) {
+                onTimeUpdate?.(a.currentTime, Math.max(0.1, end - start));
+              }
+              if (a.currentTime >= end - 0.08) {
+                if (layer.loop) {
+                  a.currentTime = start;
+                  a.play().catch(() => {});
+                } else {
+                  a.pause();
+                  if (isPrimaryTimeDriver) {
+                    onPrimaryEnded?.();
+                  }
+                }
+              }
+            }}
+            onEnded={() => {
+              const a = audioRef.current;
+              if (layer.loop && a) {
+                a.currentTime = Math.max(0, layer.startTime || 0);
+                a.play().catch(() => {});
+              } else if (isPrimaryTimeDriver) {
+                onPrimaryEnded?.();
+              }
+            }}
+            onError={() => onMediaError?.(`音频加载失败：${layer.name}`)}
+          />
+        )}
+        {editable && (
+          <div className="w-full h-full bg-[#131720]/90 border border-[#2D3542] flex items-center justify-center gap-2 px-3">
+            <Volume2 className="w-4 h-4 text-[#2563EB] shrink-0" />
+            <span className="text-xs font-medium text-[#E2E8F0] truncate">
+              音频通道 · {layer.name}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (layer.type === 'device') {
+    return (
+      <div className="relative w-full h-full bg-[#0A0C10]">
+        <video
+          ref={deviceVideoRef}
+          autoPlay
+          playsInline
+          muted
+          className={`w-full h-full ${objectFitClass} pointer-events-none`}
+        />
+        {deviceError && (
+          <div className="absolute inset-0 bg-[#0B0E14] flex flex-col items-center justify-center gap-1.5 p-3 text-center">
+            <CameraOff className="w-5 h-5 text-[#94A3B8]" />
+            <span className="text-xs font-medium text-[#E2E8F0]">{layer.name}</span>
+            <span className="text-xs text-[#94A3B8]">{deviceError}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (layer.type === 'stream') {
+    return (
+      <div className="relative w-full h-full bg-[#0A0C10]">
+        <video
+          ref={streamVideoRef}
+          autoPlay
+          playsInline
+          className={`w-full h-full ${objectFitClass} pointer-events-none`}
+        />
+        {streamStatus !== 'live' && (
+          <div className="absolute inset-0 bg-[#0B0E14]/90 flex flex-col items-center justify-center gap-1.5 p-3 text-center">
+            <Radio className="w-5 h-5 text-[#2563EB]" />
+            <span className="text-xs font-medium text-[#E2E8F0]">{layer.name}</span>
+            <span className="text-xs text-[#94A3B8]">
+              {streamStatus === 'connecting'
+                ? '正在建立网络流连接...'
+                : streamErrorMsg || '网络流信号断开'}
+            </span>
+          </div>
+        )}
+      </div>
+    );
   }
 
   if (layer.type === 'video') {
@@ -333,6 +922,7 @@ export function MediaStage({
   onLayerContextMenu,
   onDropFilesOnStage,
   onDropAssetIdOnStage,
+  onDropInputSourceOnStage,
 }: MediaStageProps) {
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
   const [primaryFailed, setPrimaryFailed] = useState(false);
@@ -513,8 +1103,9 @@ export function MediaStage({
   const stageBg = useFallback ? item.fallbackBgColor || '#000000' : item.bgColor || defaults.bgColor;
 
   const primaryVideoLayer =
-    layers.find((l) => l.visible && l.type === 'video' && l.id === selectedLayerId) ||
+    layers.find((l) => l.visible && (l.type === 'video' || l.type === 'audio') && l.id === selectedLayerId) ||
     layers.find((l) => l.visible && l.type === 'video') ||
+    layers.find((l) => l.visible && l.type === 'audio') ||
     null;
 
   const getMotionVariants = () => {
@@ -603,6 +1194,13 @@ export function MediaStage({
         const xPct = Math.max(0, Math.min(80, ((e.clientX - box.left) / box.width) * 100));
         const yPct = Math.max(0, Math.min(80, ((e.clientY - box.top) / box.height) * 100));
 
+        // Check if an input source was dragged from input pool
+        const sourceId = e.dataTransfer.getData('application/x-xinyitong-input');
+        if (sourceId && onDropInputSourceOnStage) {
+          onDropInputSourceOnStage(sourceId, Math.round(xPct), Math.round(yPct));
+          return;
+        }
+
         // Check if an asset was dragged from internal asset picker
         const assetId = e.dataTransfer.getData('application/x-xinyitong-asset');
         if (assetId && onDropAssetIdOnStage) {
@@ -669,6 +1267,14 @@ export function MediaStage({
               const isSelected = editable && layer.id === selectedLayerId;
               const zIndex = layers.length - idx;
 
+              const crop = layer.crop;
+              const clipStyle =
+                crop && (crop.top > 0 || crop.right > 0 || crop.bottom > 0 || crop.left > 0)
+                  ? {
+                      clipPath: `inset(${crop.top}% ${crop.right}% ${crop.bottom}% ${crop.left}%)`,
+                    }
+                  : undefined;
+
               return (
                 <div
                   key={layer.id}
@@ -718,9 +1324,10 @@ export function MediaStage({
                         : ''
                   }`}
                 >
-                  <div className="w-full h-full overflow-hidden">
+                  <div className="w-full h-full overflow-hidden" style={clipStyle}>
                     <LayerContent
                       layer={layer}
+                      editable={editable}
                       isPlaying={isPlaying}
                       isPrimaryTimeDriver={primaryVideoLayer?.id === layer.id}
                       masterVolume={masterVolume}

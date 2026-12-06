@@ -102,12 +102,80 @@ export interface MediaAsset {
   createdAt: string;
 }
 
-export type LayerSourceType = 'video' | 'image' | 'color';
+export type LayerSourceType =
+  | 'video'
+  | 'image'
+  | 'color'
+  | 'audio'
+  | 'device'
+  | 'stream'
+  | 'text'
+  | 'testpattern'
+  | 'html';
+
+export type InputSourceType =
+  | 'video'
+  | 'audio'
+  | 'device'
+  | 'stream'
+  | 'text'
+  | 'testpattern'
+  | 'color'
+  | 'html';
+
+export type HtmlSourceMode = 'file' | 'zip' | 'url';
+
+export interface HtmlSourceConfig {
+  mode: HtmlSourceMode;
+  url?: string;
+  bundleId?: string;
+  entryPath?: string;
+  scalePct?: number; // 25 - 200, default 100
+  interactive?: boolean;
+  reloadSeq?: number;
+}
+
+export interface LayerCropConfig {
+  top: number; // 0 - 45 (%)
+  right: number; // 0 - 45 (%)
+  bottom: number; // 0 - 45 (%)
+  left: number; // 0 - 45 (%)
+}
+
+export interface InputSource {
+  id: string;
+  name: string;
+  type: InputSourceType;
+  mediaId?: string;
+  fileName?: string;
+  mimeType?: string;
+  thumbnailDataUrl?: string;
+  duration?: number;
+  deviceId?: string;
+  deviceLabel?: string;
+  streamUrl?: string;
+  streamProtocol?: 'hls' | 'webrtc' | 'http';
+  textContent?: string;
+  textColor?: string;
+  textBgColor?: string;
+  textSize?: number;
+  textScroll?: boolean;
+  textAlignment?: 'left' | 'center' | 'right';
+  testAudioTone?: boolean;
+  testAudioFrequency?: number;
+  htmlConfig?: HtmlSourceConfig;
+  color?: string;
+  volume: number; // 0 - 100
+  muted: boolean;
+  crop?: LayerCropConfig;
+  createdAt: string;
+}
 
 export interface ProgramLayer {
   id: string;
   name: string;
   type: LayerSourceType;
+  sourceId?: string;
   assetId?: string;
   mediaId?: string;
   mediaName?: string;
@@ -122,7 +190,31 @@ export interface ProgramLayer {
   locked: boolean;
   fitMode: FitMode;
   color: string;
-  // Video playback properties for video source layers
+  crop?: LayerCropConfig;
+  // Signal-specific properties
+  deviceConfig?: {
+    deviceId?: string;
+    deviceLabel?: string;
+  };
+  streamConfig?: {
+    url: string;
+    protocol: 'hls' | 'webrtc' | 'http';
+  };
+  textConfig?: {
+    content: string;
+    color: string;
+    bgColor: string;
+    size: number;
+    scroll: boolean;
+    alignment: 'left' | 'center' | 'right';
+  };
+  testPatternConfig?: {
+    standard?: 'smpte';
+    enableTone: boolean;
+    frequency: number;
+  };
+  htmlConfig?: HtmlSourceConfig;
+  // Video/audio playback properties
   naturalDuration?: number;
   startTime: number;
   endTime: number;
@@ -236,6 +328,10 @@ export function getProgramLayers(item: ProgramItem): ProgramLayer[] {
   ];
 }
 
+export function createDefaultCropConfig(): LayerCropConfig {
+  return { top: 0, right: 0, bottom: 0, left: 0 };
+}
+
 export function createLayerFromAsset(
   asset: MediaAsset,
   defaults: GlobalDefaults,
@@ -259,12 +355,95 @@ export function createLayerFromAsset(
     locked: false,
     fitMode: defaults.fitMode,
     color: defaults.bgColor,
+    crop: createDefaultCropConfig(),
     naturalDuration: asset.type === 'video' ? dur : undefined,
     startTime: 0,
     endTime: asset.type === 'video' ? dur : 0,
     loop: false,
     volume: defaults.volume,
     muted: false,
+  };
+}
+
+export function createLayerFromInputSource(
+  source: InputSource,
+  defaults: GlobalDefaults,
+  isFullscreen = false
+): ProgramLayer {
+  const isTimed = source.type === 'video' || source.type === 'audio';
+  const dur = source.duration ?? (isTimed ? 10 : defaults.imageStayDuration);
+  const isText = source.type === 'text';
+  const isAudio = source.type === 'audio';
+
+  const defaultBox = isFullscreen
+    ? { x: 0, y: 0, width: 100, height: 100 }
+    : isText
+      ? { x: 8, y: 80, width: 84, height: 14 }
+      : isAudio
+        ? { x: 20, y: 42, width: 60, height: 12 }
+        : { x: 15, y: 15, width: 50, height: 50 };
+
+  return {
+    id: createId('lyr'),
+    name: source.name,
+    type: source.type,
+    sourceId: source.id,
+    mediaId: source.mediaId,
+    mediaName: source.fileName,
+    thumbnailDataUrl: source.thumbnailDataUrl,
+    x: defaultBox.x,
+    y: defaultBox.y,
+    width: defaultBox.width,
+    height: defaultBox.height,
+    opacity: 100,
+    visible: true,
+    locked: false,
+    fitMode: defaults.fitMode,
+    color: source.color || defaults.bgColor,
+    crop: source.crop ? { ...source.crop } : createDefaultCropConfig(),
+    deviceConfig:
+      source.type === 'device'
+        ? { deviceId: source.deviceId, deviceLabel: source.deviceLabel }
+        : undefined,
+    streamConfig:
+      source.type === 'stream'
+        ? {
+            url: source.streamUrl || '',
+            protocol: source.streamProtocol || 'hls',
+          }
+        : undefined,
+    textConfig:
+      source.type === 'text'
+        ? {
+            content: source.textContent || '导播字幕',
+            color: source.textColor || '#FFFFFF',
+            bgColor: source.textBgColor || 'rgba(15, 23, 42, 0.88)',
+            size: source.textSize || 28,
+            scroll: Boolean(source.textScroll),
+            alignment: source.textAlignment || 'center',
+          }
+        : undefined,
+    testPatternConfig:
+      source.type === 'testpattern'
+        ? {
+            enableTone: source.testAudioTone ?? true,
+            frequency: source.testAudioFrequency || 1000,
+          }
+        : undefined,
+    htmlConfig:
+      source.type === 'html' && source.htmlConfig
+        ? {
+            ...source.htmlConfig,
+            scalePct: source.htmlConfig.scalePct ?? 100,
+            interactive: source.htmlConfig.interactive ?? true,
+          }
+        : undefined,
+    naturalDuration: isTimed ? dur : undefined,
+    startTime: 0,
+    endTime: isTimed ? dur : 0,
+    loop: false,
+    volume: source.volume ?? defaults.volume,
+    muted: source.muted ?? false,
   };
 }
 
@@ -295,6 +474,50 @@ export function getProgramTypeLabel(type: ProgramType): string {
       return '幻灯片';
     case 'blank':
       return '空白页';
+  }
+}
+
+export function getInputSourceTypeLabel(type: InputSourceType): string {
+  switch (type) {
+    case 'video':
+      return '本地视频';
+    case 'audio':
+      return '本地音频';
+    case 'device':
+      return '相机采集';
+    case 'stream':
+      return '网络流';
+    case 'text':
+      return '图文字幕';
+    case 'testpattern':
+      return '校色条';
+    case 'color':
+      return '纯色底图';
+    case 'html':
+      return 'HTML网页';
+  }
+}
+
+export function getLayerSourceTypeLabel(type: LayerSourceType): string {
+  switch (type) {
+    case 'video':
+      return '视频图层';
+    case 'image':
+      return '图片图层';
+    case 'color':
+      return '纯色底板';
+    case 'audio':
+      return '音频通道';
+    case 'device':
+      return '采集设备';
+    case 'stream':
+      return '网络流';
+    case 'text':
+      return '图文字幕';
+    case 'testpattern':
+      return '校色条';
+    case 'html':
+      return 'HTML网页';
   }
 }
 

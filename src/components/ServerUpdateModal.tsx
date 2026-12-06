@@ -220,7 +220,7 @@ export function ServerUpdateModal({ open, serverUrl, onClose }: ServerUpdateModa
     return `${Math.round(bytes / 1024)}KB`;
   };
 
-  const currentVersion = systemInfo?.version || '1.2.0';
+  const currentVersion = systemInfo?.version || '1.3.0';
   const latestVersion =
     checkResult?.latestVersion || systemInfo?.updateConfig?.latestVersion || null;
   const hasUpdate = Boolean(checkResult?.hasUpdate);

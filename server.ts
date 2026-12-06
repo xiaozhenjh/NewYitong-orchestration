@@ -10,7 +10,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 type AppMode = 'director' | 'screen';
 
-const SERVER_VERSION = '1.2.0';
+const SERVER_VERSION = '1.3.0';
 const startedAt = new Date().toISOString();
 
 interface MediaFileMeta {
@@ -60,12 +60,14 @@ interface LiveControlState {
 interface ServerStore {
   projects: unknown[];
   assets: unknown[];
+  inputs: unknown[];
   mediaFiles: Record<string, MediaFileMeta>;
   standbyConfig: StandbyConfig;
   liveState: LiveControlState;
   revisions: {
     projects: number;
     assets: number;
+    inputs: number;
     standby: number;
     live: number;
   };
@@ -87,9 +89,11 @@ const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const COMPAT_DIR = path.resolve(DATA_DIR, 'compat');
 const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const UPDATE_DIR = path.resolve(DATA_DIR, 'updates');
+const HTML_BUNDLES_DIR = path.resolve(DATA_DIR, 'html-bundles');
 
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 const ASSETS_FILE = path.join(DATA_DIR, 'assets.json');
+const INPUTS_FILE = path.join(DATA_DIR, 'inputs.json');
 const MEDIA_INDEX_FILE = path.join(DATA_DIR, 'media-index.json');
 const STANDBY_FILE = path.join(DATA_DIR, 'standby.json');
 const LIVE_FILE = path.join(DATA_DIR, 'live.json');
@@ -146,12 +150,22 @@ const ALLOWED_MEDIA_EXTENSIONS = new Set([
   '.flv',
   '.ts',
   '.wmv',
+  '.mp3',
+  '.wav',
+  '.aac',
+  '.m4a',
+  '.flac',
+  '.opus',
+  '.oga',
   '.png',
   '.jpg',
   '.jpeg',
   '.webp',
   '.gif',
   '.bmp',
+  '.html',
+  '.htm',
+  '.zip',
 ]);
 
 const VIDEO_EXTENSIONS = new Set([
@@ -199,6 +213,7 @@ function ensureDirs(): void {
   fs.mkdirSync(COMPAT_DIR, { recursive: true });
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
   fs.mkdirSync(UPDATE_DIR, { recursive: true });
+  fs.mkdirSync(HTML_BUNDLES_DIR, { recursive: true });
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -247,10 +262,17 @@ function inferExtension(fileName: string, mimeType: string): string {
   if (mimeType.includes('quicktime')) return '.mov';
   if (mimeType.includes('matroska')) return '.mkv';
   if (mimeType.includes('x-msvideo')) return '.avi';
+  if (mimeType.includes('mpeg') || mimeType.includes('mp3')) return '.mp3';
+  if (mimeType.includes('wav')) return '.wav';
+  if (mimeType.includes('aac')) return '.aac';
+  if (mimeType.includes('flac')) return '.flac';
+  if (mimeType.includes('audio/ogg')) return '.ogg';
   if (mimeType.includes('png')) return '.png';
   if (mimeType.includes('jpeg') || mimeType.includes('jpg')) return '.jpg';
   if (mimeType.includes('webp')) return '.webp';
   if (mimeType.includes('gif')) return '.gif';
+  if (mimeType.includes('text/html')) return '.html';
+  if (mimeType.includes('zip')) return '.zip';
   return '.bin';
 }
 
@@ -268,12 +290,33 @@ function resolveMediaMime(storedName: string, recordedMime?: string): string {
     '.flv': 'video/x-flv',
     '.ts': 'video/mp2t',
     '.wmv': 'video/x-ms-wmv',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.aac': 'audio/aac',
+    '.m4a': 'audio/mp4',
+    '.flac': 'audio/flac',
+    '.opus': 'audio/opus',
+    '.oga': 'audio/ogg',
     '.png': 'image/png',
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
     '.webp': 'image/webp',
     '.gif': 'image/gif',
     '.bmp': 'image/bmp',
+    '.html': 'text/html; charset=utf-8',
+    '.htm': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.ico': 'image/x-icon',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.ttf': 'font/ttf',
+    '.otf': 'font/otf',
+    '.wasm': 'application/wasm',
+    '.zip': 'application/zip',
   };
   if (recordedMime && recordedMime !== 'application/octet-stream') {
     return recordedMime;
@@ -324,6 +367,7 @@ void checkFfmpeg().then((ok) => {
 const store: ServerStore = {
   projects: readJsonSafe<unknown[]>(PROJECTS_FILE, []),
   assets: readJsonSafe<unknown[]>(ASSETS_FILE, []),
+  inputs: readJsonSafe<unknown[]>(INPUTS_FILE, []),
   mediaFiles: readJsonSafe<Record<string, MediaFileMeta>>(MEDIA_INDEX_FILE, {}),
   standbyConfig: {
     ...DEFAULT_STANDBY,
@@ -336,6 +380,7 @@ const store: ServerStore = {
   revisions: {
     projects: 1,
     assets: 1,
+    inputs: 1,
     standby: 1,
     live: 1,
   },
@@ -880,7 +925,7 @@ async function startServer() {
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Range, X-Media-Id, X-File-Name, X-Client-Id'
+      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id'
     );
     res.setHeader(
       'Access-Control-Expose-Headers',
@@ -911,6 +956,7 @@ async function startServer() {
     res.json({
       projects: store.projects,
       assets: store.assets,
+      inputs: store.inputs,
       standbyConfig: store.standbyConfig,
       liveState: store.liveState,
       revisions: store.revisions,
@@ -939,7 +985,12 @@ async function startServer() {
     const mimeType = String(req.headers['content-type'] || 'application/octet-stream');
     if (
       !mimeType.startsWith('video/') &&
+      !mimeType.startsWith('audio/') &&
       !mimeType.startsWith('image/') &&
+      !mimeType.startsWith('text/html') &&
+      mimeType !== 'application/zip' &&
+      mimeType !== 'application/x-zip-compressed' &&
+      mimeType !== 'application/x-zip' &&
       mimeType !== 'application/octet-stream'
     ) {
       res.status(400).json({ error: 'Unsupported media content type' });
@@ -1013,6 +1064,177 @@ async function startServer() {
         res.status(500).json({ error: 'Failed to write media file' });
       }
     });
+  });
+
+  // Upload and extract HTML+CSS+JS ZIP Bundle with Zip Slip protection
+  app.post('/api/html/upload-bundle', (req: Request, res: Response) => {
+    const rawBundleId = String(req.headers['x-bundle-id'] || req.query.bundleId || '');
+    const bundleId = sanitizeMediaId(rawBundleId);
+    if (!bundleId) {
+      res.status(400).json({ error: 'Invalid bundleId' });
+      return;
+    }
+
+    const encodedName = String(
+      req.headers['x-file-name'] || req.query.fileName || `${bundleId}.zip`
+    );
+    let fileName = `${bundleId}.zip`;
+    try {
+      fileName = decodeURIComponent(encodedName);
+    } catch {
+      fileName = encodedName;
+    }
+
+    const MAX_BUNDLE_BYTES = 200 * 1024 * 1024;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let aborted = false;
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BUNDLE_BYTES) {
+        aborted = true;
+        res.status(413).json({ error: 'HTML bundle exceeds 200MB limit' });
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', async () => {
+      if (aborted) return;
+      try {
+        const buf = Buffer.concat(chunks);
+        const zip = await JSZip.loadAsync(buf);
+        const bundleDir = path.resolve(HTML_BUNDLES_DIR, bundleId);
+        if (!bundleDir.startsWith(HTML_BUNDLES_DIR + path.sep)) {
+          res.status(400).json({ error: 'Invalid bundle directory' });
+          return;
+        }
+
+        if (fs.existsSync(bundleDir)) {
+          fs.rmSync(bundleDir, { recursive: true, force: true });
+        }
+        fs.mkdirSync(bundleDir, { recursive: true });
+
+        const extractedHtmlPaths: string[] = [];
+        for (const [rawEntryName, zipEntry] of Object.entries(zip.files)) {
+          if (zipEntry.dir) continue;
+          const relClean = rawEntryName.replace(/\\/g, '/').replace(/^\/+/, '');
+          if (!relClean || relClean.startsWith('__MACOSX/') || relClean.includes('/__MACOSX/')) {
+            continue;
+          }
+          const destPath = path.resolve(bundleDir, relClean);
+          if (!destPath.startsWith(bundleDir + path.sep)) {
+            fs.rmSync(bundleDir, { recursive: true, force: true });
+            res.status(400).json({ error: `非法压缩包路径: ${rawEntryName}` });
+            return;
+          }
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const content = await zipEntry.async('nodebuffer');
+          fs.writeFileSync(destPath, content);
+          if (/\.html?$/i.test(relClean)) {
+            extractedHtmlPaths.push(relClean);
+          }
+        }
+
+        if (extractedHtmlPaths.length === 0) {
+          fs.rmSync(bundleDir, { recursive: true, force: true });
+          res.status(400).json({ error: '压缩包内未找到 HTML 入口文件' });
+          return;
+        }
+
+        extractedHtmlPaths.sort((a, b) => {
+          const dA = a.split('/').length;
+          const dB = b.split('/').length;
+          if (dA !== dB) return dA - dB;
+          const bA = path.basename(a).toLowerCase();
+          const bB = path.basename(b).toLowerCase();
+          const idxA = bA === 'index.html' || bA === 'index.htm';
+          const idxB = bB === 'index.html' || bB === 'index.htm';
+          if (idxA && !idxB) return -1;
+          if (!idxA && idxB) return 1;
+          return a.localeCompare(b);
+        });
+
+        const entryPath = extractedHtmlPaths[0];
+        const storedName = `${bundleId}.zip`;
+        const rawZipPath = resolveSafeMediaPath(storedName);
+        if (rawZipPath) {
+          fs.writeFileSync(rawZipPath, buf);
+          store.mediaFiles[bundleId] = {
+            mediaId: bundleId,
+            fileName,
+            storedName,
+            mimeType: 'application/zip',
+            sizeBytes: buf.length,
+            uploadedAt: new Date().toISOString(),
+          };
+          writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+        }
+
+        res.json({
+          ok: true,
+          bundleId,
+          mediaId: bundleId,
+          entryPath,
+          bundleUrl: `/api/html/bundles/${encodeURIComponent(bundleId)}/${entryPath}`,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : '解包 HTML 压缩包失败',
+        });
+      }
+    });
+
+    req.on('error', () => {
+      if (!aborted) {
+        res.status(500).json({ error: '读取上传数据失败' });
+      }
+    });
+  });
+
+  // Serve extracted HTML bundle assets statically with strict path containment
+  app.get('/api/html/bundles/:bundleId/*', (req: Request, res: Response) => {
+    const bundleId = sanitizeMediaId(String(req.params.bundleId || ''));
+    if (!bundleId) {
+      res.status(400).send('Invalid bundleId');
+      return;
+    }
+    const bundleDir = path.resolve(HTML_BUNDLES_DIR, bundleId);
+    if (!bundleDir.startsWith(HTML_BUNDLES_DIR + path.sep) || !fs.existsSync(bundleDir)) {
+      res.status(404).send('HTML bundle not found');
+      return;
+    }
+
+    const wildcard = String((req.params as Record<string, string>)[0] || 'index.html');
+    let relPath = wildcard;
+    try {
+      relPath = decodeURIComponent(wildcard);
+    } catch {
+      relPath = wildcard;
+    }
+    relPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '') || 'index.html';
+
+    let targetPath = path.resolve(bundleDir, relPath);
+    if (!targetPath.startsWith(bundleDir + path.sep) && targetPath !== bundleDir) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+      targetPath = path.join(targetPath, 'index.html');
+    }
+
+    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+      res.status(404).send('Asset not found');
+      return;
+    }
+
+    const mime = resolveMediaMime(targetPath);
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    fs.createReadStream(targetPath).pipe(res);
   });
 
   const streamFileWithRange = (
@@ -1186,6 +1408,32 @@ async function startServer() {
     res.json({ ok: true, revision: store.revisions.assets });
   });
 
+  app.get('/api/inputs', (_req: Request, res: Response) => {
+    res.json({ ok: true, inputs: store.inputs, revision: store.revisions.inputs });
+  });
+
+  app.put('/api/inputs', (req: Request, res: Response) => {
+    const inputs = req.body?.inputs;
+    const senderId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
+    if (!Array.isArray(inputs)) {
+      res.status(400).json({ error: 'inputs must be an array' });
+      return;
+    }
+    store.inputs = inputs;
+    store.revisions.inputs += 1;
+    writeJsonAtomic(INPUTS_FILE, inputs);
+    broadcast(
+      {
+        type: 'sync:inputs',
+        inputs,
+        revision: store.revisions.inputs,
+        senderId,
+      },
+      senderId
+    );
+    res.json({ ok: true, revision: store.revisions.inputs });
+  });
+
   app.delete('/api/media/:mediaId', (req: Request, res: Response) => {
     const mediaId = sanitizeMediaId(String(req.params.mediaId || ''));
     if (!mediaId) {
@@ -1206,6 +1454,10 @@ async function startServer() {
       }
       delete store.mediaFiles[mediaId];
       writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+    }
+    const bundleDir = path.resolve(HTML_BUNDLES_DIR, mediaId);
+    if (bundleDir.startsWith(HTML_BUNDLES_DIR + path.sep) && fs.existsSync(bundleDir)) {
+      fs.rmSync(bundleDir, { recursive: true, force: true });
     }
     res.json({ ok: true });
   });
@@ -1492,6 +1744,7 @@ async function startServer() {
           type: 'init:state',
           projects: store.projects,
           assets: store.assets,
+          inputs: store.inputs,
           standbyConfig: store.standbyConfig,
           liveState: store.liveState,
           revisions: store.revisions,
@@ -1532,6 +1785,22 @@ async function startServer() {
             type: 'sync:assets',
             assets: msg.assets,
             revision: store.revisions.assets,
+            senderId: conn.clientId,
+          },
+          conn.clientId
+        );
+        return;
+      }
+
+      if (type === 'inputs:sync' && Array.isArray(msg.inputs)) {
+        store.inputs = msg.inputs;
+        store.revisions.inputs += 1;
+        writeJsonAtomic(INPUTS_FILE, msg.inputs);
+        broadcast(
+          {
+            type: 'sync:inputs',
+            inputs: msg.inputs,
+            revision: store.revisions.inputs,
             senderId: conn.clientId,
           },
           conn.clientId

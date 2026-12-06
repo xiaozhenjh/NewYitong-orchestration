@@ -4,6 +4,7 @@ import {
   DEFAULT_LIVE_CONTROL_STATE,
   DEFAULT_STANDBY_CONFIG,
   GlobalDefaults,
+  InputSource,
   LiveControlState,
   MediaAsset,
   PeerInfo,
@@ -16,6 +17,7 @@ import {
   TransitionType,
   createId,
   createLayerFromAsset,
+  createLayerFromInputSource,
   getProgramLayers,
 } from './types/program';
 import {
@@ -46,6 +48,10 @@ import {
   deleteMediaFromServer,
   syncClient,
 } from './services/syncClient';
+import {
+  setInputSources,
+  subscribeInputSources,
+} from './services/inputSourceStore';
 import { RibbonBar } from './components/RibbonBar';
 import { ProjectsPage } from './components/ProjectsPage';
 import { StudioHandle, StudioPage } from './components/StudioPage';
@@ -62,6 +68,7 @@ import { NewProjectModal } from './components/NewProjectModal';
 import { BatchEditModal } from './components/BatchEditModal';
 import { MediaLibraryModal } from './components/MediaLibraryModal';
 import { AssetPickerDrawer } from './components/AssetPickerDrawer';
+import { InputSourcePanel } from './components/InputSourcePanel';
 
 const STANDBY_STORAGE_KEY = 'xinyitong_standby_v1';
 
@@ -81,6 +88,7 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => loadTheme());
   const [projects, setProjects] = useState<Project[]>(() => loadProjects());
   const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>(() => loadMediaLibrary());
+  const [inputSources, setInputSourcesState] = useState<InputSource[]>([]);
 
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
     const loaded = loadProjects();
@@ -120,6 +128,7 @@ export default function App() {
   const [defaultsModalOpen, setDefaultsModalOpen] = useState(false);
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [mediaLibraryOpen, setMediaLibraryOpen] = useState(false);
+  const [inputSourcePanelOpen, setInputSourcePanelOpen] = useState(false);
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [assetPickerMode, setAssetPickerMode] = useState<'add_layers' | 'create_cue'>('add_layers');
   const [assetPickerInsertIndex, setAssetPickerInsertIndex] = useState<number | undefined>(undefined);
@@ -140,6 +149,8 @@ export default function App() {
   projectsRef.current = projects;
   const mediaAssetsRef = useRef(mediaAssets);
   mediaAssetsRef.current = mediaAssets;
+  const inputSourcesRef = useRef(inputSources);
+  inputSourcesRef.current = inputSources;
   const appModeRef = useRef(appMode);
   appModeRef.current = appMode;
 
@@ -157,6 +168,12 @@ export default function App() {
   useEffect(() => {
     saveMediaLibrary(mediaAssets);
   }, [mediaAssets]);
+
+  useEffect(() => {
+    return subscribeInputSources((sources) => {
+      setInputSourcesState(sources);
+    });
+  }, []);
 
   useEffect(() => {
     try {
@@ -229,12 +246,21 @@ export default function App() {
             void syncClient.syncMediaAssetToServerAndPeers(a);
           });
         }
+
+        if (payload.inputs && payload.inputs.length > 0) {
+          setInputSources(payload.inputs, false);
+        } else if (appModeRef.current === 'director' && inputSourcesRef.current.length > 0) {
+          syncClient.pushInputs(inputSourcesRef.current);
+        }
       },
       onProjectsSync: (nextProjects) => {
         setProjects(nextProjects);
       },
       onAssetsSync: (nextAssets) => {
         setMediaAssets(nextAssets);
+      },
+      onInputsSync: (nextInputs) => {
+        setInputSources(nextInputs, false);
       },
       onStandbySync: (nextStandby) => {
         setStandbyConfig(nextStandby);
@@ -685,6 +711,109 @@ export default function App() {
     showToast(`已添加图层 ${asset.name}`);
   };
 
+  const handleAddLayerFromInputSource = (source: InputSource) => {
+    if (!activeProject) return;
+    const targetItem = activeProject.items.find((it) => it.id === selectedId);
+    if (!targetItem) return;
+
+    const existingLayers = getProgramLayers(targetItem);
+    const isEmpty = existingLayers.length === 0;
+    const newLayer = createLayerFromInputSource(source, activeProject.defaults, isEmpty);
+    const nextLayers = [newLayer, ...existingLayers];
+
+    const nextItems = activeProject.items.map((it) => {
+      if (it.id !== targetItem.id) return it;
+      return {
+        ...it,
+        type:
+          it.type === 'blank' && (source.type === 'video' || source.type === 'audio')
+            ? 'video'
+            : it.type,
+        layers: nextLayers,
+      };
+    });
+    commitProjectItems(nextItems);
+    showToast(`已置入输入源 ${source.name}`);
+  };
+
+  const handleCreateProgramFromInputSource = (source: InputSource) => {
+    if (!activeProject) return;
+    const isTimedMedia = source.type === 'video' || source.type === 'audio';
+    const dur = isTimedMedia
+      ? source.duration || 10
+      : activeProject.defaults.imageStayDuration;
+    const layer = createLayerFromInputSource(source, activeProject.defaults, true);
+    const newItem: ProgramItem = {
+      id: createId('cue'),
+      name: source.name,
+      type: isTimedMedia ? 'video' : 'blank',
+      mediaId: source.mediaId,
+      mediaName: source.fileName,
+      thumbnailDataUrl: source.thumbnailDataUrl,
+      duration: dur,
+      naturalDuration: isTimedMedia ? dur : undefined,
+      startTime: 0,
+      endTime: isTimedMedia ? dur : 0,
+      loop: false,
+      autoNext: isTimedMedia,
+      volume: source.volume ?? activeProject.defaults.volume,
+      muted: source.muted ?? false,
+      fitMode: activeProject.defaults.fitMode,
+      bgColor: source.color || activeProject.defaults.bgColor,
+      inheritGlobalTransition: true,
+      transitionType: activeProject.defaults.transitionType,
+      transitionDuration: activeProject.defaults.transitionDuration,
+      fallbackBgColor: '#000000',
+      notes: '',
+      layers: [layer],
+    };
+    commitProjectItems([...activeProject.items, newItem]);
+    setSelectedId(newItem.id);
+    showToast(`已新建节目 ${source.name}`);
+  };
+
+  const handleDropInputSourceOnStage = (sourceId: string, xPct: number, yPct: number) => {
+    if (!activeProject) return;
+    const source = inputSources.find((s) => s.id === sourceId);
+    if (!source) return;
+
+    const targetItem = activeProject.items.find((it) => it.id === selectedId);
+    if (!targetItem) {
+      handleCreateProgramFromInputSource(source);
+      return;
+    }
+
+    const existingLayers = getProgramLayers(targetItem);
+    const newLayer = createLayerFromInputSource(
+      source,
+      activeProject.defaults,
+      existingLayers.length === 0
+    );
+    if (existingLayers.length > 0) {
+      const layerWidth = source.type === 'text' ? 76 : 42;
+      const layerHeight = source.type === 'text' ? 14 : 42;
+      newLayer.x = Math.max(0, Math.min(100 - layerWidth, Math.round(xPct - layerWidth / 2)));
+      newLayer.y = Math.max(0, Math.min(100 - layerHeight, Math.round(yPct - layerHeight / 2)));
+      newLayer.width = layerWidth;
+      newLayer.height = layerHeight;
+    }
+
+    const nextLayers = [newLayer, ...existingLayers];
+    const nextItems = activeProject.items.map((it) => {
+      if (it.id !== targetItem.id) return it;
+      return {
+        ...it,
+        type:
+          it.type === 'blank' && (source.type === 'video' || source.type === 'audio')
+            ? 'video'
+            : it.type,
+        layers: nextLayers,
+      };
+    });
+    commitProjectItems(nextItems);
+    showToast(`已拖入输入源 ${source.name}`);
+  };
+
   const handleBatchTransition = (type: TransitionType, duration: number) => {
     if (!activeProject || checkedIds.length === 0) return;
     const set = new Set(checkedIds);
@@ -884,6 +1013,7 @@ export default function App() {
             setImportModalOpen(true);
           }}
           onOpenMediaLibrary={() => setMediaLibraryOpen(true)}
+          onOpenInputSourcePanel={() => setInputSourcePanelOpen(true)}
           onMoveUp={() => studioRef.current?.triggerMoveUp()}
           onMoveDown={() => studioRef.current?.triggerMoveDown()}
           onDuplicate={() => studioRef.current?.triggerDuplicate()}
@@ -979,8 +1109,10 @@ export default function App() {
             setImportModalOpen(true);
           }}
           onOpenMediaLibrary={() => setMediaLibraryOpen(true)}
+          onOpenInputSourcePanel={() => setInputSourcePanelOpen(true)}
           onOpenAssetPicker={handleOpenAssetPicker}
           onDropAssetOnStage={handleDropAssetOnStage}
+          onDropInputSourceOnStage={handleDropInputSourceOnStage}
           onStartRehearsalAt={(idx) => {
             setRehearsalStartIndex(idx);
             setViewMode('rehearsal');
@@ -1048,6 +1180,15 @@ export default function App() {
         onAddAssetsAsLayers={handleAddAssetsAsLayers}
         onCreateProgramFromAssets={handleCreateProgramsFromAssets}
         onOpenFullLibrary={() => setMediaLibraryOpen(true)}
+      />
+
+      <InputSourcePanel
+        open={inputSourcePanelOpen}
+        sources={inputSources}
+        hasActiveProgram={Boolean(isStudioVisible && selectedId)}
+        onClose={() => setInputSourcePanelOpen(false)}
+        onAddSourceAsLayer={handleAddLayerFromInputSource}
+        onCreateProgramFromSource={handleCreateProgramFromInputSource}
       />
 
       {activeProject && (

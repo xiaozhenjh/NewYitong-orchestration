@@ -1,5 +1,6 @@
 import {
   AppMode,
+  InputSource,
   LiveControlState,
   MediaAsset,
   PeerInfo,
@@ -17,6 +18,7 @@ export interface SyncCallbacks {
   onInitState?: (payload: {
     projects: Project[];
     assets: MediaAsset[];
+    inputs?: InputSource[];
     standbyConfig: StandbyConfig;
     liveState: LiveControlState;
     peers: PeerInfo[];
@@ -24,6 +26,7 @@ export interface SyncCallbacks {
   }) => void;
   onProjectsSync?: (projects: Project[]) => void;
   onAssetsSync?: (assets: MediaAsset[]) => void;
+  onInputsSync?: (inputs: InputSource[]) => void;
   onStandbySync?: (config: StandbyConfig) => void;
   onLiveSync?: (liveState: LiveControlState) => void;
   onPeersUpdate?: (peers: PeerInfo[]) => void;
@@ -338,6 +341,7 @@ export class XinyitongSyncClient {
       this.callbacks.onInitState?.({
         projects: Array.isArray(msg.projects) ? (msg.projects as Project[]) : [],
         assets: Array.isArray(msg.assets) ? (msg.assets as MediaAsset[]) : [],
+        inputs: Array.isArray(msg.inputs) ? (msg.inputs as InputSource[]) : [],
         standbyConfig: msg.standbyConfig as StandbyConfig,
         liveState: msg.liveState as LiveControlState,
         peers,
@@ -361,6 +365,11 @@ export class XinyitongSyncClient {
 
     if (type === 'sync:assets' && Array.isArray(msg.assets)) {
       this.callbacks.onAssetsSync?.(msg.assets as MediaAsset[]);
+      return;
+    }
+
+    if (type === 'sync:inputs' && Array.isArray(msg.inputs)) {
+      this.callbacks.onInputsSync?.(msg.inputs as InputSource[]);
       return;
     }
 
@@ -581,6 +590,10 @@ export class XinyitongSyncClient {
 
   pushAssets(assets: MediaAsset[]): void {
     this.sendWs({ type: 'assets:sync', assets });
+  }
+
+  pushInputs(inputs: InputSource[]): void {
+    this.sendWs({ type: 'inputs:sync', inputs });
   }
 
   pushStandbyConfig(standbyConfig: StandbyConfig): void {

@@ -1,23 +1,33 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   ArrowDown,
+  ArrowDownToLine,
   ArrowUp,
+  ArrowUpToLine,
+  Camera,
+  Code2,
   Eye,
   EyeOff,
   Film,
   FolderOpen,
+  Grid,
   GripVertical,
   Image as ImageIcon,
   Layers,
   Lock,
+  Music,
   Pause,
   Play,
   Plus,
+  Radio,
+  RefreshCw,
   Repeat,
   RotateCcw,
   ShieldAlert,
+  Sliders,
   Square,
   Trash2,
+  Type,
   Unlock,
   Upload,
   Volume2,
@@ -30,14 +40,20 @@ import {
   ProgramItem,
   ProgramLayer,
   TransitionType,
+  createDefaultCropConfig,
   createId,
   formatDurationCompact,
   formatTimecode,
+  getLayerSourceTypeLabel,
   getProgramLayers,
   getProgramTypeLabel,
   getTransitionLabel,
 } from '../types/program';
 import { ingestFileToAsset } from '../services/mediaLibraryStore';
+import {
+  DiscoveredMediaDevice,
+  enumerateVideoAndAudioDevices,
+} from '../services/inputSourceStore';
 import { MediaStage } from './MediaStage';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { saveMediaBlob } from '../services/mediaStore';
@@ -72,8 +88,10 @@ interface StudioPageProps {
   onRegisterAssets: (assets: MediaAsset[]) => void;
   onOpenImportModal: (insertAtIndex?: number) => void;
   onOpenMediaLibrary: () => void;
+  onOpenInputSourcePanel: () => void;
   onOpenAssetPicker: (targetMode: 'add_layers' | 'create_cue', insertAtIndex?: number) => void;
   onDropAssetOnStage: (assetId: string, xPct: number, yPct: number) => void;
+  onDropInputSourceOnStage: (sourceId: string, xPct: number, yPct: number) => void;
   onStartRehearsalAt: (index: number) => void;
   onOpenBatchModal: () => void;
 }
@@ -99,8 +117,10 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     onRegisterAssets,
     onOpenImportModal,
     onOpenMediaLibrary,
+    onOpenInputSourcePanel,
     onOpenAssetPicker,
     onDropAssetOnStage,
+    onDropInputSourceOnStage,
     onStartRehearsalAt,
     onOpenBatchModal,
   },
@@ -122,6 +142,9 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     | { kind: 'layer'; x: number; y: number; layerId: string }
     | null
   >(null);
+
+  // Available hardware video devices for quick hot-swapping in inspector
+  const [inspectorDevices, setInspectorDevices] = useState<DiscoveredMediaDevice[]>([]);
 
   // Isolated Preview State
   const [previewPlaying, setPreviewPlaying] = useState(false);
@@ -175,7 +198,7 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     setPreviewNotice(null);
     if (selectedItem) {
       const layers = getProgramLayers(selectedItem);
-      const vid = layers.find((l) => l.visible && l.type === 'video');
+      const vid = layers.find((l) => l.visible && (l.type === 'video' || l.type === 'audio'));
       if (vid) {
         const start = vid.startTime || 0;
         const natural = vid.naturalDuration || selectedItem.duration;
@@ -189,11 +212,13 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     }
   }, [selectedItem?.id]);
 
-  // Non-video timer in isolated preview
+  // Non-video/non-audio timer in isolated preview
   useEffect(() => {
     if (!previewPlaying || !selectedItem) return;
-    const hasVideoLayer = activeLayers.some((l) => l.visible && l.type === 'video');
-    if (hasVideoLayer) return;
+    const hasMediaTimeDriver = activeLayers.some(
+      (l) => l.visible && (l.type === 'video' || l.type === 'audio')
+    );
+    if (hasMediaTimeDriver) return;
 
     const dur = Math.max(1, selectedItem.duration);
     const interval = window.setInterval(() => {
@@ -959,8 +984,11 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     : defaults.transitionType;
 
   const primaryVideoLayer =
-    activeLayers.find((l) => l.visible && l.type === 'video' && l.id === selectedLayerId) ||
+    activeLayers.find(
+      (l) => l.visible && (l.type === 'video' || l.type === 'audio') && l.id === selectedLayerId
+    ) ||
     activeLayers.find((l) => l.visible && l.type === 'video') ||
+    activeLayers.find((l) => l.visible && l.type === 'audio') ||
     null;
 
   return (
@@ -1228,11 +1256,18 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => onOpenAssetPicker('add_layers')}
+                    onClick={onOpenInputSourcePanel}
                     className="h-7 px-2 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <FolderOpen className="w-3 h-3" />
-                    <span>选择素材</span>
+                    <Sliders className="w-3 h-3" />
+                    <span>输入源</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenAssetPicker('add_layers')}
+                    className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    素材
                   </button>
                   <button
                     type="button"
@@ -1308,6 +1343,18 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                         <GripVertical className="w-3 h-3 text-[#94A3B8] shrink-0 cursor-grab" />
                         {layer.type === 'video' ? (
                           <Film className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                        ) : layer.type === 'audio' ? (
+                          <Music className="w-3.5 h-3.5 text-[#16A34A] shrink-0" />
+                        ) : layer.type === 'device' ? (
+                          <Camera className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                        ) : layer.type === 'stream' ? (
+                          <Radio className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                        ) : layer.type === 'text' ? (
+                          <Type className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                        ) : layer.type === 'testpattern' ? (
+                          <Grid className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                        ) : layer.type === 'html' ? (
+                          <Code2 className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
                         ) : layer.type === 'image' ? (
                           <ImageIcon className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
                         ) : (
@@ -1440,6 +1487,9 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
               }}
               onDropAssetIdOnStage={(assetId, xPct, yPct) => {
                 onDropAssetOnStage(assetId, xPct, yPct);
+              }}
+              onDropInputSourceOnStage={(sourceId, xPct, yPct) => {
+                onDropInputSourceOnStage(sourceId, xPct, yPct);
               }}
               onTimeUpdate={(curr, dur) => {
                 setPreviewCurrentSec(curr);
@@ -1639,10 +1689,13 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                     </div>
                   ) : (
                     <>
+                      {/* 1. Layer Name & Z-Order Stack Controls */}
                       <div className="p-4 space-y-3">
-                        <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                          图层信息
-                        </h3>
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            图层信息 · {getLayerSourceTypeLabel(selectedLayer.type)}
+                          </h3>
+                        </div>
                         <div>
                           <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
                             图层名称
@@ -1656,12 +1709,53 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                             className="w-full h-8 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs focus:outline-none focus:border-[#2563EB]"
                           />
                         </div>
+
+                        <div className="space-y-1.5">
+                          <span className="block text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                            图层叠放层级
+                          </span>
+                          <div className="grid grid-cols-4 gap-1">
+                            <button
+                              type="button"
+                              onClick={() => moveLayerOrder(selectedLayer.id, 'top')}
+                              className="h-7 px-1.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+                            >
+                              <ArrowUpToLine className="w-3 h-3" />
+                              <span>置顶</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveLayerOrder(selectedLayer.id, 'up')}
+                              className="h-7 px-1.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                              <span>上移</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveLayerOrder(selectedLayer.id, 'down')}
+                              className="h-7 px-1.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                              <span>下移</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveLayerOrder(selectedLayer.id, 'bottom')}
+                              className="h-7 px-1.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+                            >
+                              <ArrowDownToLine className="w-3 h-3" />
+                              <span>置底</span>
+                            </button>
+                          </div>
+                        </div>
                       </div>
 
+                      {/* 2. Geometry & Scaling */}
                       <div className="p-4 space-y-3">
                         <div className="flex items-center justify-between">
                           <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                            画布变换
+                            缩放与位置
                           </h3>
                           <div className="flex items-center gap-1">
                             <button
@@ -1786,7 +1880,7 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                               className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-transparent cursor-pointer"
                             />
                           </div>
-                        ) : (
+                        ) : selectedLayer.type !== 'audio' ? (
                           <div>
                             <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
                               缩放模式
@@ -1815,13 +1909,132 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                               ))}
                             </div>
                           </div>
-                        )}
+                        ) : null}
                       </div>
 
-                      {selectedLayer.type === 'video' && (
+                      {/* 3. 4-Way Edge Cropping */}
+                      {selectedLayer.type !== 'color' && selectedLayer.type !== 'audio' && (
+                        <div className="p-4 space-y-3">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                              边缘裁剪 (%)
+                            </h3>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateLayer(selectedLayer.id, { crop: createDefaultCropConfig() })
+                                }
+                                className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] whitespace-nowrap cursor-pointer"
+                              >
+                                复位
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateLayer(selectedLayer.id, {
+                                    crop: { top: 8, bottom: 8, left: 0, right: 0 },
+                                  })
+                                }
+                                className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] whitespace-nowrap cursor-pointer"
+                              >
+                                去上下黑边
+                              </button>
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2.5">
+                            {(
+                              [
+                                { key: 'top', label: '上裁剪' },
+                                { key: 'bottom', label: '下裁剪' },
+                                { key: 'left', label: '左裁剪' },
+                                { key: 'right', label: '右裁剪' },
+                              ] as const
+                            ).map((side) => {
+                              const crop = selectedLayer.crop || createDefaultCropConfig();
+                              return (
+                                <div key={side.key}>
+                                  <div className="flex items-center justify-between text-[11px] mb-1">
+                                    <span className="text-[#475569] dark:text-[#94A3B8]">
+                                      {side.label}
+                                    </span>
+                                    <span className="font-mono-tabular">{crop[side.key]}%</span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={45}
+                                    step={1}
+                                    value={crop[side.key]}
+                                    onChange={(e) =>
+                                      updateLayer(selectedLayer.id, {
+                                        crop: {
+                                          ...crop,
+                                          [side.key]: Number(e.target.value),
+                                        },
+                                      })
+                                    }
+                                    className="w-full accent-[#2563EB]"
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 4. Universal Audio Volume Control */}
+                      {(selectedLayer.type === 'video' ||
+                        selectedLayer.type === 'audio' ||
+                        selectedLayer.type === 'stream' ||
+                        selectedLayer.type === 'device' ||
+                        selectedLayer.type === 'testpattern') && (
+                        <div className="p-4 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                              音频电平
+                            </h3>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateLayer(selectedLayer.id, { muted: !selectedLayer.muted })
+                              }
+                              className="text-xs text-[#475569] dark:text-[#94A3B8] hover:text-[#2563EB] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                            >
+                              {selectedLayer.muted ? (
+                                <>
+                                  <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />
+                                  <span>已静音</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="w-3.5 h-3.5" />
+                                  <span className="font-mono-tabular">
+                                    {selectedLayer.volume}%
+                                  </span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            disabled={selectedLayer.muted}
+                            value={selectedLayer.volume}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, { volume: Number(e.target.value) })
+                            }
+                            className="w-full accent-[#2563EB]"
+                          />
+                        </div>
+                      )}
+
+                      {/* 5. Time Slicing (Video / Audio) */}
+                      {(selectedLayer.type === 'video' || selectedLayer.type === 'audio') && (
                         <div className="p-4 space-y-3">
                           <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                            视频切片
+                            片段区间
                           </h3>
                           <div className="grid grid-cols-2 gap-2.5">
                             <div>
@@ -1877,46 +2090,333 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                               className="w-4 h-4 accent-[#2563EB]"
                             />
                           </div>
+                        </div>
+                      )}
 
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                                音量
+                      {/* 6. Device Capture Settings */}
+                      {selectedLayer.type === 'device' && (
+                        <div className="p-4 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                              采集设备绑定
+                            </h3>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await enumerateVideoAndAudioDevices();
+                                setInspectorDevices(res.videoInputs);
+                              }}
+                              className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[11px] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>扫描</span>
+                            </button>
+                          </div>
+                          <select
+                            value={selectedLayer.deviceConfig?.deviceId || ''}
+                            onChange={(e) => {
+                              const id = e.target.value;
+                              const dev = inspectorDevices.find((d) => d.deviceId === id);
+                              updateLayer(selectedLayer.id, {
+                                deviceConfig: {
+                                  deviceId: id,
+                                  deviceLabel: dev?.label || selectedLayer.deviceConfig?.deviceLabel,
+                                },
+                              });
+                            }}
+                            className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs"
+                          >
+                            {selectedLayer.deviceConfig?.deviceId &&
+                              !inspectorDevices.some(
+                                (d) => d.deviceId === selectedLayer.deviceConfig?.deviceId
+                              ) && (
+                                <option value={selectedLayer.deviceConfig.deviceId}>
+                                  {selectedLayer.deviceConfig.deviceLabel || '已绑定设备'}
+                                </option>
+                              )}
+                            {inspectorDevices.map((d) => (
+                              <option key={d.deviceId} value={d.deviceId}>
+                                {d.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {/* 7. Network Stream Settings */}
+                      {selectedLayer.type === 'stream' && (
+                        <div className="p-4 space-y-2.5">
+                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            网络流设置
+                          </h3>
+                          <select
+                            value={selectedLayer.streamConfig?.protocol || 'hls'}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, {
+                                streamConfig: {
+                                  url: selectedLayer.streamConfig?.url || '',
+                                  protocol: e.target.value as 'hls' | 'webrtc' | 'http',
+                                },
+                              })
+                            }
+                            className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs"
+                          >
+                            <option value="hls">HLS (.m3u8)</option>
+                            <option value="webrtc">WebRTC (WHEP)</option>
+                            <option value="http">HTTP 直连流</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={selectedLayer.streamConfig?.url || ''}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, {
+                                streamConfig: {
+                                  protocol: selectedLayer.streamConfig?.protocol || 'hls',
+                                  url: e.target.value,
+                                },
+                              })
+                            }
+                            placeholder="https://.../live.m3u8"
+                            className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                          />
+                        </div>
+                      )}
+
+                      {/* 8. Caption / Text Settings */}
+                      {selectedLayer.type === 'text' && (
+                        <div className="p-4 space-y-3">
+                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            图文字幕内容
+                          </h3>
+                          <input
+                            type="text"
+                            value={selectedLayer.textConfig?.content || ''}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, {
+                                textConfig: {
+                                  color: selectedLayer.textConfig?.color || '#FFFFFF',
+                                  bgColor:
+                                    selectedLayer.textConfig?.bgColor || 'rgba(15, 23, 42, 0.88)',
+                                  size: selectedLayer.textConfig?.size || 28,
+                                  scroll: selectedLayer.textConfig?.scroll ?? false,
+                                  alignment: selectedLayer.textConfig?.alignment || 'center',
+                                  content: e.target.value,
+                                },
+                              })
+                            }
+                            className="w-full h-8 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs"
+                          />
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-[#475569] dark:text-[#94A3B8]">字号</span>
+                              <span className="font-mono-tabular">
+                                {selectedLayer.textConfig?.size || 28}px
                               </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateLayer(selectedLayer.id, { muted: !selectedLayer.muted })
-                                }
-                                className="text-xs text-[#475569] dark:text-[#94A3B8] hover:text-[#2563EB] flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                              >
-                                {selectedLayer.muted ? (
-                                  <>
-                                    <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />
-                                    <span>已静音</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Volume2 className="w-3.5 h-3.5" />
-                                    <span className="font-mono-tabular">
-                                      {selectedLayer.volume}%
-                                    </span>
-                                  </>
-                                )}
-                              </button>
                             </div>
                             <input
                               type="range"
-                              min={0}
-                              max={100}
-                              disabled={selectedLayer.muted}
-                              value={selectedLayer.volume}
+                              min={14}
+                              max={72}
+                              value={selectedLayer.textConfig?.size || 28}
                               onChange={(e) =>
-                                updateLayer(selectedLayer.id, { volume: Number(e.target.value) })
+                                updateLayer(selectedLayer.id, {
+                                  textConfig: {
+                                    content: selectedLayer.textConfig?.content || '',
+                                    color: selectedLayer.textConfig?.color || '#FFFFFF',
+                                    bgColor:
+                                      selectedLayer.textConfig?.bgColor || 'rgba(15, 23, 42, 0.88)',
+                                    scroll: selectedLayer.textConfig?.scroll ?? false,
+                                    alignment: selectedLayer.textConfig?.alignment || 'center',
+                                    size: Number(e.target.value),
+                                  },
+                                })
                               }
                               className="w-full accent-[#2563EB]"
                             />
                           </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="flex items-center gap-1.5 text-xs">
+                              <span>字色</span>
+                              <input
+                                type="color"
+                                value={selectedLayer.textConfig?.color || '#FFFFFF'}
+                                onChange={(e) =>
+                                  updateLayer(selectedLayer.id, {
+                                    textConfig: {
+                                      content: selectedLayer.textConfig?.content || '',
+                                      bgColor:
+                                        selectedLayer.textConfig?.bgColor ||
+                                        'rgba(15, 23, 42, 0.88)',
+                                      size: selectedLayer.textConfig?.size || 28,
+                                      scroll: selectedLayer.textConfig?.scroll ?? false,
+                                      alignment: selectedLayer.textConfig?.alignment || 'center',
+                                      color: e.target.value,
+                                    },
+                                  })
+                                }
+                                className="w-6 h-6 rounded border border-[#E2E8F0] dark:border-[#2D3542] cursor-pointer"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={selectedLayer.textConfig?.scroll ?? false}
+                                onChange={(e) =>
+                                  updateLayer(selectedLayer.id, {
+                                    textConfig: {
+                                      content: selectedLayer.textConfig?.content || '',
+                                      color: selectedLayer.textConfig?.color || '#FFFFFF',
+                                      bgColor:
+                                        selectedLayer.textConfig?.bgColor ||
+                                        'rgba(15, 23, 42, 0.88)',
+                                      size: selectedLayer.textConfig?.size || 28,
+                                      alignment: selectedLayer.textConfig?.alignment || 'center',
+                                      scroll: e.target.checked,
+                                    },
+                                  })
+                                }
+                                className="accent-[#2563EB]"
+                              />
+                              <span>滚动字幕</span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 9. SMPTE Test Pattern Settings */}
+                      {selectedLayer.type === 'testpattern' && (
+                        <div className="p-4 space-y-2.5">
+                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            测试信号配置
+                          </h3>
+                          <label className="flex items-center justify-between text-xs cursor-pointer">
+                            <span className="text-[#0F172A] dark:text-[#F3F4F6]">
+                              输出 1kHz 标准校音纯音
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={selectedLayer.testPatternConfig?.enableTone ?? true}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  testPatternConfig: {
+                                    standard: 'smpte',
+                                    frequency: selectedLayer.testPatternConfig?.frequency || 1000,
+                                    enableTone: e.target.checked,
+                                  },
+                                })
+                              }
+                              className="w-4 h-4 accent-[#2563EB]"
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {/* 10. HTML / Web Settings */}
+                      {selectedLayer.type === 'html' && (
+                        <div className="p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                              HTML 网页配置
+                            </h3>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateLayer(selectedLayer.id, {
+                                  htmlConfig: {
+                                    mode: selectedLayer.htmlConfig?.mode || 'url',
+                                    ...selectedLayer.htmlConfig,
+                                    reloadSeq: (selectedLayer.htmlConfig?.reloadSeq || 0) + 1,
+                                  },
+                                })
+                              }
+                              className="h-6 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-xs flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>重载</span>
+                            </button>
+                          </div>
+
+                          {selectedLayer.htmlConfig?.mode === 'url' ? (
+                            <input
+                              type="text"
+                              value={selectedLayer.htmlConfig?.url || ''}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  htmlConfig: {
+                                    mode: 'url',
+                                    ...selectedLayer.htmlConfig,
+                                    url: e.target.value,
+                                  },
+                                })
+                              }
+                              placeholder="https://example.com"
+                              className="w-full h-8 px-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
+                            />
+                          ) : (
+                            <div className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate font-mono-tabular">
+                              {selectedLayer.htmlConfig?.mode === 'zip'
+                                ? `ZIP 入口：${selectedLayer.htmlConfig?.entryPath || 'index.html'}`
+                                : `单页文件：${selectedLayer.mediaName || selectedLayer.name}`}
+                            </div>
+                          )}
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-[#475569] dark:text-[#94A3B8]">页面缩放</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateLayer(selectedLayer.id, {
+                                    htmlConfig: {
+                                      mode: selectedLayer.htmlConfig?.mode || 'url',
+                                      ...selectedLayer.htmlConfig,
+                                      scalePct: 100,
+                                    },
+                                  })
+                                }
+                                className="font-mono-tabular text-[#2563EB] cursor-pointer"
+                              >
+                                {selectedLayer.htmlConfig?.scalePct ?? 100}%
+                              </button>
+                            </div>
+                            <input
+                              type="range"
+                              min={25}
+                              max={200}
+                              step={5}
+                              value={selectedLayer.htmlConfig?.scalePct ?? 100}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  htmlConfig: {
+                                    mode: selectedLayer.htmlConfig?.mode || 'url',
+                                    ...selectedLayer.htmlConfig,
+                                    scalePct: Number(e.target.value),
+                                  },
+                                })
+                              }
+                              className="w-full accent-[#2563EB]"
+                            />
+                          </div>
+
+                          <label className="flex items-center justify-between text-xs cursor-pointer">
+                            <span className="text-[#0F172A] dark:text-[#F3F4F6]">
+                              允许大屏端交互点击
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={selectedLayer.htmlConfig?.interactive ?? true}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  htmlConfig: {
+                                    mode: selectedLayer.htmlConfig?.mode || 'url',
+                                    ...selectedLayer.htmlConfig,
+                                    interactive: e.target.checked,
+                                  },
+                                })
+                              }
+                              className="w-4 h-4 accent-[#2563EB]"
+                            />
+                          </label>
                         </div>
                       )}
                     </>

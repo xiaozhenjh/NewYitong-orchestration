@@ -1,6 +1,6 @@
 {
-  "version": "1.2.0",
-  "latestVersion": "1.2.0",
-  "releaseNotes": "新艺通导播与大屏幕系统，支持多图层编辑、实时Socket同步、离线升级包导入与版本回滚。",
+  "version": "1.3.0",
+  "latestVersion": "1.3.0",
+  "releaseNotes": "新艺通现场导播系统：新增全局输入源池，支持音视频文件、采集设备、HLS/WebRTC网络流、图文字幕、SMPTE校色条，以及图层裁剪、音量、层级调节。",
   "downloadUrl": ""
 }
