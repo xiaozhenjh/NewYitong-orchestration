@@ -6,6 +6,7 @@ import {
   GlobalDefaults,
   InputSource,
   LiveControlState,
+  LyricSong,
   MediaAsset,
   PeerInfo,
   ProgramItem,
@@ -69,6 +70,12 @@ import { BatchEditModal } from './components/BatchEditModal';
 import { MediaLibraryModal } from './components/MediaLibraryModal';
 import { AssetPickerDrawer } from './components/AssetPickerDrawer';
 import { InputSourcePanel } from './components/InputSourcePanel';
+import { LyricTimelinePage } from './components/LyricTimelinePage';
+import {
+  applyIncomingLyricSnapshot,
+  loadLyricSongs,
+  setLyricSongs,
+} from './services/lyricStore';
 
 const STANDBY_STORAGE_KEY = 'xinyitong_standby_v1';
 
@@ -112,7 +119,7 @@ export default function App() {
   const [burstNotice, setBurstNotice] = useState<string | null>(null);
 
   // Start on Projects screen when no project is active
-  const [viewMode, setViewMode] = useState<'projects' | 'studio' | 'rehearsal' | 'live'>('projects');
+  const [viewMode, setViewMode] = useState<'projects' | 'studio' | 'lyrics' | 'rehearsal' | 'live'>('projects');
   const [rehearsalStartIndex, setRehearsalStartIndex] = useState(0);
 
   // Studio selection & multi-select state
@@ -252,6 +259,18 @@ export default function App() {
         } else if (appModeRef.current === 'director' && inputSourcesRef.current.length > 0) {
           syncClient.pushInputs(inputSourcesRef.current);
         }
+
+        if (payload.lyrics && payload.lyrics.length > 0) {
+          setLyricSongs(payload.lyrics, false);
+        } else if (appModeRef.current === 'director') {
+          const localLyrics = loadLyricSongs();
+          if (localLyrics.length > 0) {
+            syncClient.pushLyrics(localLyrics);
+          }
+        }
+        if (payload.lyricSync) {
+          applyIncomingLyricSnapshot(payload.lyricSync);
+        }
       },
       onProjectsSync: (nextProjects) => {
         setProjects(nextProjects);
@@ -261,6 +280,9 @@ export default function App() {
       },
       onInputsSync: (nextInputs) => {
         setInputSources(nextInputs, false);
+      },
+      onLyricsSync: (nextLyrics) => {
+        setLyricSongs(nextLyrics, false);
       },
       onStandbySync: (nextStandby) => {
         setStandbyConfig(nextStandby);
@@ -814,6 +836,56 @@ export default function App() {
     showToast(`已拖入输入源 ${source.name}`);
   };
 
+  const handlePlaceLyricLayer = (song: LyricSong) => {
+    if (!activeProject) {
+      showToast('请先打开一个方案');
+      return;
+    }
+    const targetItem = activeProject.items.find((it) => it.id === selectedId) || activeProject.items[0];
+    if (!targetItem) {
+      showToast('当前方案暂无节目页');
+      return;
+    }
+
+    const existingLayers = getProgramLayers(targetItem);
+    const isBottomBar = song.stylePreset === 'bottom_bar';
+    const newLayer: ProgramLayer = {
+      id: createId('lyr'),
+      name: `歌词 · ${song.title}`,
+      type: 'lyric',
+      mediaId: song.mediaId,
+      mediaName: song.mediaName,
+      x: isBottomBar ? 6 : 8,
+      y: isBottomBar ? 74 : 18,
+      width: isBottomBar ? 88 : 84,
+      height: isBottomBar ? 20 : 64,
+      opacity: 100,
+      visible: true,
+      locked: false,
+      fitMode: activeProject.defaults.fitMode,
+      color: song.colors.bg,
+      lyricConfig: {
+        songId: song.id,
+        stylePreset: song.stylePreset,
+        fontSize: song.fontSize,
+        colors: { ...song.colors },
+      },
+      startTime: 0,
+      endTime: 0,
+      loop: false,
+      volume: 0,
+      muted: true,
+    };
+
+    const nextItems = activeProject.items.map((it) =>
+      it.id === targetItem.id ? { ...it, layers: [newLayer, ...existingLayers] } : it
+    );
+    commitProjectItems(nextItems);
+    setSelectedId(targetItem.id);
+    setViewMode('studio');
+    showToast(`已置入歌词图层 ${song.title}`);
+  };
+
   const handleBatchTransition = (type: TransitionType, duration: number) => {
     if (!activeProject || checkedIds.length === 0) return;
     const set = new Set(checkedIds);
@@ -952,6 +1024,7 @@ export default function App() {
   }
 
   const isStudioVisible = Boolean(activeProject && viewMode === 'studio');
+  const isLyricsVisible = viewMode === 'lyrics';
   const isRehearsalVisible = Boolean(activeProject && viewMode === 'rehearsal');
   const isLiveVisible = Boolean(activeProject && viewMode === 'live');
 
@@ -972,6 +1045,14 @@ export default function App() {
       {!isRehearsalVisible && !isLiveVisible && (
         <RibbonBar
           activeProjectName={isStudioVisible && activeProject ? activeProject.name : null}
+          activeSubPage={isLyricsVisible ? 'lyrics' : 'studio'}
+          onSwitchSubPage={(page) => {
+            if (page === 'lyrics') {
+              setViewMode('lyrics');
+            } else {
+              setViewMode(activeProject ? 'studio' : 'projects');
+            }
+          }}
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
           onNewProjectModal={() => setNewProjectModalOpen(true)}
@@ -1053,7 +1134,16 @@ export default function App() {
         />
       )}
 
-      {isLiveVisible && activeProject ? (
+      {isLyricsVisible ? (
+        <LyricTimelinePage
+          mediaAssets={mediaAssets}
+          serverUrl={serverUrl}
+          hasActiveProject={Boolean(activeProject)}
+          hasSelectedProgram={Boolean(selectedId || activeProject?.items.length)}
+          onPlaceLyricLayer={handlePlaceLyricLayer}
+          onShowToast={showToast}
+        />
+      ) : isLiveVisible && activeProject ? (
         <LiveControlPage
           project={activeProject}
           liveState={liveState}

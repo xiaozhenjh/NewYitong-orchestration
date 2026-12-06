@@ -1,6 +1,6 @@
 {
-  "version": "1.3.1",
-  "latestVersion": "1.3.1",
-  "releaseNotes": "重构服务端在线升级与回滚流程，支持直链与GitHub仓库包校验、分步进度提示及自动重连。",
+  "version": "1.3.5",
+  "latestVersion": "1.3.5",
+  "releaseNotes": "修复 Qwen3-ForcedAligner 与 WhisperX Wav2Vec2 大模型加载下载失败问题，支持服务端与浏览器断点分片拉取。",
   "downloadUrl": ""
 }

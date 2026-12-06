@@ -23,6 +23,7 @@ import {
   normalizeWebUrl,
 } from '../services/htmlBundleHelper';
 import { toneGenerator } from '../services/inputSourceStore';
+import { LyricLayerView } from './LyricLayerView';
 
 export interface LayerRect {
   x: number;
@@ -585,6 +586,10 @@ function LayerContent({
 
   if (layer.type === 'testpattern') {
     return <SmpteBarsPattern />;
+  }
+
+  if (layer.type === 'lyric') {
+    return <LyricLayerView layer={layer} isPlaying={isPlaying} />;
   }
 
   if (layer.type === 'html') {

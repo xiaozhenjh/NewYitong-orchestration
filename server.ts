@@ -29,7 +29,7 @@ function readCurrentVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.3.1';
+  return '1.3.5';
 }
 
 const SERVER_VERSION = readCurrentVersion();
@@ -87,6 +87,8 @@ interface ServerStore {
   projects: unknown[];
   assets: unknown[];
   inputs: unknown[];
+  lyrics: unknown[];
+  lyricSync: Record<string, unknown> | null;
   mediaFiles: Record<string, MediaFileMeta>;
   standbyConfig: StandbyConfig;
   liveState: LiveControlState;
@@ -94,6 +96,7 @@ interface ServerStore {
     projects: number;
     assets: number;
     inputs: number;
+    lyrics: number;
     standby: number;
     live: number;
   };
@@ -116,10 +119,13 @@ const COMPAT_DIR = path.resolve(DATA_DIR, 'compat');
 const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const UPDATE_DIR = path.resolve(DATA_DIR, 'updates');
 const HTML_BUNDLES_DIR = path.resolve(DATA_DIR, 'html-bundles');
+const MODELS_DIR = path.resolve(DATA_DIR, 'models');
+const ORT_WASM_DIR = path.resolve(process.cwd(), 'node_modules', 'onnxruntime-web', 'dist');
 
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 const ASSETS_FILE = path.join(DATA_DIR, 'assets.json');
 const INPUTS_FILE = path.join(DATA_DIR, 'inputs.json');
+const LYRICS_FILE = path.join(DATA_DIR, 'lyrics.json');
 const MEDIA_INDEX_FILE = path.join(DATA_DIR, 'media-index.json');
 const STANDBY_FILE = path.join(DATA_DIR, 'standby.json');
 const LIVE_FILE = path.join(DATA_DIR, 'live.json');
@@ -259,6 +265,7 @@ function ensureDirs(): void {
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
   fs.mkdirSync(UPDATE_DIR, { recursive: true });
   fs.mkdirSync(HTML_BUNDLES_DIR, { recursive: true });
+  fs.mkdirSync(MODELS_DIR, { recursive: true });
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -413,6 +420,8 @@ const store: ServerStore = {
   projects: readJsonSafe<unknown[]>(PROJECTS_FILE, []),
   assets: readJsonSafe<unknown[]>(ASSETS_FILE, []),
   inputs: readJsonSafe<unknown[]>(INPUTS_FILE, []),
+  lyrics: readJsonSafe<unknown[]>(LYRICS_FILE, []),
+  lyricSync: null,
   mediaFiles: readJsonSafe<Record<string, MediaFileMeta>>(MEDIA_INDEX_FILE, {}),
   standbyConfig: {
     ...DEFAULT_STANDBY,
@@ -426,10 +435,449 @@ const store: ServerStore = {
     projects: 1,
     assets: 1,
     inputs: 1,
+    lyrics: 1,
     standby: 1,
     live: 1,
   },
 };
+
+function sanitizeModelFileName(raw: string): string | null {
+  const base = path.basename(raw.trim());
+  if (!/^[a-zA-Z0-9._-]{3,128}$/.test(base)) return null;
+  const ext = path.extname(base).toLowerCase();
+  const allowed = new Set(['.onnx', '.json', '.txt', '.vocab', '.wasm', '.mjs', '.bin']);
+  if (!allowed.has(ext)) return null;
+  return base;
+}
+
+function validateDomesticModelUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('模型下载地址格式无效');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('模型拉取仅支持 https 协议');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || isBlockedHostOrIp(host)) {
+    throw new Error('禁止访问内网或元数据地址');
+  }
+  if (
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    throw new Error('禁止访问内网地址段');
+  }
+  const allowedHosts = ['modelscope.cn', 'www.modelscope.cn', 'hf-mirror.com'];
+  const isAllowed = allowedHosts.some(
+    (allowed) => host === allowed || host.endsWith(`.${allowed}`)
+  );
+  if (!isAllowed) {
+    throw new Error('仅允许从魔搭社区(modelscope.cn)或国内镜像(hf-mirror.com)拉取模型');
+  }
+  return parsed;
+}
+
+interface ServerModelFileSpec {
+  fileName: string;
+  urls: string[];
+  approxBytes: number;
+}
+
+interface ServerModelPresetSpec {
+  id: 'qwen3-aligner-q4' | 'whisperx-wav2vec2-zh' | 'silero-vad-v5' | 'wenet-ctc-zh';
+  label: string;
+  approxTotalBytes: number;
+  files: ServerModelFileSpec[];
+}
+
+interface ServerModelPullState {
+  presetId: string;
+  status: 'not_downloaded' | 'downloading' | 'downloaded' | 'error';
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  currentFile?: string;
+  error?: string;
+  updatedAt: string;
+}
+
+const SERVER_MODEL_PRESETS: ServerModelPresetSpec[] = [
+  {
+    id: 'qwen3-aligner-q4',
+    label: 'Qwen3-ForcedAligner-0.6B (q4 ONNX)',
+    approxTotalBytes: 592224512,
+    files: [
+      {
+        fileName: 'qwen3-aligner-q4.onnx',
+        approxBytes: 589447679,
+        urls: [
+          'https://hf-mirror.com/Chris-Kode/qwen3-forced-aligner-0.6b-onnx/resolve/main/qwen3-forced-aligner-0.6b-q4.onnx',
+        ],
+      },
+      {
+        fileName: 'qwen3-aligner-vocab.json',
+        approxBytes: 2776833,
+        urls: [
+          'https://modelscope.cn/models/Qwen/Qwen3-ForcedAligner-0.6B/resolve/master/vocab.json',
+          'https://hf-mirror.com/Qwen/Qwen3-ForcedAligner-0.6B/resolve/main/vocab.json',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'whisperx-wav2vec2-zh',
+    label: 'WhisperX + 中文 Wav2Vec2 对齐',
+    approxTotalBytes: 243779248,
+    files: [
+      {
+        fileName: 'whisperx-wav2vec2-zh.onnx',
+        approxBytes: 243727882,
+        urls: [
+          'https://modelscope.cn/models/onnx-community/wav2vec2-large-xlsr-53-chinese-zh-cn-ONNX/resolve/master/onnx/model_q4.onnx',
+          'https://hf-mirror.com/onnx-community/wav2vec2-large-xlsr-53-chinese-zh-cn-ONNX/resolve/main/onnx/model_q4.onnx',
+        ],
+      },
+      {
+        fileName: 'whisperx-wav2vec2-vocab.json',
+        approxBytes: 51366,
+        urls: [
+          'https://modelscope.cn/models/onnx-community/wav2vec2-large-xlsr-53-chinese-zh-cn-ONNX/resolve/master/vocab.json',
+          'https://hf-mirror.com/onnx-community/wav2vec2-large-xlsr-53-chinese-zh-cn-ONNX/resolve/main/vocab.json',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'silero-vad-v5',
+    label: 'Silero VAD v5',
+    approxTotalBytes: 2320000,
+    files: [
+      {
+        fileName: 'silero-vad-v5.onnx',
+        approxBytes: 2320000,
+        urls: [
+          'https://modelscope.cn/models/manyeyes/silero-vad-v5-onnx/resolve/master/silero_vad.onnx',
+          'https://hf-mirror.com/onnx-community/silero-vad/resolve/main/onnx/model.onnx',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'wenet-ctc-zh',
+    label: 'WeNet CTC 中文对齐',
+    approxTotalBytes: 40700000,
+    files: [
+      {
+        fileName: 'wenet-ctc-encoder.int8.onnx',
+        approxBytes: 39600000,
+        urls: [
+          'https://modelscope.cn/models/manyeyes/wenet-u2pp-conformer-aishell-onnx-offline-20210601/resolve/master/encoder.int8.onnx',
+        ],
+      },
+      {
+        fileName: 'wenet-ctc-head.int8.onnx',
+        approxBytes: 1100000,
+        urls: [
+          'https://modelscope.cn/models/manyeyes/wenet-u2pp-conformer-aishell-onnx-offline-20210601/resolve/master/ctc.int8.onnx',
+        ],
+      },
+      {
+        fileName: 'wenet-ctc-tokens.txt',
+        approxBytes: 42000,
+        urls: [
+          'https://modelscope.cn/models/manyeyes/wenet-u2pp-conformer-aishell-onnx-offline-20210601/resolve/master/tokens.txt',
+        ],
+      },
+    ],
+  },
+];
+
+const modelPullStates = new Map<string, ServerModelPullState>();
+const activeModelPullPromises = new Map<string, Promise<void>>();
+
+const PRESET_REDIRECT_ALLOWLIST = [
+  'modelscope.cn',
+  'aliyuncs.com',
+  'hf-mirror.com',
+  'huggingface.co',
+  'hf.co',
+  'cloudfront.net',
+  'amazonaws.com',
+];
+
+async function fetchFollowSafeRedirects(
+  rawUrl: string,
+  extraHeaders: Record<string, string>,
+  allowPresetCdnRedirect: boolean,
+  timeoutMs = 35000
+): Promise<globalThis.Response> {
+  let currentUrl = validateDomesticModelUrl(rawUrl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let resp: globalThis.Response | null = null;
+    for (let hops = 0; hops < 6; hops++) {
+      resp = await fetch(currentUrl.toString(), {
+        redirect: 'manual',
+        headers: extraHeaders,
+        signal: controller.signal,
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        if (!location) break;
+        const nextParsed = new URL(location, currentUrl);
+        const nextHost = nextParsed.hostname.toLowerCase();
+        if (nextParsed.protocol !== 'https:') {
+          throw new Error('仅允许 HTTPS 重定向');
+        }
+        if (
+          !nextHost ||
+          isBlockedHostOrIp(nextHost) ||
+          /^10\./.test(nextHost) ||
+          /^192\.168\./.test(nextHost) ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(nextHost)
+        ) {
+          throw new Error('重定向目标主机不在允许范围内');
+        }
+        if (!allowPresetCdnRedirect) {
+          if (nextHost.includes('huggingface.co')) {
+            throw new Error('重定向目标主机不在允许范围内');
+          }
+        } else {
+          const allowed = PRESET_REDIRECT_ALLOWLIST.some(
+            (d) => nextHost === d || nextHost.endsWith(`.${d}`)
+          );
+          if (!allowed) {
+            throw new Error('重定向目标主机不在允许范围内');
+          }
+        }
+        currentUrl = nextParsed;
+        continue;
+      }
+      break;
+    }
+    if (!resp) throw new Error('镜像节点无响应');
+    return resp;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleMs = 35000
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          void reader.cancel().catch(() => {});
+          reject(new Error('分片读取超时'));
+        }, idleMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function downloadModelFileFromMirrors(
+  urls: string[],
+  targetFileName: string,
+  onByteProgress: (receivedBytes: number, contentLengthBytes: number) => void,
+  options?: { isTrustedPreset?: boolean; approxBytes?: number }
+): Promise<number> {
+  const safeName = sanitizeModelFileName(targetFileName);
+  if (!safeName) throw new Error('目标文件名无效');
+  const targetPath = resolveSafePathInDir(MODELS_DIR, safeName);
+  if (!targetPath) throw new Error('目标路径无效');
+
+  const MAX_PULL_BYTES = 1500 * 1024 * 1024;
+  const CHUNK_BYTES = 12 * 1024 * 1024;
+  const allowPresetCdnRedirect = Boolean(options?.isTrustedPreset);
+
+  let lastErr = '拉取模型失败';
+  for (const rawUrl of urls) {
+    const tmpPath = `${targetPath}.tmp`;
+    try {
+      // Probe total size & range support with a 1-byte range request
+      let totalSize = 0;
+      let supportsRange = false;
+      try {
+        const probeResp = await fetchFollowSafeRedirects(
+          rawUrl,
+          { Range: 'bytes=0-0' },
+          allowPresetCdnRedirect,
+          25000
+        );
+        if (probeResp.status === 206) {
+          supportsRange = true;
+          const cr = probeResp.headers.get('content-range') || '';
+          const m = cr.match(/\/(\d+)$/);
+          if (m) totalSize = Number(m[1]) || 0;
+          await probeResp.body?.cancel().catch(() => {});
+        } else if (probeResp.ok) {
+          totalSize = Number(probeResp.headers.get('content-length') || 0);
+          await probeResp.body?.cancel().catch(() => {});
+        } else {
+          lastErr = `镜像节点返回 HTTP ${probeResp.status}`;
+          continue;
+        }
+      } catch (probeErr) {
+        lastErr = probeErr instanceof Error ? probeErr.message : '探测模型地址失败';
+        continue;
+      }
+
+      if (totalSize > MAX_PULL_BYTES) {
+        throw new Error('模型超过 1.5GB 限制');
+      }
+
+      if (supportsRange && totalSize > 16 * 1024 * 1024) {
+        let downloaded = 0;
+        if (fs.existsSync(tmpPath)) {
+          const existing = fs.statSync(tmpPath).size;
+          if (existing > 0 && existing < totalSize) {
+            downloaded = existing;
+          } else {
+            fs.unlinkSync(tmpPath);
+          }
+        }
+        onByteProgress(downloaded, totalSize);
+
+        while (downloaded < totalSize) {
+          const rangeEnd = Math.min(totalSize - 1, downloaded + CHUNK_BYTES - 1);
+          let chunkDone = false;
+          let chunkErr: unknown = null;
+
+          for (let retry = 0; retry < 4; retry++) {
+            try {
+              const resp = await fetchFollowSafeRedirects(
+                rawUrl,
+                { Range: `bytes=${downloaded}-${rangeEnd}` },
+                allowPresetCdnRedirect,
+                45000
+              );
+              if (downloaded > 0 && resp.status !== 206) {
+                await resp.body?.cancel().catch(() => {});
+                throw new Error(`分片断点请求返回 HTTP ${resp.status}`);
+              }
+              if (resp.status !== 206 && !resp.ok) {
+                throw new Error(`分片返回 HTTP ${resp.status}`);
+              }
+              if (!resp.body) throw new Error('分片响应体为空');
+
+              const reader = resp.body.getReader();
+              const ws = fs.createWriteStream(tmpPath, {
+                flags: downloaded > 0 ? 'a' : 'w',
+              });
+              let lastReportAt = 0;
+              try {
+                while (true) {
+                  const { done, value } = await readWithIdleTimeout(reader, 35000);
+                  if (done) break;
+                  if (value) {
+                    downloaded += value.byteLength;
+                    if (downloaded > MAX_PULL_BYTES) {
+                      throw new Error('模型超过 1.5GB 限制');
+                    }
+                    if (!ws.write(Buffer.from(value))) {
+                      await new Promise<void>((r) => ws.once('drain', r));
+                    }
+                    const now = Date.now();
+                    if (now - lastReportAt >= 120) {
+                      lastReportAt = now;
+                      onByteProgress(downloaded, totalSize);
+                    }
+                  }
+                }
+                await new Promise<void>((resolve, reject) => {
+                  ws.on('finish', resolve);
+                  ws.on('error', reject);
+                  ws.end();
+                });
+              } catch (streamErr) {
+                ws.destroy();
+                throw streamErr;
+              }
+              onByteProgress(downloaded, totalSize);
+              chunkDone = true;
+              break;
+            } catch (err) {
+              chunkErr = err;
+              if (fs.existsSync(tmpPath)) {
+                downloaded = fs.statSync(tmpPath).size;
+              }
+              await new Promise((r) => setTimeout(r, 800 * (retry + 1)));
+            }
+          }
+
+          if (!chunkDone) {
+            throw chunkErr instanceof Error ? chunkErr : new Error('分片拉取中断');
+          }
+        }
+
+        fs.renameSync(tmpPath, targetPath);
+        return downloaded;
+      }
+
+      // Single-stream download for small files or servers without Range support
+      const resp = await fetchFollowSafeRedirects(rawUrl, {}, allowPresetCdnRedirect, 90000);
+      if (!resp.ok || !resp.body) {
+        lastErr = `镜像节点返回 HTTP ${resp.status}`;
+        continue;
+      }
+
+      const contentLength = Number(resp.headers.get('content-length') || totalSize || 0);
+      const writeStream = fs.createWriteStream(tmpPath);
+      const reader = resp.body.getReader();
+      let downloaded = 0;
+      let lastReportAt = 0;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            downloaded += value.byteLength;
+            if (downloaded > MAX_PULL_BYTES) {
+              throw new Error('模型超过 1.5GB 限制');
+            }
+            if (!writeStream.write(Buffer.from(value))) {
+              await new Promise<void>((r) => writeStream.once('drain', r));
+            }
+            const now = Date.now();
+            if (now - lastReportAt >= 120) {
+              lastReportAt = now;
+              onByteProgress(downloaded, contentLength);
+            }
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          writeStream.on('finish', resolve);
+          writeStream.on('error', reject);
+          writeStream.end();
+        });
+      } catch (err) {
+        writeStream.destroy();
+        fs.unlink(tmpPath, () => {});
+        throw err;
+      }
+
+      onByteProgress(downloaded, contentLength || downloaded);
+      fs.renameSync(tmpPath, targetPath);
+      return downloaded;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : '国内镜像拉取失败';
+    }
+  }
+  throw new Error(lastErr);
+}
 
 const clients = new Map<WebSocket, ClientConn>();
 let lastScreenReport: unknown = null;
@@ -1486,6 +1934,8 @@ async function startServer() {
       projects: store.projects,
       assets: store.assets,
       inputs: store.inputs,
+      lyrics: store.lyrics,
+      lyricSync: store.lyricSync,
       standbyConfig: store.standbyConfig,
       liveState: store.liveState,
       revisions: store.revisions,
@@ -1961,6 +2411,431 @@ async function startServer() {
       senderId
     );
     res.json({ ok: true, revision: store.revisions.inputs });
+  });
+
+  // Lyrics library persistence & sync
+  app.get('/api/lyrics', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      lyrics: store.lyrics,
+      lyricSync: store.lyricSync,
+      revision: store.revisions.lyrics,
+    });
+  });
+
+  app.put('/api/lyrics', (req: Request, res: Response) => {
+    const lyrics = req.body?.lyrics;
+    const senderId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
+    if (!Array.isArray(lyrics)) {
+      res.status(400).json({ error: 'lyrics must be an array' });
+      return;
+    }
+    store.lyrics = lyrics;
+    store.revisions.lyrics += 1;
+    writeJsonAtomic(LYRICS_FILE, lyrics);
+    broadcast(
+      {
+        type: 'sync:lyrics',
+        lyrics,
+        revision: store.revisions.lyrics,
+        senderId,
+      },
+      senderId
+    );
+    res.json({ ok: true, revision: store.revisions.lyrics });
+  });
+
+  // Domestic / Offline ONNX Model & WASM Runtime Hosting
+  app.get('/api/models/ort-wasm/:fileName', (req: Request, res: Response) => {
+    const fileName = sanitizeModelFileName(String(req.params.fileName || ''));
+    if (!fileName || (!fileName.endsWith('.wasm') && !fileName.endsWith('.mjs'))) {
+      res.status(400).send('Invalid runtime asset name');
+      return;
+    }
+    const targetPath = resolveSafePathInDir(ORT_WASM_DIR, fileName);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).send('WASM runtime asset not found');
+      return;
+    }
+    res.setHeader('Content-Type', resolveMediaMime(targetPath));
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(targetPath).pipe(res);
+  });
+
+  app.get('/api/models/status', (_req: Request, res: Response) => {
+    const existingMap = new Map<string, number>();
+    if (fs.existsSync(MODELS_DIR)) {
+      for (const e of fs.readdirSync(MODELS_DIR, { withFileTypes: true })) {
+        if (e.isFile() && !e.name.endsWith('.tmp')) {
+          const stat = fs.statSync(path.join(MODELS_DIR, e.name));
+          if (stat.size > 0) existingMap.set(e.name, stat.size);
+        }
+      }
+    }
+
+    const ortWasmPath = resolveSafePathInDir(ORT_WASM_DIR, 'ort-wasm-simd-threaded.wasm');
+    const ortMjsPath = resolveSafePathInDir(ORT_WASM_DIR, 'ort-wasm-simd-threaded.mjs');
+    const ortWasmReady = Boolean(
+      ortWasmPath && fs.existsSync(ortWasmPath) && ortMjsPath && fs.existsSync(ortMjsPath)
+    );
+
+    const presets = SERVER_MODEL_PRESETS.map((preset) => {
+      const files = preset.files.map((f) => {
+        const sizeBytes = existingMap.get(f.fileName) || 0;
+        return {
+          fileName: f.fileName,
+          exists: sizeBytes > 0,
+          sizeBytes,
+        };
+      });
+      const allReady = files.every((f) => f.exists);
+      const diskBytes = files.reduce((acc, f) => acc + f.sizeBytes, 0);
+      const pullState = modelPullStates.get(preset.id);
+
+      const status =
+        pullState?.status === 'downloading'
+          ? 'downloading'
+          : allReady
+            ? 'downloaded'
+            : pullState?.status === 'error'
+              ? 'error'
+              : 'not_downloaded';
+
+      return {
+        id: preset.id,
+        label: preset.label,
+        approxTotalBytes: preset.approxTotalBytes,
+        files,
+        downloaded: allReady,
+        status,
+        progress:
+          status === 'downloading'
+            ? pullState?.progress || 0
+            : allReady
+              ? 100
+              : 0,
+        downloadedBytes:
+          status === 'downloading'
+            ? pullState?.downloadedBytes || diskBytes
+            : diskBytes,
+        totalBytes:
+          status === 'downloading'
+            ? pullState?.totalBytes || preset.approxTotalBytes
+            : allReady
+              ? diskBytes
+              : preset.approxTotalBytes,
+        currentFile: pullState?.currentFile,
+        error: status === 'error' ? pullState?.error : undefined,
+      };
+    });
+
+    const models = Array.from(existingMap.entries())
+      .map(([fileName, sizeBytes]) => ({
+        fileName,
+        sizeBytes,
+        url: `/api/models/${encodeURIComponent(fileName)}`,
+      }))
+      .sort((a, b) => a.fileName.localeCompare(b.fileName));
+
+    res.json({ ok: true, ortWasmReady, presets, models });
+  });
+
+  app.post('/api/models/pull-preset', (req: Request, res: Response) => {
+    const presetId = typeof req.body?.presetId === 'string' ? req.body.presetId.trim() : '';
+    const preset = SERVER_MODEL_PRESETS.find((p) => p.id === presetId);
+    if (!preset) {
+      res.status(400).json({ error: '未知模型预设' });
+      return;
+    }
+
+    const alreadyAllDownloaded = preset.files.every((f) => {
+      const p = resolveSafePathInDir(MODELS_DIR, f.fileName);
+      return Boolean(p && fs.existsSync(p) && fs.statSync(p).size > 0);
+    });
+    if (alreadyAllDownloaded) {
+      const readyState: ServerModelPullState = {
+        presetId: preset.id,
+        status: 'downloaded',
+        progress: 100,
+        downloadedBytes: preset.files.reduce((acc, f) => {
+          const p = resolveSafePathInDir(MODELS_DIR, f.fileName);
+          return acc + (p && fs.existsSync(p) ? fs.statSync(p).size : 0);
+        }, 0),
+        totalBytes: preset.approxTotalBytes,
+        updatedAt: new Date().toISOString(),
+      };
+      modelPullStates.set(preset.id, readyState);
+      res.json({ ok: true, alreadyReady: true, state: readyState });
+      return;
+    }
+
+    if (!activeModelPullPromises.has(preset.id)) {
+      const initialState: ServerModelPullState = {
+        presetId: preset.id,
+        status: 'downloading',
+        progress: 2,
+        downloadedBytes: 0,
+        totalBytes: preset.approxTotalBytes,
+        currentFile: preset.files[0]?.fileName,
+        updatedAt: new Date().toISOString(),
+      };
+      modelPullStates.set(preset.id, initialState);
+      broadcast({ type: 'model:pull_progress', ...initialState });
+
+      const job = (async () => {
+        try {
+          let completedPrefixBytes = 0;
+          const totalApprox = preset.files.reduce((acc, f) => acc + f.approxBytes, 0) || 1;
+          for (const spec of preset.files) {
+            const p = resolveSafePathInDir(MODELS_DIR, spec.fileName);
+            if (p && fs.existsSync(p) && fs.statSync(p).size > 0) {
+              completedPrefixBytes += fs.statSync(p).size;
+              continue;
+            }
+            const fileDownloaded = await downloadModelFileFromMirrors(
+              spec.urls,
+              spec.fileName,
+              (received, contentLen) => {
+                const denom = Math.max(totalApprox, completedPrefixBytes + (contentLen || spec.approxBytes));
+                const totalSoFar = completedPrefixBytes + received;
+                const pct = Math.min(99, Math.max(2, Math.round((totalSoFar / denom) * 100)));
+                const st: ServerModelPullState = {
+                  presetId: preset.id,
+                  status: 'downloading',
+                  progress: pct,
+                  downloadedBytes: totalSoFar,
+                  totalBytes: denom,
+                  currentFile: spec.fileName,
+                  updatedAt: new Date().toISOString(),
+                };
+                modelPullStates.set(preset.id, st);
+                broadcast({ type: 'model:pull_progress', ...st });
+              },
+              { isTrustedPreset: true, approxBytes: spec.approxBytes }
+            );
+            completedPrefixBytes += fileDownloaded;
+          }
+
+          const doneState: ServerModelPullState = {
+            presetId: preset.id,
+            status: 'downloaded',
+            progress: 100,
+            downloadedBytes: completedPrefixBytes,
+            totalBytes: completedPrefixBytes,
+            updatedAt: new Date().toISOString(),
+          };
+          modelPullStates.set(preset.id, doneState);
+          broadcast({ type: 'model:pull_progress', ...doneState });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '拉取失败';
+          const errState: ServerModelPullState = {
+            presetId: preset.id,
+            status: 'error',
+            progress: 0,
+            downloadedBytes: 0,
+            totalBytes: preset.approxTotalBytes,
+            error: msg,
+            updatedAt: new Date().toISOString(),
+          };
+          modelPullStates.set(preset.id, errState);
+          broadcast({ type: 'model:pull_progress', ...errState });
+        } finally {
+          activeModelPullPromises.delete(preset.id);
+        }
+      })();
+      activeModelPullPromises.set(preset.id, job);
+    }
+
+    res.status(202).json({
+      ok: true,
+      started: true,
+      state: modelPullStates.get(preset.id),
+    });
+  });
+
+  app.get('/api/models', (_req: Request, res: Response) => {
+    if (!fs.existsSync(MODELS_DIR)) {
+      res.json({ ok: true, models: [] });
+      return;
+    }
+    const entries = fs.readdirSync(MODELS_DIR, { withFileTypes: true });
+    const models = entries
+      .filter((e) => e.isFile() && !e.name.endsWith('.tmp'))
+      .map((e) => {
+        const full = path.join(MODELS_DIR, e.name);
+        const stat = fs.statSync(full);
+        return {
+          fileName: e.name,
+          sizeBytes: stat.size,
+          updatedAt: stat.mtime.toISOString(),
+          url: `/api/models/${encodeURIComponent(e.name)}`,
+        };
+      })
+      .sort((a, b) => a.fileName.localeCompare(b.fileName));
+    res.json({ ok: true, models });
+  });
+
+  app.post('/api/models/upload', (req: Request, res: Response) => {
+    const encodedName = String(req.headers['x-file-name'] || req.query.fileName || '');
+    let rawName = encodedName;
+    try {
+      rawName = decodeURIComponent(encodedName);
+    } catch {
+      rawName = encodedName;
+    }
+    const fileName = sanitizeModelFileName(rawName);
+    if (!fileName) {
+      res.status(400).json({ error: '模型文件名无效，仅支持 .onnx/.json/.txt/.vocab/.bin' });
+      return;
+    }
+    const targetPath = resolveSafePathInDir(MODELS_DIR, fileName);
+    if (!targetPath) {
+      res.status(400).json({ error: '无效模型存储路径' });
+      return;
+    }
+    const tmpPath = `${targetPath}.tmp`;
+    const MAX_MODEL_BYTES = 1500 * 1024 * 1024;
+    let totalBytes = 0;
+    let aborted = false;
+    const writeStream = fs.createWriteStream(tmpPath);
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_MODEL_BYTES) {
+        aborted = true;
+        writeStream.destroy();
+        fs.unlink(tmpPath, () => {});
+        res.status(413).json({ error: '模型文件超过 1.5GB 限制' });
+      }
+    });
+
+    req.pipe(writeStream);
+    writeStream.on('finish', () => {
+      if (aborted) return;
+      fs.renameSync(tmpPath, targetPath);
+      res.json({
+        ok: true,
+        fileName,
+        sizeBytes: totalBytes,
+        url: `/api/models/${encodeURIComponent(fileName)}`,
+      });
+    });
+    writeStream.on('error', () => {
+      if (!aborted) {
+        res.status(500).json({ error: '写入模型文件失败' });
+      }
+    });
+  });
+
+  app.post('/api/models/pull', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const requestedName =
+      typeof req.body?.fileName === 'string' && req.body.fileName.trim()
+        ? req.body.fileName.trim()
+        : path.basename(rawUrl.split('?')[0] || 'silero-vad-v5.onnx');
+
+    try {
+      validateDomesticModelUrl(rawUrl);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '下载地址无效' });
+      return;
+    }
+
+    const fileName = sanitizeModelFileName(requestedName);
+    if (!fileName) {
+      res.status(400).json({ error: '目标文件名无效' });
+      return;
+    }
+
+    try {
+      const downloaded = await downloadModelFileFromMirrors([rawUrl], fileName, (received, total) => {
+        const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
+        broadcast({
+          type: 'model:pull_progress',
+          presetId: fileName,
+          status: 'downloading',
+          progress: pct,
+          downloadedBytes: received,
+          totalBytes: total || received,
+          currentFile: fileName,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+      broadcast({
+        type: 'model:pull_progress',
+        presetId: fileName,
+        status: 'downloaded',
+        progress: 100,
+        downloadedBytes: downloaded,
+        totalBytes: downloaded,
+        currentFile: fileName,
+        updatedAt: new Date().toISOString(),
+      });
+      res.json({
+        ok: true,
+        fileName,
+        sizeBytes: downloaded,
+        url: `/api/models/${encodeURIComponent(fileName)}`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '拉取模型失败';
+      const status = msg.includes('不允许') || msg.includes('HTTPS') ? 403 : 502;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.get('/api/models/:fileName', (req: Request, res: Response) => {
+    const fileName = sanitizeModelFileName(String(req.params.fileName || ''));
+    if (!fileName) {
+      res.status(400).send('Invalid model filename');
+      return;
+    }
+    const targetPath = resolveSafePathInDir(MODELS_DIR, fileName);
+    if (!targetPath || !fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+      res.status(404).send('Model not found');
+      return;
+    }
+    const stat = fs.statSync(targetPath);
+    const totalSize = stat.size;
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && totalSize > 0) {
+      const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(totalSize - 1, Number(m[2])) : totalSize - 1;
+        if (Number.isNaN(start) || start >= totalSize || end < start) {
+          res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+          return;
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(targetPath, { start, end }).pipe(res);
+        return;
+      }
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    fs.createReadStream(targetPath).pipe(res);
+  });
+
+  app.delete('/api/models/:fileName', (req: Request, res: Response) => {
+    const fileName = sanitizeModelFileName(String(req.params.fileName || ''));
+    if (!fileName) {
+      res.status(400).json({ error: 'Invalid model filename' });
+      return;
+    }
+    const targetPath = resolveSafePathInDir(MODELS_DIR, fileName);
+    if (targetPath && fs.existsSync(targetPath)) {
+      fs.unlinkSync(targetPath);
+    }
+    res.json({ ok: true });
   });
 
   app.delete('/api/media/:mediaId', (req: Request, res: Response) => {
@@ -2440,6 +3315,8 @@ async function startServer() {
           projects: store.projects,
           assets: store.assets,
           inputs: store.inputs,
+          lyrics: store.lyrics,
+          lyricSync: store.lyricSync,
           standbyConfig: store.standbyConfig,
           liveState: store.liveState,
           revisions: store.revisions,
@@ -2496,6 +3373,47 @@ async function startServer() {
             type: 'sync:inputs',
             inputs: msg.inputs,
             revision: store.revisions.inputs,
+            senderId: conn.clientId,
+          },
+          conn.clientId
+        );
+        return;
+      }
+
+      if (type === 'lyrics:sync' && Array.isArray(msg.lyrics)) {
+        store.lyrics = msg.lyrics;
+        store.revisions.lyrics += 1;
+        writeJsonAtomic(LYRICS_FILE, msg.lyrics);
+        broadcast(
+          {
+            type: 'sync:lyrics',
+            lyrics: msg.lyrics,
+            revision: store.revisions.lyrics,
+            senderId: conn.clientId,
+          },
+          conn.clientId
+        );
+        return;
+      }
+
+      if (type === 'lyric:tick' && typeof msg.snapshot === 'object' && msg.snapshot) {
+        store.lyricSync = msg.snapshot as Record<string, unknown>;
+        broadcast(
+          {
+            type: 'lyric:tick',
+            snapshot: msg.snapshot,
+            senderId: conn.clientId,
+          },
+          conn.clientId
+        );
+        return;
+      }
+
+      if (type === 'lyric:command' && typeof msg.command === 'object' && msg.command) {
+        broadcast(
+          {
+            type: 'lyric:command',
+            command: msg.command,
             senderId: conn.clientId,
           },
           conn.clientId

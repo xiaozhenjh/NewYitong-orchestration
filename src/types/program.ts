@@ -111,7 +111,8 @@ export type LayerSourceType =
   | 'stream'
   | 'text'
   | 'testpattern'
-  | 'html';
+  | 'html'
+  | 'lyric';
 
 export type InputSourceType =
   | 'video'
@@ -121,7 +122,116 @@ export type InputSourceType =
   | 'text'
   | 'testpattern'
   | 'color'
-  | 'html';
+  | 'html'
+  | 'lyric';
+
+export type LyricStylePreset =
+  | 'dual_line'
+  | 'karaoke_center'
+  | 'bottom_bar'
+  | 'multi_scroll';
+
+export interface LyricColors {
+  upcoming: string;
+  active: string;
+  sung: string;
+  bg: string;
+}
+
+export interface LyricCharNode {
+  id: string;
+  text: string;
+  startSec: number;
+  endSec: number;
+  minRate: number;
+  maxRate: number;
+  allowSkip: boolean;
+  searchWindowSec: number;
+  pronunciation?: string;
+  held?: boolean;
+}
+
+export interface LyricLine {
+  id: string;
+  startSec: number;
+  endSec: number;
+  sectionLabel?: string;
+  allowSkip?: boolean;
+  chars: LyricCharNode[];
+}
+
+export interface LyricSong {
+  id: string;
+  title: string;
+  artist?: string;
+  mediaId?: string;
+  mediaName?: string;
+  vocalMediaId?: string;
+  vocalMediaName?: string;
+  activeAudioTrack?: 'accompaniment' | 'vocal';
+  durationSec: number;
+  stylePreset: LyricStylePreset;
+  fontSize: number;
+  colors: LyricColors;
+  playbackLagMs: number;
+  lines: LyricLine[];
+  updatedAt: string;
+}
+
+export type ModelLifecycleStage =
+  | 'not_downloaded'
+  | 'downloading'
+  | 'cached_not_loaded'
+  | 'compiling'
+  | 'ready'
+  | 'error';
+
+export type AlignmentEngineKind =
+  | 'builtin'
+  | 'qwen3_aligner'
+  | 'whisperx_wav2vec2'
+  | 'silero_vad'
+  | 'wenet_ctc'
+  | 'custom_onnx';
+
+export type LyricFollowMode = 'following' | 'fallback' | 'manual_fallback';
+
+export interface LyricSyncSnapshot {
+  songId: string | null;
+  playing: boolean;
+  mode: LyricFollowMode;
+  virtualTimeSec: number;
+  playbackRate: number;
+  playbackLagMs: number;
+  activeLineIndex: number;
+  activeCharIndex: number;
+  confidence: number;
+  positionVariance: number;
+  manualLockFallback: boolean;
+  anchorSeq: number;
+  sentAtMs: number;
+}
+
+export type LyricControlCommandType =
+  | 'force_fallback'
+  | 'resume_follow'
+  | 'anchor_jump'
+  | 'reset_clock';
+
+export interface LyricControlCommand {
+  command: LyricControlCommandType;
+  targetSec?: number;
+  lineIndex?: number;
+  seq: number;
+  issuedBy: AppMode;
+}
+
+export interface LyricLayerConfig {
+  songId: string;
+  stylePreset?: LyricStylePreset;
+  fontSize?: number;
+  colors?: Partial<LyricColors>;
+}
 
 export type HtmlSourceMode = 'file' | 'zip' | 'url';
 
@@ -164,6 +274,7 @@ export interface InputSource {
   testAudioTone?: boolean;
   testAudioFrequency?: number;
   htmlConfig?: HtmlSourceConfig;
+  lyricConfig?: LyricLayerConfig;
   color?: string;
   volume: number; // 0 - 100
   muted: boolean;
@@ -214,6 +325,7 @@ export interface ProgramLayer {
     frequency: number;
   };
   htmlConfig?: HtmlSourceConfig;
+  lyricConfig?: LyricLayerConfig;
   // Video/audio playback properties
   naturalDuration?: number;
   startTime: number;
@@ -438,6 +550,12 @@ export function createLayerFromInputSource(
             interactive: source.htmlConfig.interactive ?? true,
           }
         : undefined,
+    lyricConfig:
+      source.type === 'lyric' && source.lyricConfig
+        ? {
+            ...source.lyricConfig,
+          }
+        : undefined,
     naturalDuration: isTimed ? dur : undefined,
     startTime: 0,
     endTime: isTimed ? dur : 0,
@@ -495,6 +613,8 @@ export function getInputSourceTypeLabel(type: InputSourceType): string {
       return '纯色底图';
     case 'html':
       return 'HTML网页';
+    case 'lyric':
+      return '歌词同步';
   }
 }
 
@@ -518,6 +638,8 @@ export function getLayerSourceTypeLabel(type: LayerSourceType): string {
       return '校色条';
     case 'html':
       return 'HTML网页';
+    case 'lyric':
+      return '歌词图层';
   }
 }
 

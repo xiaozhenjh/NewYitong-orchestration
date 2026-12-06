@@ -1355,6 +1355,8 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                           <Grid className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
                         ) : layer.type === 'html' ? (
                           <Code2 className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                        ) : layer.type === 'lyric' ? (
+                          <Music className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
                         ) : layer.type === 'image' ? (
                           <ImageIcon className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
                         ) : (
@@ -2417,6 +2419,47 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                               className="w-4 h-4 accent-[#2563EB]"
                             />
                           </label>
+                        </div>
+                      )}
+
+                      {/* 11. Lyric Layer Settings */}
+                      {selectedLayer.type === 'lyric' && (
+                        <div className="p-4 space-y-3">
+                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            歌词跟随配置
+                          </h3>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                { id: 'dual_line', label: '双行提词' },
+                                { id: 'karaoke_center', label: '居中高亮' },
+                                { id: 'bottom_bar', label: '底部字幕' },
+                                { id: 'multi_scroll', label: '多行滚屏' },
+                              ] as const
+                            ).map((preset) => (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() =>
+                                  updateLayer(selectedLayer.id, {
+                                    lyricConfig: {
+                                      songId: selectedLayer.lyricConfig?.songId || '',
+                                      ...selectedLayer.lyricConfig,
+                                      stylePreset: preset.id,
+                                    },
+                                  })
+                                }
+                                className={`h-7 px-2 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                                  (selectedLayer.lyricConfig?.stylePreset || 'dual_line') ===
+                                  preset.id
+                                    ? 'bg-[#2563EB] text-white'
+                                    : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       )}
                     </>

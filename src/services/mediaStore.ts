@@ -54,6 +54,13 @@ export function inferMediaMime(fileName?: string, fallbackMime?: string): string
     webp: 'image/webp',
     gif: 'image/gif',
     bmp: 'image/bmp',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    flac: 'audio/flac',
+    aac: 'audio/aac',
+    m4a: 'audio/mp4',
+    oga: 'audio/ogg',
+    opus: 'audio/opus',
     html: 'text/html; charset=utf-8',
     htm: 'text/html; charset=utf-8',
     zip: 'application/zip',
@@ -414,5 +421,33 @@ export async function extractVideoMetadata(
     };
 
     video.src = url;
+  });
+}
+
+export async function extractAudioMetadata(blob: Blob): Promise<{ duration: number }> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const audio = document.createElement('audio');
+    audio.preload = 'metadata';
+
+    let settled = false;
+    const finish = (duration: number) => {
+      if (settled) return;
+      settled = true;
+      URL.revokeObjectURL(url);
+      resolve({ duration });
+    };
+
+    const timeout = window.setTimeout(() => finish(30), 3500);
+    audio.onloadedmetadata = () => {
+      window.clearTimeout(timeout);
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 30;
+      finish(dur);
+    };
+    audio.onerror = () => {
+      window.clearTimeout(timeout);
+      finish(30);
+    };
+    audio.src = url;
   });
 }

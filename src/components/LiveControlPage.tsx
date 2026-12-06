@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -16,13 +17,17 @@ import {
 } from 'lucide-react';
 import {
   LiveControlState,
+  LyricSong,
+  LyricSyncSnapshot,
   Project,
   ScreenRuntimeReport,
   StandbyConfig,
   formatTimecode,
   getProgramTypeLabel,
 } from '../types/program';
-import { ConnectionStatus } from '../services/syncClient';
+import { syncClient, ConnectionStatus } from '../services/syncClient';
+import { subscribeLyricSongs, subscribeLyricSyncSnapshot } from '../services/lyricStore';
+import { sharedLyricFollowEngine } from '../services/lyricFollowEngine';
 import { MediaStage } from './MediaStage';
 import { StandbyClockView } from './StandbyClockView';
 
@@ -92,6 +97,57 @@ export function LiveControlPage({
   const pgmCurrentSec = screenReport?.currentSec ?? 0;
   const pgmDur = screenReport?.effectiveDuration ?? (currentCue?.duration || 0);
   const pgmRemain = Math.max(0, pgmDur - pgmCurrentSec);
+
+  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
+  const [lyricSnap, setLyricSnap] = useState<LyricSyncSnapshot | null>(null);
+  const [liveEngineLabel, setLiveEngineLabel] = useState<string>('Qwen3');
+  const [cmdSeq, setCmdSeq] = useState(1);
+
+  useEffect(() => {
+    const unsubSongs = subscribeLyricSongs(setLyricSongs);
+    const unsubSnap = subscribeLyricSyncSnapshot(setLyricSnap);
+    const unsubModel = sharedLyricFollowEngine.subscribeModelStatus((ev) => {
+      if (ev.engine === 'qwen3_aligner' || ev.modelName.includes('Qwen3')) {
+        setLiveEngineLabel('Qwen3');
+      } else if (ev.engine === 'silero_vad' || ev.modelName.includes('Silero')) {
+        setLiveEngineLabel('Silero');
+      } else if (ev.engine === 'wenet_ctc' || ev.modelName.includes('WeNet')) {
+        setLiveEngineLabel('WeNet');
+      } else {
+        setLiveEngineLabel('内置');
+      }
+    });
+    return () => {
+      unsubSongs();
+      unsubSnap();
+      unsubModel();
+    };
+  }, []);
+
+  const activeLyricSong =
+    (lyricSnap?.songId && lyricSongs.find((s) => s.id === lyricSnap.songId)) ||
+    lyricSongs[0] ||
+    null;
+  const sectionAnchors = activeLyricSong
+    ? activeLyricSong.lines
+        .map((line, index) => ({ line, index }))
+        .filter((x) => Boolean(x.line.sectionLabel))
+    : [];
+
+  const issueLyricCommand = (
+    command: 'force_fallback' | 'resume_follow' | 'anchor_jump' | 'reset_clock',
+    extra?: { targetSec?: number; lineIndex?: number }
+  ) => {
+    const seq = cmdSeq + 1;
+    setCmdSeq(seq);
+    syncClient.sendLyricCommand({
+      command,
+      targetSec: extra?.targetSec,
+      lineIndex: extra?.lineIndex,
+      seq,
+      issuedBy: 'director',
+    });
+  };
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#F1F5F9] dark:bg-[#111418]">
@@ -443,6 +499,73 @@ export function LiveControlPage({
                 </div>
               </div>
             </div>
+
+            {/* Lyric Follow Live Fallback & Anchor Controls (>=44px touch targets) */}
+            {activeLyricSong && (
+              <div className="pt-3 border-t border-[#E2E8F0] dark:border-[#2D3542] space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                    词轴控制 · {activeLyricSong.title}
+                  </span>
+                  <div className="flex items-center gap-1.5 font-mono-tabular text-[#64748B] dark:text-[#94A3B8] shrink-0">
+                    <span className="text-[11px] px-1.5 py-0.5 rounded border border-[#E2E8F0] dark:border-[#2D3542]">
+                      {liveEngineLabel}
+                    </span>
+                    <span>
+                      {lyricSnap?.mode === 'following'
+                        ? `跟随 ${(lyricSnap.playbackRate ?? 1).toFixed(2)}x`
+                        : lyricSnap?.mode === 'manual_fallback'
+                          ? '锁定原速'
+                          : '原速'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => issueLyricCommand('force_fallback')}
+                    className="min-h-[44px] px-3 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    强制回退
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => issueLyricCommand('resume_follow')}
+                    className="min-h-[44px] px-3 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    恢复跟随
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => issueLyricCommand('reset_clock')}
+                    className="min-h-[44px] px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    重置时钟
+                  </button>
+                </div>
+
+                {sectionAnchors.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {sectionAnchors.map(({ line, index }) => (
+                      <button
+                        key={line.id}
+                        type="button"
+                        onClick={() =>
+                          issueLyricCommand('anchor_jump', {
+                            targetSec: line.startSec,
+                            lineIndex: index,
+                          })
+                        }
+                        className="min-h-[44px] px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap cursor-pointer"
+                      >
+                        {line.sectionLabel}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

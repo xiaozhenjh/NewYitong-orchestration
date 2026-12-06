@@ -2,6 +2,9 @@ import {
   AppMode,
   InputSource,
   LiveControlState,
+  LyricControlCommand,
+  LyricSong,
+  LyricSyncSnapshot,
   MediaAsset,
   PeerInfo,
   Project,
@@ -14,12 +17,25 @@ import type { UpdateProgress } from './systemService';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
 
+export interface ServerModelPullProgress {
+  presetId: string;
+  status: 'not_downloaded' | 'downloading' | 'downloaded' | 'error';
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  currentFile?: string;
+  error?: string;
+  updatedAt?: string;
+}
+
 export interface SyncCallbacks {
   onStatusChange?: (status: ConnectionStatus, rttMs: number | null, p2pReady: boolean) => void;
   onInitState?: (payload: {
     projects: Project[];
     assets: MediaAsset[];
     inputs?: InputSource[];
+    lyrics?: LyricSong[];
+    lyricSync?: LyricSyncSnapshot | null;
     standbyConfig: StandbyConfig;
     liveState: LiveControlState;
     peers: PeerInfo[];
@@ -28,6 +44,7 @@ export interface SyncCallbacks {
   onProjectsSync?: (projects: Project[]) => void;
   onAssetsSync?: (assets: MediaAsset[]) => void;
   onInputsSync?: (inputs: InputSource[]) => void;
+  onLyricsSync?: (lyrics: LyricSong[]) => void;
   onStandbySync?: (config: StandbyConfig) => void;
   onLiveSync?: (liveState: LiveControlState) => void;
   onPeersUpdate?: (peers: PeerInfo[]) => void;
@@ -151,6 +168,10 @@ export class XinyitongSyncClient {
   private callbacks: SyncCallbacks = {};
   private rtcSessions = new Map<string, PeerRtcSession>();
   private updateProgressListeners = new Set<(progress: UpdateProgress) => void>();
+  private modelPullListeners = new Set<(progress: ServerModelPullProgress) => void>();
+  private lyricTickListeners = new Set<(snapshot: LyricSyncSnapshot) => void>();
+  private lyricCommandListeners = new Set<(command: LyricControlCommand) => void>();
+  private lyricSongsListeners = new Set<(songs: LyricSong[]) => void>();
 
   setCallbacks(cb: SyncCallbacks): void {
     this.callbacks = cb;
@@ -161,6 +182,46 @@ export class XinyitongSyncClient {
     return () => {
       this.updateProgressListeners.delete(listener);
     };
+  }
+
+  subscribeModelPullProgress(listener: (progress: ServerModelPullProgress) => void): () => void {
+    this.modelPullListeners.add(listener);
+    return () => {
+      this.modelPullListeners.delete(listener);
+    };
+  }
+
+  subscribeLyricTicks(listener: (snapshot: LyricSyncSnapshot) => void): () => void {
+    this.lyricTickListeners.add(listener);
+    return () => {
+      this.lyricTickListeners.delete(listener);
+    };
+  }
+
+  subscribeLyricCommands(listener: (command: LyricControlCommand) => void): () => void {
+    this.lyricCommandListeners.add(listener);
+    return () => {
+      this.lyricCommandListeners.delete(listener);
+    };
+  }
+
+  subscribeLyricSongs(listener: (songs: LyricSong[]) => void): () => void {
+    this.lyricSongsListeners.add(listener);
+    return () => {
+      this.lyricSongsListeners.delete(listener);
+    };
+  }
+
+  private emitLyricTick(snapshot: LyricSyncSnapshot): void {
+    for (const listener of this.lyricTickListeners) {
+      listener(snapshot);
+    }
+  }
+
+  private emitLyricCommand(command: LyricControlCommand): void {
+    for (const listener of this.lyricCommandListeners) {
+      listener(command);
+    }
   }
 
   getClientId(): string {
@@ -347,15 +408,25 @@ export class XinyitongSyncClient {
 
     if (type === 'init:state') {
       const peers = Array.isArray(msg.peers) ? (msg.peers as PeerInfo[]) : [];
+      const lyrics = Array.isArray(msg.lyrics) ? (msg.lyrics as LyricSong[]) : [];
+      const lyricSync = (msg.lyricSync as LyricSyncSnapshot) || null;
       this.callbacks.onInitState?.({
         projects: Array.isArray(msg.projects) ? (msg.projects as Project[]) : [],
         assets: Array.isArray(msg.assets) ? (msg.assets as MediaAsset[]) : [],
         inputs: Array.isArray(msg.inputs) ? (msg.inputs as InputSource[]) : [],
+        lyrics,
+        lyricSync,
         standbyConfig: msg.standbyConfig as StandbyConfig,
         liveState: msg.liveState as LiveControlState,
         peers,
         lastScreenReport: (msg.lastScreenReport as ScreenRuntimeReport) || null,
       });
+      if (lyrics.length > 0) {
+        for (const listener of this.lyricSongsListeners) listener(lyrics);
+      }
+      if (lyricSync) {
+        this.emitLyricTick(lyricSync);
+      }
       this.reconcileRtcPeers(peers);
       return;
     }
@@ -379,6 +450,23 @@ export class XinyitongSyncClient {
 
     if (type === 'sync:inputs' && Array.isArray(msg.inputs)) {
       this.callbacks.onInputsSync?.(msg.inputs as InputSource[]);
+      return;
+    }
+
+    if (type === 'sync:lyrics' && Array.isArray(msg.lyrics)) {
+      const songs = msg.lyrics as LyricSong[];
+      this.callbacks.onLyricsSync?.(songs);
+      for (const listener of this.lyricSongsListeners) listener(songs);
+      return;
+    }
+
+    if (type === 'lyric:tick' && msg.snapshot) {
+      this.emitLyricTick(msg.snapshot as LyricSyncSnapshot);
+      return;
+    }
+
+    if (type === 'lyric:command' && msg.command) {
+      this.emitLyricCommand(msg.command as LyricControlCommand);
       return;
     }
 
@@ -414,6 +502,14 @@ export class XinyitongSyncClient {
       };
       for (const listener of this.updateProgressListeners) {
         listener(progress);
+      }
+      return;
+    }
+
+    if (type === 'model:pull_progress') {
+      const mp = msg as unknown as ServerModelPullProgress;
+      for (const listener of this.modelPullListeners) {
+        listener(mp);
       }
       return;
     }
@@ -507,6 +603,10 @@ export class XinyitongSyncClient {
         this.callbacks.onLiveSync?.(msg.liveState as LiveControlState);
       } else if (kind === 'standby:update' && msg.standbyConfig) {
         this.callbacks.onStandbySync?.(msg.standbyConfig as StandbyConfig);
+      } else if (kind === 'lyric:tick' && msg.snapshot) {
+        this.emitLyricTick(msg.snapshot as LyricSyncSnapshot);
+      } else if (kind === 'lyric:command' && msg.command) {
+        this.emitLyricCommand(msg.command as LyricControlCommand);
       } else if (kind === 'media:start' && typeof msg.mediaId === 'string') {
         session.incoming = {
           mediaId: msg.mediaId,
@@ -624,6 +724,43 @@ export class XinyitongSyncClient {
 
   pushInputs(inputs: InputSource[]): void {
     this.sendWs({ type: 'inputs:sync', inputs });
+  }
+
+  pushLyrics(lyrics: LyricSong[]): void {
+    this.sendWs({ type: 'lyrics:sync', lyrics });
+  }
+
+  sendLyricTick(snapshot: LyricSyncSnapshot): void {
+    const json = JSON.stringify({ kind: 'lyric:tick', snapshot });
+    let sentP2p = false;
+    for (const s of this.rtcSessions.values()) {
+      if (s.dc?.readyState === 'open') {
+        try {
+          s.dc.send(json);
+          sentP2p = true;
+        } catch {
+          // Ignore P2P transient error
+        }
+      }
+    }
+    if (!sentP2p) {
+      this.sendWs({ type: 'lyric:tick', snapshot });
+    }
+  }
+
+  sendLyricCommand(command: LyricControlCommand): void {
+    const json = JSON.stringify({ kind: 'lyric:command', command });
+    for (const s of this.rtcSessions.values()) {
+      if (s.dc?.readyState === 'open') {
+        try {
+          s.dc.send(json);
+        } catch {
+          // Ignore P2P transient error
+        }
+      }
+    }
+    this.sendWs({ type: 'lyric:command', command });
+    this.emitLyricCommand(command);
   }
 
   pushStandbyConfig(standbyConfig: StandbyConfig): void {
