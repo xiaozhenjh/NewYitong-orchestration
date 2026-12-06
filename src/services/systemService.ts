@@ -17,11 +17,35 @@ export interface UpdateConfig {
   downloadUrl: string | null;
 }
 
+export type UpdateStageStatus =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'backing_up'
+  | 'extracting'
+  | 'installing'
+  | 'building'
+  | 'ready'
+  | 'restarting'
+  | 'error';
+
 export interface UpdateProgress {
-  status: 'idle' | 'checking' | 'downloading' | 'applying' | 'ready' | 'restarting' | 'error';
+  status: UpdateStageStatus;
   progress: number;
   message: string;
   error?: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  targetVersion?: string;
+  updatedAt?: string;
+}
+
+export interface UpdateProgressResponse {
+  ok: boolean;
+  version: string;
+  startedAt: string;
+  isUpdateRunning: boolean;
+  updateProgress: UpdateProgress;
 }
 
 export interface SystemInfo {
@@ -38,6 +62,7 @@ export interface SystemInfo {
 
 export interface CheckUpdateResult {
   hasUpdate: boolean;
+  directPackage?: boolean;
   currentVersion: string;
   latestVersion: string;
   releaseNotes: string;
@@ -52,6 +77,16 @@ export async function getSystemInfo(serverUrl: string): Promise<SystemInfo> {
     throw new Error(`HTTP ${resp.status}`);
   }
   return (await resp.json()) as SystemInfo;
+}
+
+export async function getUpdateProgress(serverUrl: string): Promise<UpdateProgressResponse> {
+  const base = normalizeServerUrl(serverUrl);
+  if (!base) throw new Error('未配置服务器地址');
+  const resp = await fetch(`${base}/api/system/update/progress`);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as UpdateProgressResponse;
 }
 
 export async function saveUpdateConfig(
@@ -92,27 +127,33 @@ export async function checkServerUpdate(
 
 export async function applyServerUpdate(
   serverUrl: string,
-  downloadUrl?: string
-): Promise<{ ok: boolean; backupFile?: string }> {
+  downloadUrl?: string,
+  targetVersion?: string
+): Promise<{ ok: boolean; started?: boolean; message?: string }> {
   const base = normalizeServerUrl(serverUrl);
   if (!base) throw new Error('未配置服务器地址');
   const resp = await fetch(`${base}/api/system/update/apply`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ downloadUrl }),
+    body: JSON.stringify({ downloadUrl, targetVersion }),
   });
-  const data = (await resp.json()) as { ok: boolean; backupFile?: string; error?: string };
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    started?: boolean;
+    message?: string;
+    error?: string;
+  };
   if (!resp.ok) {
     throw new Error(data.error || `HTTP ${resp.status}`);
   }
-  return data;
+  return { ok: Boolean(data.ok), started: data.started, message: data.message };
 }
 
 export async function uploadServerUpdatePackage(
   serverUrl: string,
   file: File,
-  onProgress?: (progressPct: number) => void
-): Promise<{ ok: boolean; backupFile?: string }> {
+  onProgress?: (progressPct: number, loadedBytes: number, totalBytes: number) => void
+): Promise<{ ok: boolean; started?: boolean; message?: string }> {
   const base = normalizeServerUrl(serverUrl);
   if (!base) throw new Error('未配置服务器地址');
 
@@ -125,17 +166,21 @@ export async function uploadServerUpdatePackage(
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) {
         const pct = Math.round((e.loaded / e.total) * 100);
-        onProgress(pct);
+        onProgress(pct, e.loaded, e.total);
       }
     };
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          const res = JSON.parse(xhr.responseText) as { ok: boolean; backupFile?: string };
+          const res = JSON.parse(xhr.responseText) as {
+            ok: boolean;
+            started?: boolean;
+            message?: string;
+          };
           resolve(res);
         } catch {
-          resolve({ ok: true });
+          resolve({ ok: true, started: true });
         }
       } else {
         try {
@@ -155,7 +200,7 @@ export async function uploadServerUpdatePackage(
 export async function rollbackServerBackup(
   serverUrl: string,
   backupId: string
-): Promise<void> {
+): Promise<{ ok: boolean; started?: boolean; backupId?: string }> {
   const base = normalizeServerUrl(serverUrl);
   if (!base) throw new Error('未配置服务器地址');
   const resp = await fetch(`${base}/api/system/update/rollback`, {
@@ -163,10 +208,16 @@ export async function rollbackServerBackup(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ backupId }),
   });
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    started?: boolean;
+    backupId?: string;
+    error?: string;
+  };
   if (!resp.ok) {
-    const err = (await resp.json()) as { error?: string };
-    throw new Error(err.error || `HTTP ${resp.status}`);
+    throw new Error(data.error || `HTTP ${resp.status}`);
   }
+  return { ok: Boolean(data.ok), started: data.started, backupId: data.backupId };
 }
 
 export async function createServerBackup(serverUrl: string): Promise<BackupMeta> {

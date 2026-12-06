@@ -10,8 +10,34 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 type AppMode = 'director' | 'screen';
 
-const SERVER_VERSION = '1.3.0';
+function readCurrentVersion(): string {
+  try {
+    const verPath = path.resolve(process.cwd(), 'version.json');
+    if (fs.existsSync(verPath)) {
+      const parsed = JSON.parse(fs.readFileSync(verPath, 'utf8')) as { version?: string };
+      if (parsed?.version) return String(parsed.version).replace(/^v/i, '').trim();
+    }
+  } catch {
+    // Fallback to package.json
+  }
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (parsed?.version) return String(parsed.version).replace(/^v/i, '').trim();
+    }
+  } catch {
+    // Fallback
+  }
+  return '1.3.1';
+}
+
+const SERVER_VERSION = readCurrentVersion();
 const startedAt = new Date().toISOString();
+const IS_PROD_MODE =
+  process.env.NODE_ENV === 'production' ||
+  process.argv.includes('--prod') ||
+  process.argv.includes('--server-only');
 
 interface MediaFileMeta {
   mediaId: string;
@@ -108,11 +134,27 @@ export interface UpdateConfig {
   downloadUrl: string | null;
 }
 
+export type UpdateStageStatus =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'backing_up'
+  | 'extracting'
+  | 'installing'
+  | 'building'
+  | 'ready'
+  | 'restarting'
+  | 'error';
+
 export interface UpdateProgress {
-  status: 'idle' | 'checking' | 'downloading' | 'applying' | 'ready' | 'restarting' | 'error';
+  status: UpdateStageStatus;
   progress: number;
   message: string;
   error?: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  targetVersion?: string;
+  updatedAt?: string;
 }
 
 export interface BackupMeta {
@@ -124,7 +166,7 @@ export interface BackupMeta {
 }
 
 const DEFAULT_UPDATE_CONFIG: UpdateConfig = {
-  checkUrl: 'https://raw.githubusercontent.com/xinyitong/releases/main/version.json',
+  checkUrl: '',
   autoCheck: false,
   lastCheckedAt: null,
   latestVersion: null,
@@ -136,7 +178,10 @@ let updateProgress: UpdateProgress = {
   status: 'idle',
   progress: 0,
   message: '就绪',
+  updatedAt: new Date().toISOString(),
 };
+
+let isUpdateRunning = false;
 
 const ALLOWED_MEDIA_EXTENSIONS = new Set([
   '.mp4',
@@ -695,15 +740,35 @@ function applyLivePatch(
   return next;
 }
 
+const loadedUpdateConfig = readJsonSafe<Partial<UpdateConfig>>(UPDATE_CONFIG_FILE, {});
+const LEGACY_PLACEHOLDER_URL =
+  'https://raw.githubusercontent.com/xinyitong/releases/main/version.json';
+if (loadedUpdateConfig.checkUrl === LEGACY_PLACEHOLDER_URL) {
+  loadedUpdateConfig.checkUrl = '';
+}
+
 const updateConfig: UpdateConfig = {
   ...DEFAULT_UPDATE_CONFIG,
-  ...readJsonSafe<Partial<UpdateConfig>>(UPDATE_CONFIG_FILE, {}),
+  ...loadedUpdateConfig,
 };
+
+function emitUpdateProgress(next: UpdateProgress): void {
+  updateProgress = {
+    ...next,
+    progress: Math.max(0, Math.min(100, Math.round(next.progress))),
+    updatedAt: new Date().toISOString(),
+  };
+  broadcast({
+    type: 'update:progress',
+    updateProgress,
+  });
+}
 
 function compareSemver(v1: string, v2: string): number {
   const parse = (v: string) =>
     v
       .replace(/^v/i, '')
+      .split('-')[0]
       .split('.')
       .map((n) => parseInt(n, 10) || 0);
   const p1 = parse(v1);
@@ -715,6 +780,45 @@ function compareSemver(v1: string, v2: string): number {
     if (n1 < n2) return -1;
   }
   return 0;
+}
+
+function isBlockedHostOrIp(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  if (/^127\./.test(host)) return true;
+  if (/^169\.254\./.test(host)) return true;
+  if (/^fe80:/i.test(host) || /^fd00:ec2::254$/i.test(host)) return true;
+  return false;
+}
+
+function validateRemoteHttpUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('地址格式无效，请输入完整的 http:// 或 https:// 地址');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅支持 http 或 https 协议地址');
+  }
+  if (!parsed.hostname || isBlockedHostOrIp(parsed.hostname)) {
+    throw new Error('处于安全限制，禁止访问本机回环或云元数据地址');
+  }
+  return parsed;
+}
+
+function sanitizeBackupFileName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || path.basename(trimmed) !== trimmed) return null;
+  if (!/^[a-zA-Z0-9._-]{5,128}\.zip$/.test(trimmed)) return null;
+  return trimmed;
 }
 
 function listBackups(): BackupMeta[] {
@@ -748,6 +852,9 @@ async function createCodeBackup(versionTag = SERVER_VERSION): Promise<BackupMeta
 
   const filesToInclude = [
     'package.json',
+    'package-lock.json',
+    'version.json',
+    'metadata.json',
     'server.ts',
     'tsconfig.json',
     'vite.config.ts',
@@ -777,13 +884,11 @@ async function createCodeBackup(versionTag = SERVER_VERSION): Promise<BackupMeta
     }
   }
 
-  const srcDir = path.resolve(process.cwd(), 'src');
-  if (fs.existsSync(srcDir)) {
-    addDirToZip(srcDir, zip.folder('src')!);
-  }
-  const distDir = path.resolve(process.cwd(), 'dist');
-  if (fs.existsSync(distDir)) {
-    addDirToZip(distDir, zip.folder('dist')!);
+  for (const dirName of ['src', 'public', 'dist']) {
+    const dirPath = path.resolve(process.cwd(), dirName);
+    if (fs.existsSync(dirPath)) {
+      addDirToZip(dirPath, zip.folder(dirName)!);
+    }
   }
 
   const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
@@ -798,111 +903,535 @@ async function createCodeBackup(versionTag = SERVER_VERSION): Promise<BackupMeta
   };
 }
 
-async function applyZipPayload(buf: Buffer) {
+function getNpmCommand(): string {
+  return process.platform === 'win32' ? 'npm.cmd' : 'npm';
+}
+
+function runNpmStep(
+  args: string[],
+  timeoutMs: number
+): Promise<{ ok: boolean; errorOutput: string }> {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(getNpmCommand(), args, {
+        cwd: process.cwd(),
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      let stdout = '';
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore
+        }
+        resolve({ ok: false, errorOutput: '命令执行超时' });
+      }, timeoutMs);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout = (stdout + chunk.toString('utf8')).slice(-2000);
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr = (stderr + chunk.toString('utf8')).slice(-2000);
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({ ok: false, errorOutput: err.message });
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({
+          ok: code === 0,
+          errorOutput: (stderr || stdout).trim(),
+        });
+      });
+    } catch (err) {
+      resolve({
+        ok: false,
+        errorOutput: err instanceof Error ? err.message : '启动构建进程失败',
+      });
+    }
+  });
+}
+
+function readPackageDepsSnapshot(): string {
+  const pkg = readJsonSafe<{
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  }>(path.resolve(process.cwd(), 'package.json'), {});
+  return JSON.stringify({
+    dependencies: pkg.dependencies || {},
+    devDependencies: pkg.devDependencies || {},
+  });
+}
+
+function detectZipRootPrefix(entryPaths: string[]): string {
+  const normalized = entryPaths
+    .map((p) => p.replace(/\\/g, '/').replace(/^\/+/, ''))
+    .filter((p) => p && !p.startsWith('__MACOSX/') && path.basename(p) !== '.DS_Store');
+
+  if (normalized.length === 0) return '';
+
+  const firstSegments = new Set(normalized.map((p) => p.split('/')[0]).filter(Boolean));
+  if (firstSegments.size !== 1) return '';
+
+  const rootCandidate = Array.from(firstSegments)[0];
+  const prefix = `${rootCandidate}/`;
+  const allUnderRoot = normalized.every((p) => p === rootCandidate || p.startsWith(prefix));
+  if (!allUnderRoot) return '';
+
+  const coreMarkers = new Set([
+    `${prefix}package.json`,
+    `${prefix}server.ts`,
+    `${prefix}version.json`,
+    `${prefix}index.html`,
+  ]);
+  const hasCoreMarker = normalized.some(
+    (p) =>
+      coreMarkers.has(p) ||
+      p.startsWith(`${prefix}src/`) ||
+      p.startsWith(`${prefix}dist/`)
+  );
+
+  return hasCoreMarker ? prefix : '';
+}
+
+async function applyZipPayload(
+  buf: Buffer,
+  options?: { createBackup?: boolean; targetVersion?: string }
+): Promise<{ backup: BackupMeta | null; newVersion: string }> {
+  if (buf.length < 22 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+    throw new Error('文件不是有效的 ZIP 压缩包');
+  }
+
   const zip = await JSZip.loadAsync(buf);
-  const entries = Object.keys(zip.files);
-  if (entries.length === 0) {
+  const allKeys = Object.keys(zip.files);
+  const stripPrefix = detectZipRootPrefix(allKeys);
+
+  const fileEntries: Array<{ relPath: string; file: JSZip.JSZipObject }> = [];
+  for (const [rawKey, file] of Object.entries(zip.files)) {
+    if (file.dir) continue;
+    const cleanKey = rawKey.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanKey || cleanKey.startsWith('__MACOSX/') || path.basename(cleanKey) === '.DS_Store') {
+      continue;
+    }
+    const relPath =
+      stripPrefix && cleanKey.startsWith(stripPrefix)
+        ? cleanKey.slice(stripPrefix.length)
+        : cleanKey;
+    if (!relPath) continue;
+    fileEntries.push({ relPath, file });
+  }
+
+  if (fileEntries.length === 0) {
     throw new Error('升级包为空');
   }
 
-  // 1. Create a safety backup of current codebase
-  const backup = await createCodeBackup(SERVER_VERSION);
+  const hasAppContent = fileEntries.some(
+    ({ relPath }) =>
+      relPath === 'package.json' ||
+      relPath === 'server.ts' ||
+      relPath === 'version.json' ||
+      relPath === 'index.html' ||
+      relPath.startsWith('src/') ||
+      relPath.startsWith('dist/')
+  );
+  if (!hasAppContent) {
+    throw new Error('升级包结构异常：未检测到新艺通程序文件');
+  }
 
-  // 2. Extract files with Zip Slip containment checks
-  for (const [relPath, file] of Object.entries(zip.files)) {
-    if (file.dir) continue;
-    const target = path.resolve(process.cwd(), relPath);
-
-    // Strict containment inside process.cwd()
-    if (!target.startsWith(process.cwd() + path.sep)) {
+  // Validate all entry paths BEFORE writing any file
+  const cwd = process.cwd();
+  for (const { relPath } of fileEntries) {
+    const target = path.resolve(cwd, relPath);
+    if (!target.startsWith(cwd + path.sep)) {
       throw new Error(`非法路径穿透尝试: ${relPath}`);
     }
+  }
 
-    // Protect user data & media directory from being overwritten by update
-    if (target.startsWith(DATA_DIR + path.sep) || target === DATA_DIR) {
+  // 1. Create a safety backup of current codebase
+  let backup: BackupMeta | null = null;
+  if (options?.createBackup !== false) {
+    emitUpdateProgress({
+      status: 'backing_up',
+      progress: 48,
+      message: `正在备份当前版本 v${SERVER_VERSION}...`,
+      targetVersion: options?.targetVersion,
+    });
+    backup = await createCodeBackup(SERVER_VERSION);
+  }
+
+  const prevDepsSnapshot = readPackageDepsSnapshot();
+
+  // 2. Extract files with progress feedback
+  let extracted = 0;
+  let touchedFrontendSource = false;
+  let zipIncludedDist = false;
+
+  for (const { relPath, file } of fileEntries) {
+    const target = path.resolve(cwd, relPath);
+
+    // Protect runtime data, dependencies, and git metadata
+    if (
+      target.startsWith(DATA_DIR + path.sep) ||
+      target === DATA_DIR ||
+      relPath === 'node_modules' ||
+      relPath.startsWith('node_modules/') ||
+      relPath === '.git' ||
+      relPath.startsWith('.git/')
+    ) {
       continue;
+    }
+
+    if (
+      relPath.startsWith('src/') ||
+      relPath === 'index.html' ||
+      relPath === 'vite.config.ts' ||
+      relPath === 'tsconfig.json'
+    ) {
+      touchedFrontendSource = true;
+    }
+    if (relPath === 'dist/index.html') {
+      zipIncludedDist = true;
     }
 
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const content = await file.async('nodebuffer');
     fs.writeFileSync(target, content);
+
+    extracted += 1;
+    if (extracted === fileEntries.length || extracted % 8 === 0) {
+      const pct = 55 + Math.round((extracted / fileEntries.length) * 17);
+      emitUpdateProgress({
+        status: 'extracting',
+        progress: pct,
+        message: `正在校验并解压文件 (${extracted}/${fileEntries.length})...`,
+        targetVersion: options?.targetVersion,
+      });
+    }
   }
 
-  return backup;
+  // 3. Install dependencies if package.json dependencies changed
+  const nextDepsSnapshot = readPackageDepsSnapshot();
+  const nodeModulesExists = fs.existsSync(path.resolve(cwd, 'node_modules'));
+  if (prevDepsSnapshot !== nextDepsSnapshot || !nodeModulesExists) {
+    emitUpdateProgress({
+      status: 'installing',
+      progress: 75,
+      message: '检测到依赖变化，正在安装运行依赖...',
+      targetVersion: options?.targetVersion,
+    });
+    const npmRes = await runNpmStep(['install', '--no-audit', '--no-fund'], 180000);
+    if (!npmRes.ok) {
+      throw new Error(`安装依赖失败: ${npmRes.errorOutput || '请检查网络连接或恢复备份'}`);
+    }
+  }
+
+  // 4. Rebuild production static bundle if source changed without prebuilt dist/
+  const hasDistOnDisk = fs.existsSync(path.resolve(cwd, 'dist'));
+  if (touchedFrontendSource && !zipIncludedDist && (IS_PROD_MODE || hasDistOnDisk)) {
+    emitUpdateProgress({
+      status: 'building',
+      progress: 86,
+      message: '正在编译新版前端资源...',
+      targetVersion: options?.targetVersion,
+    });
+    const buildRes = await runNpmStep(['run', 'build'], 180000);
+    if (!buildRes.ok) {
+      throw new Error(`编译前端失败: ${buildRes.errorOutput || '构建异常，请恢复备份'}`);
+    }
+  }
+
+  const newVersion = readCurrentVersion();
+  return { backup, newVersion };
+}
+
+async function resolveGithubOrRemoteManifest(
+  targetUrl: string
+): Promise<{
+  version: string;
+  notes: string;
+  downloadUrl: string;
+  directPackage?: boolean;
+}> {
+  const parsed = validateRemoteHttpUrl(targetUrl);
+
+  // Direct .zip link
+  if (parsed.pathname.toLowerCase().endsWith('.zip')) {
+    const nameMatch = path.basename(parsed.pathname).match(/v?(\d+\.\d+\.\d+)/i);
+    return {
+      version: nameMatch ? nameMatch[1] : SERVER_VERSION,
+      notes: '直链更新包，可直接安装并自动备份当前版本。',
+      downloadUrl: parsed.toString(),
+      directPackage: true,
+    };
+  }
+
+  // Convert GitHub repository page URLs into API release checks
+  let fetchUrl = parsed.toString();
+  let githubRepoSlug: string | null = null;
+  if (parsed.hostname.toLowerCase() === 'github.com') {
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      githubRepoSlug = `${parts[0]}/${parts[1].replace(/\.git$/i, '')}`;
+      if (parts.length === 2 || (parts.length === 3 && parts[2] === 'releases')) {
+        fetchUrl = `https://api.github.com/repos/${githubRepoSlug}/releases/latest`;
+      }
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const resp = await fetch(fetchUrl, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json, application/vnd.github+json, */*',
+        'User-Agent': 'Xinyitong-Updater/1.0',
+      },
+    });
+    clearTimeout(timer);
+
+    // If GitHub repo has no releases yet, fall back to default branch archive ZIP
+    if (resp.status === 404 && githubRepoSlug) {
+      const repoResp = await fetch(`https://api.github.com/repos/${githubRepoSlug}`, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'Xinyitong-Updater/1.0',
+        },
+      });
+      if (repoResp.ok) {
+        const repoData = (await repoResp.json()) as { default_branch?: string };
+        const branch = repoData.default_branch || 'main';
+        return {
+          version: SERVER_VERSION,
+          notes: `已关联仓库 ${githubRepoSlug} (${branch} 分支源码包)`,
+          downloadUrl: `https://codeload.github.com/${githubRepoSlug}/zip/refs/heads/${branch}`,
+          directPackage: true,
+        };
+      }
+    }
+
+    if (!resp.ok) {
+      throw new Error(`更新源响应错误: HTTP ${resp.status}`);
+    }
+
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (
+      contentType.includes('application/zip') ||
+      contentType.includes('application/x-zip') ||
+      contentType.includes('application/octet-stream')
+    ) {
+      return {
+        version: SERVER_VERSION,
+        notes: '直链更新包，可直接安装并自动备份当前版本。',
+        downloadUrl: fetchUrl,
+        directPackage: true,
+      };
+    }
+
+    const rawJson = (await resp.json()) as unknown;
+    const item = Array.isArray(rawJson)
+      ? ((rawJson.find(
+          (entry: Record<string, unknown>) => entry && entry.draft !== true
+        ) || rawJson[0] || {}) as Record<string, unknown>)
+      : ((rawJson || {}) as Record<string, unknown>);
+
+    const versionRaw =
+      (typeof item.version === 'string' && item.version) ||
+      (typeof item.latestVersion === 'string' && item.latestVersion) ||
+      (typeof item.tag_name === 'string' && item.tag_name) ||
+      SERVER_VERSION;
+    const latest = versionRaw.replace(/^v/i, '').trim() || SERVER_VERSION;
+
+    const notes =
+      (typeof item.releaseNotes === 'string' && item.releaseNotes) ||
+      (typeof item.body === 'string' && item.body) ||
+      '常规优化与稳定性提升';
+
+    let dlUrl = typeof item.downloadUrl === 'string' ? item.downloadUrl.trim() : '';
+    if (!dlUrl && Array.isArray(item.assets)) {
+      const zipAsset = (
+        item.assets as Array<{ browser_download_url?: string; name?: string }>
+      ).find((a) => a.name?.toLowerCase().endsWith('.zip'));
+      if (zipAsset?.browser_download_url) {
+        dlUrl = zipAsset.browser_download_url;
+      }
+    }
+    if (!dlUrl && typeof item.zipball_url === 'string') {
+      dlUrl = item.zipball_url;
+    }
+
+    if (dlUrl) {
+      dlUrl = new URL(dlUrl, fetchUrl).toString();
+    }
+
+    return { version: latest, notes, downloadUrl: dlUrl };
+  } catch (err) {
+    clearTimeout(timer);
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('连接更新源超时，请检查网络或代理');
+    }
+    throw err;
+  }
 }
 
 async function checkRemoteUpdate(customUrl?: string): Promise<{
   hasUpdate: boolean;
+  directPackage?: boolean;
   currentVersion: string;
   latestVersion: string;
   releaseNotes: string;
   downloadUrl: string;
 }> {
-  const targetUrl = customUrl || updateConfig.checkUrl;
+  const targetUrl = (customUrl ?? updateConfig.checkUrl ?? '').trim();
   if (!targetUrl) {
-    throw new Error('未配置更新源地址');
+    throw new Error('未配置更新源地址，请填写 version.json、GitHub 仓库或升级包直链');
   }
 
-  updateProgress = { status: 'checking', progress: 10, message: '正在检查最新版本...' };
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  emitUpdateProgress({ status: 'checking', progress: 15, message: '正在连接更新源...' });
 
   try {
-    const resp = await fetch(targetUrl, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!resp.ok) {
-      throw new Error(`更新源响应错误: HTTP ${resp.status}`);
-    }
-    const data = (await resp.json()) as {
-      version?: string;
-      tag_name?: string;
-      latestVersion?: string;
-      releaseNotes?: string;
-      body?: string;
-      downloadUrl?: string;
-      assets?: Array<{ browser_download_url?: string; name?: string }>;
-    };
+    const resolved = await resolveGithubOrRemoteManifest(targetUrl);
+    const hasNewerSemver = compareSemver(resolved.version, SERVER_VERSION) > 0;
+    const hasUpdate = Boolean(resolved.directPackage || hasNewerSemver);
 
-    const latest =
-      data.version ||
-      data.latestVersion ||
-      data.tag_name?.replace(/^v/i, '') ||
-      SERVER_VERSION;
-    const notes = data.releaseNotes || data.body || '常规优化与稳定性提升';
-    let dlUrl = data.downloadUrl || '';
-
-    if (!dlUrl && Array.isArray(data.assets)) {
-      const zipAsset = data.assets.find((a) => a.name?.endsWith('.zip'));
-      if (zipAsset?.browser_download_url) {
-        dlUrl = zipAsset.browser_download_url;
-      }
-    }
-
-    const hasUpdate = compareSemver(latest, SERVER_VERSION) > 0;
     updateConfig.lastCheckedAt = new Date().toISOString();
-    updateConfig.latestVersion = latest;
-    updateConfig.releaseNotes = notes;
-    updateConfig.downloadUrl = dlUrl;
+    updateConfig.latestVersion = resolved.version;
+    updateConfig.releaseNotes = resolved.notes;
+    updateConfig.downloadUrl = resolved.downloadUrl;
     writeJsonAtomic(UPDATE_CONFIG_FILE, updateConfig);
 
-    updateProgress = {
+    emitUpdateProgress({
       status: 'idle',
-      progress: 100,
-      message: hasUpdate ? `发现新版本 v${latest}` : '已是最新版本',
-    };
+      progress: 0,
+      message: resolved.directPackage
+        ? '已就绪，可安装直链升级包'
+        : hasUpdate
+          ? `发现新版本 v${resolved.version}`
+          : '已是最新版本',
+    });
 
     return {
       hasUpdate,
+      directPackage: resolved.directPackage,
       currentVersion: SERVER_VERSION,
-      latestVersion: latest,
-      releaseNotes: notes,
-      downloadUrl: dlUrl,
+      latestVersion: resolved.version,
+      releaseNotes: resolved.notes,
+      downloadUrl: resolved.downloadUrl,
     };
   } catch (err) {
-    clearTimeout(timer);
     const msg = err instanceof Error ? err.message : '检查更新失败';
-    updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
+    emitUpdateProgress({ status: 'error', progress: 0, message: msg, error: msg });
     throw new Error(msg);
+  }
+}
+
+async function downloadZipWithProgress(
+  downloadUrl: string,
+  targetVersion?: string
+): Promise<Buffer> {
+  const validated = validateRemoteHttpUrl(downloadUrl);
+  const MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 180000);
+
+  try {
+    emitUpdateProgress({
+      status: 'downloading',
+      progress: 5,
+      message: '正在连接下载服务器...',
+      downloadedBytes: 0,
+      totalBytes: 0,
+      targetVersion,
+    });
+
+    const resp = await fetch(validated.toString(), {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Xinyitong-Updater/1.0',
+        Accept: 'application/zip, application/octet-stream, */*',
+      },
+    });
+
+    if (!resp.ok) {
+      throw new Error(`下载更新包失败: HTTP ${resp.status}`);
+    }
+
+    const totalBytes = Number(resp.headers.get('content-length') || 0);
+    if (totalBytes > MAX_DOWNLOAD_BYTES) {
+      throw new Error('升级包超过 250MB 大小限制');
+    }
+
+    if (!resp.body) {
+      const arrayBuf = await resp.arrayBuffer();
+      const buf = Buffer.from(arrayBuf);
+      emitUpdateProgress({
+        status: 'downloading',
+        progress: 45,
+        message: `下载完成 (${(buf.length / (1024 * 1024)).toFixed(1)} MB)`,
+        downloadedBytes: buf.length,
+        totalBytes: buf.length,
+        targetVersion,
+      });
+      return buf;
+    }
+
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let downloadedBytes = 0;
+    let lastEmitAt = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+
+      downloadedBytes += value.length;
+      if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
+        await reader.cancel();
+        throw new Error('升级包超过 250MB 大小限制');
+      }
+      chunks.push(Buffer.from(value));
+
+      const now = Date.now();
+      if (now - lastEmitAt >= 150) {
+        lastEmitAt = now;
+        const pct =
+          totalBytes > 0
+            ? 5 + Math.round((downloadedBytes / totalBytes) * 40)
+            : Math.min(42, 8 + Math.round(downloadedBytes / (512 * 1024)));
+        const dlMb = (downloadedBytes / (1024 * 1024)).toFixed(1);
+        const totalMb = totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : ' MB';
+        emitUpdateProgress({
+          status: 'downloading',
+          progress: pct,
+          message: `正在下载更新包 (${dlMb}${totalMb})...`,
+          downloadedBytes,
+          totalBytes: totalBytes || undefined,
+          targetVersion,
+        });
+      }
+    }
+
+    const fullBuf = Buffer.concat(chunks);
+    emitUpdateProgress({
+      status: 'downloading',
+      progress: 45,
+      message: `下载完成 (${(fullBuf.length / (1024 * 1024)).toFixed(1)} MB)`,
+      downloadedBytes: fullBuf.length,
+      totalBytes: fullBuf.length,
+      targetVersion,
+    });
+    return fullBuf;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('下载更新包超时，请检查网络状况后重试');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1496,31 +2025,69 @@ async function startServer() {
     res.json({ ok: true, liveState: next });
   });
 
-  function triggerServerRestart() {
+  let restartScheduled = false;
+  function triggerServerRestart(targetVersion?: string) {
+    if (restartScheduled) return;
+    restartScheduled = true;
+
     broadcast({
       type: 'server:restarting',
       message: '服务端升级完成，正在重启服务...',
+      targetVersion,
     });
-    updateProgress = { status: 'restarting', progress: 100, message: '服务重启中...' };
+    emitUpdateProgress({
+      status: 'restarting',
+      progress: 100,
+      message: '正在重启服务，请等待重连...',
+      targetVersion,
+    });
+
     setTimeout(() => {
+      let spawned = false;
+      const spawnReplacementAndExit = () => {
+        if (spawned) return;
+        spawned = true;
+        try {
+          const child = spawn(process.argv[0], process.argv.slice(1), {
+            env: process.env,
+            cwd: process.cwd(),
+            detached: true,
+            stdio: 'inherit',
+          });
+          child.unref();
+        } catch {
+          // Ignore spawn error
+        }
+        process.exit(0);
+      };
+
+      // Close all WebSocket connections so server.close releases port 3000 cleanly
+      for (const conn of clients.values()) {
+        try {
+          conn.ws.close(1012, 'Server restarting');
+        } catch {
+          // Ignore
+        }
+      }
       try {
-        server.close();
+        wss.close();
       } catch {
         // Ignore
       }
       try {
-        const child = spawn(process.argv[0], process.argv.slice(1), {
-          env: process.env,
-          cwd: process.cwd(),
-          detached: true,
-          stdio: 'inherit',
+        if (typeof (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections === 'function') {
+          (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections!();
+        }
+        server.close(() => {
+          spawnReplacementAndExit();
         });
-        child.unref();
       } catch {
-        // Ignore spawn error
+        spawnReplacementAndExit();
       }
-      process.exit(0);
-    }, 1200);
+
+      // Safety fallback in case a keep-alive handle delays server.close callback
+      setTimeout(spawnReplacementAndExit, 2000);
+    }, 450);
   }
 
   // System Info & Update Management Endpoints
@@ -1535,6 +2102,16 @@ async function startServer() {
       updateConfig,
       updateProgress,
       backups: listBackups(),
+    });
+  });
+
+  app.get('/api/system/update/progress', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      version: SERVER_VERSION,
+      startedAt,
+      isUpdateRunning,
+      updateProgress,
     });
   });
 
@@ -1566,90 +2143,194 @@ async function startServer() {
   });
 
   app.post('/api/system/update/apply', async (req: Request, res: Response) => {
-    const downloadUrl =
-      typeof req.body?.downloadUrl === 'string' && req.body.downloadUrl.trim()
-        ? req.body.downloadUrl.trim()
-        : updateConfig.downloadUrl;
-
-    if (!downloadUrl) {
-      res.status(400).json({ error: '缺少更新包下载地址' });
+    if (isUpdateRunning) {
+      res.status(409).json({ error: '已有升级任务正在进行中' });
       return;
     }
 
-    updateProgress = { status: 'downloading', progress: 20, message: '正在下载升级包...' };
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 60000);
-      const resp = await fetch(downloadUrl, { signal: controller.signal });
-      clearTimeout(timer);
+    let downloadUrl =
+      typeof req.body?.downloadUrl === 'string' && req.body.downloadUrl.trim()
+        ? req.body.downloadUrl.trim()
+        : (updateConfig.downloadUrl || '');
 
-      if (!resp.ok) {
-        throw new Error(`下载更新包失败: HTTP ${resp.status}`);
-      }
-
-      updateProgress = { status: 'applying', progress: 70, message: '正在备份并应用更新...' };
-      const arrayBuf = await resp.arrayBuffer();
-      const buf = Buffer.from(arrayBuf);
-      const backup = await applyZipPayload(buf);
-
-      updateProgress = { status: 'ready', progress: 95, message: '更新已就绪，正在重启服务...' };
-      res.json({ ok: true, backupFile: backup.fileName });
-      triggerServerRestart();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '应用更新失败';
-      updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
-      res.status(500).json({ error: msg });
+    if (!downloadUrl) {
+      res.status(400).json({ error: '缺少升级包下载地址，请先检查更新或输入直链' });
+      return;
     }
+
+    try {
+      validateRemoteHttpUrl(downloadUrl);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '下载地址无效' });
+      return;
+    }
+
+    const targetVersionHint =
+      typeof req.body?.targetVersion === 'string' && req.body.targetVersion.trim()
+        ? req.body.targetVersion.trim()
+        : updateConfig.latestVersion || undefined;
+
+    isUpdateRunning = true;
+    emitUpdateProgress({
+      status: 'downloading',
+      progress: 3,
+      message: '准备在线升级任务...',
+      targetVersion: targetVersionHint,
+    });
+    res.status(202).json({ ok: true, started: true, message: '已启动在线升级' });
+
+    void (async () => {
+      try {
+        // Resolve GitHub repo/manifest URLs if user pasted a non-.zip link directly
+        const parsed = new URL(downloadUrl);
+        if (
+          parsed.hostname.toLowerCase() === 'github.com' &&
+          !parsed.pathname.toLowerCase().endsWith('.zip')
+        ) {
+          emitUpdateProgress({
+            status: 'checking',
+            progress: 4,
+            message: '正在解析 GitHub 更新包地址...',
+            targetVersion: targetVersionHint,
+          });
+          const resolved = await resolveGithubOrRemoteManifest(downloadUrl);
+          if (!resolved.downloadUrl) {
+            throw new Error('未能从该地址解析出可下载的 ZIP 更新包');
+          }
+          downloadUrl = resolved.downloadUrl;
+        }
+
+        const buf = await downloadZipWithProgress(downloadUrl, targetVersionHint);
+        const result = await applyZipPayload(buf, {
+          createBackup: true,
+          targetVersion: targetVersionHint,
+        });
+
+        emitUpdateProgress({
+          status: 'ready',
+          progress: 96,
+          message: `更新包已就绪 (v${result.newVersion})，准备重启服务...`,
+          targetVersion: result.newVersion,
+        });
+        isUpdateRunning = false;
+        triggerServerRestart(result.newVersion);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '在线升级失败';
+        emitUpdateProgress({
+          status: 'error',
+          progress: 0,
+          message: msg,
+          error: msg,
+        });
+        isUpdateRunning = false;
+      }
+    })();
   });
 
-  // Direct offline update package upload (supports up to 200MB)
+  // Direct offline update package upload (supports up to 250MB)
   app.post('/api/system/update/upload', (req: Request, res: Response) => {
-    updateProgress = { status: 'downloading', progress: 30, message: '正在接收升级包...' };
+    if (isUpdateRunning) {
+      res.status(409).json({ error: '已有升级任务正在进行中' });
+      return;
+    }
+
+    isUpdateRunning = true;
+    const totalExpected = Number(req.headers['content-length'] || 0);
+    emitUpdateProgress({
+      status: 'downloading',
+      progress: 4,
+      message: '正在接收本地升级包...',
+      downloadedBytes: 0,
+      totalBytes: totalExpected || undefined,
+    });
+
     const chunks: Buffer[] = [];
     let totalBytes = 0;
-    const MAX_ZIP_BYTES = 200 * 1024 * 1024;
+    const MAX_ZIP_BYTES = 250 * 1024 * 1024;
     let aborted = false;
+    let lastEmitAt = 0;
 
     req.on('data', (chunk: Buffer) => {
       totalBytes += chunk.length;
       if (totalBytes > MAX_ZIP_BYTES) {
         aborted = true;
         req.destroy();
-        updateProgress = { status: 'error', progress: 0, message: '升级包超过 200MB 限制' };
-        res.status(413).json({ error: '升级包超过 200MB 限制' });
+        emitUpdateProgress({
+          status: 'error',
+          progress: 0,
+          message: '升级包超过 250MB 限制',
+          error: '升级包超过 250MB 限制',
+        });
+        isUpdateRunning = false;
+        res.status(413).json({ error: '升级包超过 250MB 限制' });
         return;
       }
       chunks.push(chunk);
+
+      const now = Date.now();
+      if (now - lastEmitAt >= 150) {
+        lastEmitAt = now;
+        const pct =
+          totalExpected > 0
+            ? 4 + Math.round((totalBytes / totalExpected) * 41)
+            : Math.min(42, 8 + Math.round(totalBytes / (512 * 1024)));
+        emitUpdateProgress({
+          status: 'downloading',
+          progress: pct,
+          message: `正在上传升级包 (${(totalBytes / (1024 * 1024)).toFixed(1)} MB)...`,
+          downloadedBytes: totalBytes,
+          totalBytes: totalExpected || undefined,
+        });
+      }
     });
 
-    req.on('end', async () => {
+    req.on('end', () => {
       if (aborted) return;
-      updateProgress = { status: 'applying', progress: 75, message: '正在解压并替换文件...' };
-      try {
-        const buf = Buffer.concat(chunks);
-        const backup = await applyZipPayload(buf);
-        updateProgress = { status: 'ready', progress: 95, message: '升级包已安装，重启中...' };
-        res.json({ ok: true, backupFile: backup.fileName });
-        triggerServerRestart();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '解压升级包失败';
-        updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
-        res.status(500).json({ error: msg });
-      }
+      const buf = Buffer.concat(chunks);
+      res.status(202).json({ ok: true, started: true, message: '升级包已接收，正在后台部署' });
+
+      void (async () => {
+        try {
+          const result = await applyZipPayload(buf, { createBackup: true });
+          emitUpdateProgress({
+            status: 'ready',
+            progress: 96,
+            message: `升级包部署完成 (v${result.newVersion})，正在重启服务...`,
+            targetVersion: result.newVersion,
+          });
+          isUpdateRunning = false;
+          triggerServerRestart(result.newVersion);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '解压升级包失败';
+          emitUpdateProgress({ status: 'error', progress: 0, message: msg, error: msg });
+          isUpdateRunning = false;
+        }
+      })();
     });
 
     req.on('error', () => {
       if (!aborted) {
-        updateProgress = { status: 'error', progress: 0, message: '传输中断' };
-        res.status(500).json({ error: '传输中断' });
+        emitUpdateProgress({
+          status: 'error',
+          progress: 0,
+          message: '升级包传输中断',
+          error: '升级包传输中断',
+        });
+        isUpdateRunning = false;
+        res.status(500).json({ error: '升级包传输中断' });
       }
     });
   });
 
   // Rollback to a previous backup
-  app.post('/api/system/update/rollback', async (req: Request, res: Response) => {
-    const backupId = sanitizeMediaId(String(req.body?.backupId || ''));
-    if (!backupId || !backupId.endsWith('.zip')) {
+  app.post('/api/system/update/rollback', (req: Request, res: Response) => {
+    if (isUpdateRunning) {
+      res.status(409).json({ error: '已有升级或回滚任务正在进行中' });
+      return;
+    }
+
+    const backupId = sanitizeBackupFileName(String(req.body?.backupId || ''));
+    if (!backupId) {
       res.status(400).json({ error: '无效的备份文件标识' });
       return;
     }
@@ -1660,18 +2341,32 @@ async function startServer() {
       return;
     }
 
-    updateProgress = { status: 'applying', progress: 50, message: '正在恢复历史备份...' };
-    try {
-      const buf = fs.readFileSync(backupPath);
-      await applyZipPayload(buf);
-      updateProgress = { status: 'ready', progress: 95, message: '已回滚，正在重启服务...' };
-      res.json({ ok: true, backupId });
-      triggerServerRestart();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '回滚失败';
-      updateProgress = { status: 'error', progress: 0, message: msg, error: msg };
-      res.status(500).json({ error: msg });
-    }
+    isUpdateRunning = true;
+    emitUpdateProgress({
+      status: 'extracting',
+      progress: 50,
+      message: `正在恢复历史备份 ${backupId}...`,
+    });
+    res.status(202).json({ ok: true, started: true, backupId });
+
+    void (async () => {
+      try {
+        const buf = fs.readFileSync(backupPath);
+        const result = await applyZipPayload(buf, { createBackup: false });
+        emitUpdateProgress({
+          status: 'ready',
+          progress: 96,
+          message: `已恢复至备份版本 (v${result.newVersion})，正在重启服务...`,
+          targetVersion: result.newVersion,
+        });
+        isUpdateRunning = false;
+        triggerServerRestart(result.newVersion);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '回滚失败';
+        emitUpdateProgress({ status: 'error', progress: 0, message: msg, error: msg });
+        isUpdateRunning = false;
+      }
+    })();
   });
 
   // Create manual backup snapshot
@@ -1703,7 +2398,7 @@ async function startServer() {
   // Graceful restart trigger
   app.post('/api/system/restart', (_req: Request, res: Response) => {
     res.json({ ok: true, message: '服务端即将重启' });
-    triggerServerRestart();
+    triggerServerRestart(SERVER_VERSION);
   });
   const wss = new WebSocketServer({ server, path: '/ws' });
 
@@ -1874,12 +2569,7 @@ async function startServer() {
   });
 
   // Frontend Hosting (Vite Middleware in Dev, Static Dist in Prod)
-  const isProd =
-    process.env.NODE_ENV === 'production' ||
-    process.argv.includes('--prod') ||
-    process.argv.includes('--server-only');
-
-  if (!isProd) {
+  if (!IS_PROD_MODE) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },

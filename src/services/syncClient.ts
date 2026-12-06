@@ -10,6 +10,7 @@ import {
 } from '../types/program';
 import { getMediaRecord, saveMediaBlob, setMediaServerBaseUrl } from './mediaStore';
 import { getOrCreateClientId, normalizeServerUrl, toWebSocketUrl } from './startupConfig';
+import type { UpdateProgress } from './systemService';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
 
@@ -149,9 +150,17 @@ export class XinyitongSyncClient {
   private disposed = false;
   private callbacks: SyncCallbacks = {};
   private rtcSessions = new Map<string, PeerRtcSession>();
+  private updateProgressListeners = new Set<(progress: UpdateProgress) => void>();
 
   setCallbacks(cb: SyncCallbacks): void {
     this.callbacks = cb;
+  }
+
+  subscribeUpdateProgress(listener: (progress: UpdateProgress) => void): () => void {
+    this.updateProgressListeners.add(listener);
+    return () => {
+      this.updateProgressListeners.delete(listener);
+    };
   }
 
   getClientId(): string {
@@ -385,6 +394,27 @@ export class XinyitongSyncClient {
 
     if (type === 'screen:telemetry' && msg.report) {
       this.callbacks.onScreenTelemetry?.(msg.report as ScreenRuntimeReport);
+      return;
+    }
+
+    if (type === 'update:progress' && msg.updateProgress) {
+      const progress = msg.updateProgress as UpdateProgress;
+      for (const listener of this.updateProgressListeners) {
+        listener(progress);
+      }
+      return;
+    }
+
+    if (type === 'server:restarting') {
+      const progress: UpdateProgress = {
+        status: 'restarting',
+        progress: 100,
+        message: typeof msg.message === 'string' ? msg.message : '服务端正在重启，请等待重连...',
+        targetVersion: typeof msg.targetVersion === 'string' ? msg.targetVersion : undefined,
+      };
+      for (const listener of this.updateProgressListeners) {
+        listener(progress);
+      }
       return;
     }
 
