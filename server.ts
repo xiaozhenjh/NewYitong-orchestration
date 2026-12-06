@@ -5,6 +5,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import { createRequire } from 'module';
 import JSZip from 'jszip';
 import { WebSocketServer, WebSocket } from 'ws';
 
@@ -29,7 +30,7 @@ function readCurrentVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.3.5';
+  return '1.3.6';
 }
 
 const SERVER_VERSION = readCurrentVersion();
@@ -120,7 +121,29 @@ const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const UPDATE_DIR = path.resolve(DATA_DIR, 'updates');
 const HTML_BUNDLES_DIR = path.resolve(DATA_DIR, 'html-bundles');
 const MODELS_DIR = path.resolve(DATA_DIR, 'models');
-const ORT_WASM_DIR = path.resolve(process.cwd(), 'node_modules', 'onnxruntime-web', 'dist');
+
+function resolveOrtWasmDir(): string {
+  const candidates = [
+    path.resolve(process.cwd(), 'node_modules', 'onnxruntime-web', 'dist'),
+    path.resolve(process.cwd(), 'dist', 'ort-wasm'),
+    path.resolve(process.cwd(), 'public', 'ort-wasm'),
+  ];
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve('onnxruntime-web/package.json');
+    candidates.unshift(path.join(path.dirname(pkgPath), 'dist'));
+  } catch {
+    // Ignore require resolution fallback
+  }
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'ort-wasm-simd-threaded.wasm'))) {
+      return dir;
+    }
+  }
+  return candidates[0];
+}
+
+const ORT_WASM_DIR = resolveOrtWasmDir();
 
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 const ASSETS_FILE = path.join(DATA_DIR, 'assets.json');
@@ -2446,21 +2469,37 @@ async function startServer() {
   });
 
   // Domestic / Offline ONNX Model & WASM Runtime Hosting
-  app.get('/api/models/ort-wasm/:fileName', (req: Request, res: Response) => {
+  const serveOrtWasmAsset = (req: Request, res: Response) => {
     const fileName = sanitizeModelFileName(String(req.params.fileName || ''));
     if (!fileName || (!fileName.endsWith('.wasm') && !fileName.endsWith('.mjs'))) {
       res.status(400).send('Invalid runtime asset name');
       return;
     }
-    const targetPath = resolveSafePathInDir(ORT_WASM_DIR, fileName);
+    const runtimeDir = fs.existsSync(path.join(ORT_WASM_DIR, fileName))
+      ? ORT_WASM_DIR
+      : resolveOrtWasmDir();
+    const targetPath = resolveSafePathInDir(runtimeDir, fileName);
     if (!targetPath || !fs.existsSync(targetPath)) {
       res.status(404).send('WASM runtime asset not found');
       return;
     }
-    res.setHeader('Content-Type', resolveMediaMime(targetPath));
+    const stat = fs.statSync(targetPath);
+    const mime = fileName.endsWith('.wasm')
+      ? 'application/wasm'
+      : 'application/javascript; charset=utf-8';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
     fs.createReadStream(targetPath).pipe(res);
-  });
+  };
+
+  app.get('/api/models/ort-wasm/:fileName', serveOrtWasmAsset);
+  app.get('/ort-wasm/:fileName', serveOrtWasmAsset);
 
   app.get('/api/models/status', (_req: Request, res: Response) => {
     const existingMap = new Map<string, number>();
@@ -2473,8 +2512,9 @@ async function startServer() {
       }
     }
 
-    const ortWasmPath = resolveSafePathInDir(ORT_WASM_DIR, 'ort-wasm-simd-threaded.wasm');
-    const ortMjsPath = resolveSafePathInDir(ORT_WASM_DIR, 'ort-wasm-simd-threaded.mjs');
+    const runtimeDir = resolveOrtWasmDir();
+    const ortWasmPath = resolveSafePathInDir(runtimeDir, 'ort-wasm-simd-threaded.wasm');
+    const ortMjsPath = resolveSafePathInDir(runtimeDir, 'ort-wasm-simd-threaded.mjs');
     const ortWasmReady = Boolean(
       ortWasmPath && fs.existsSync(ortWasmPath) && ortMjsPath && fs.existsSync(ortMjsPath)
     );

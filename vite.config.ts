@@ -25,6 +25,23 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const ortDistDir = path.resolve(
+            __dirname,
+            'node_modules/onnxruntime-web/dist',
+          );
+          const distOrtDir = path.resolve(distDir, 'ort-wasm');
+          if (fs.existsSync(distDir) && fs.existsSync(ortDistDir)) {
+            fs.mkdirSync(distOrtDir, {recursive: true});
+            for (const fileName of [
+              'ort-wasm-simd-threaded.wasm',
+              'ort-wasm-simd-threaded.mjs',
+            ]) {
+              const srcFile = path.join(ortDistDir, fileName);
+              if (fs.existsSync(srcFile)) {
+                fs.copyFileSync(srcFile, path.join(distOrtDir, fileName));
+              }
+            }
+          }
         },
       },
     ],

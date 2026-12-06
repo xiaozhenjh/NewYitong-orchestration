@@ -213,6 +213,8 @@ let wenetCtcSession: ort.InferenceSession | null = null;
 let wenetTokenMap: Map<string, number> | null = null;
 let customSession: ort.InferenceSession | null = null;
 let cachedWasmBinary: ArrayBuffer | null = null;
+let cachedMjsUrl: string | null = null;
+let cachedWasmUrl: string | null = null;
 
 // Streaming Silero LSTM state across live frames
 let liveSileroState: Float32Array = new Float32Array(2 * 1 * 128);
@@ -312,7 +314,7 @@ async function fetchBinaryWithProgress(
   progressStart: number,
   progressSpan: number,
   engine: AlignmentEngineKind
-): Promise<{ buffer: ArrayBuffer; fromCache: boolean }> {
+): Promise<{ buffer: ArrayBuffer; fromCache: boolean; matchedUrl: string }> {
   const cacheUrl = `https://cache.xinyitong.local/${encodeURIComponent(cacheKey)}`;
 
   if (typeof caches !== 'undefined') {
@@ -329,7 +331,7 @@ async function fetchBinaryWithProgress(
             message: `${label} 已命中缓存`,
             engine,
           });
-          return { buffer: buf, fromCache: true };
+          return { buffer: buf, fromCache: true, matchedUrl: cacheUrl };
         }
       }
     } catch {
@@ -531,7 +533,7 @@ async function fetchBinaryWithProgress(
               resultArray.byteOffset,
               resultArray.byteOffset + resultArray.byteLength
             ) as ArrayBuffer);
-      return { buffer: finalBuffer, fromCache: false };
+      return { buffer: finalBuffer, fromCache: false, matchedUrl: safeUrl };
     } catch (err) {
       lastError = formatWorkerFetchError(err, label, isLocalApi);
     }
@@ -540,23 +542,87 @@ async function fetchBinaryWithProgress(
   throw new Error(lastError);
 }
 
+function buildOrtRuntimePrefixes(originBase: string): string[] {
+  const prefixes: string[] = [];
+  const pushUnique = (prefix: string) => {
+    const clean = prefix.replace(/\/+$/, '');
+    if (clean && !prefixes.includes(clean)) {
+      prefixes.push(clean);
+    }
+  };
+
+  const origins: string[] = [];
+  const addOrigin = (raw?: string) => {
+    if (!raw) return;
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(trimmed) && !origins.includes(trimmed)) {
+      origins.push(trimmed);
+    }
+  };
+  addOrigin(originBase);
+  const locOrigin = workerBridge.location?.origin;
+  if (locOrigin && locOrigin !== 'null') {
+    addOrigin(locOrigin);
+  }
+
+  for (const base of origins) {
+    pushUnique(`${base}/api/models/ort-wasm`);
+    pushUnique(`${base}/ort-wasm`);
+  }
+  pushUnique('https://registry.npmmirror.com/onnxruntime-web/1.31.1/files/dist');
+  pushUnique('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist');
+  return prefixes;
+}
+
+async function resolveReachableAssetUrl(candidates: string[]): Promise<string> {
+  for (const url of candidates) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      const resp = await fetch(url, { method: 'HEAD', signal: ctrl.signal });
+      clearTimeout(timer);
+      if (resp.ok) return url;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return candidates[0];
+}
+
 async function ensureOnnxWasmReady(
   originBase: string,
   engine: AlignmentEngineKind
 ): Promise<void> {
-  const wasmUrl = `${originBase}/api/models/ort-wasm/ort-wasm-simd-threaded.wasm`;
-  const mjsUrl = `${originBase}/api/models/ort-wasm/ort-wasm-simd-threaded.mjs`;
+  const prefixes = buildOrtRuntimePrefixes(originBase);
+  const wasmCandidates = prefixes.map((p) => `${p}/ort-wasm-simd-threaded.wasm`);
+  const mjsCandidates = prefixes.map((p) => `${p}/ort-wasm-simd-threaded.mjs`);
 
   if (!cachedWasmBinary) {
-    const { buffer } = await fetchBinaryWithProgress(
+    const { buffer, matchedUrl, fromCache } = await fetchBinaryWithProgress(
       'wasm:ort-wasm-simd-threaded.wasm',
-      [wasmUrl],
+      wasmCandidates,
       'ONNX 运行库',
       4,
       20,
       engine
     );
     cachedWasmBinary = buffer;
+    if (!fromCache && matchedUrl.startsWith('http')) {
+      const matchedPrefix = matchedUrl.replace(/\/ort-wasm-simd-threaded\.wasm$/, '');
+      cachedWasmUrl = matchedUrl;
+      const prioritizedMjs = [
+        `${matchedPrefix}/ort-wasm-simd-threaded.mjs`,
+        ...mjsCandidates.filter((u) => u !== `${matchedPrefix}/ort-wasm-simd-threaded.mjs`),
+      ];
+      cachedMjsUrl = await resolveReachableAssetUrl(prioritizedMjs);
+    }
+  }
+
+  if (!cachedMjsUrl) {
+    cachedMjsUrl = await resolveReachableAssetUrl(mjsCandidates);
+  }
+  if (!cachedWasmUrl) {
+    cachedWasmUrl = cachedMjsUrl.replace(/ort-wasm-simd-threaded\.mjs$/, 'ort-wasm-simd-threaded.wasm');
   }
 
   ort.env.wasm.numThreads = 1;
@@ -564,8 +630,8 @@ async function ensureOnnxWasmReady(
   ort.env.wasm.initTimeout = 25000;
   ort.env.wasm.wasmBinary = cachedWasmBinary;
   ort.env.wasm.wasmPaths = {
-    mjs: mjsUrl,
-    wasm: wasmUrl,
+    mjs: cachedMjsUrl,
+    wasm: cachedWasmUrl,
   };
 }
 
