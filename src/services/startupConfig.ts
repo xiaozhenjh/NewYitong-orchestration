@@ -9,6 +9,7 @@ export interface StartupParams {
   serverUrl: string | null;
   projectId: string | null;
   fullscreen: boolean;
+  isOs?: boolean;
 }
 
 export function getOrCreateClientId(): string {
@@ -93,7 +94,7 @@ export async function resolveStartupParams(): Promise<StartupParams> {
         project?: string | null;
         fullscreen?: boolean;
       }>('get_launch_args');
-      if (args?.mode === 'screen' || args?.mode === 'director') {
+      if (args?.mode === 'screen' || args?.mode === 'director' || args?.mode === 'remote') {
         mode = args.mode;
         explicitMode = true;
       }
@@ -115,7 +116,7 @@ export async function resolveStartupParams(): Promise<StartupParams> {
   if (typeof window !== 'undefined') {
     const params = new URLSearchParams(window.location.search);
     const urlMode = params.get('mode');
-    if (urlMode === 'screen' || urlMode === 'director') {
+    if (urlMode === 'screen' || urlMode === 'director' || urlMode === 'remote') {
       mode = urlMode;
       explicitMode = true;
     }
@@ -130,6 +131,16 @@ export async function resolveStartupParams(): Promise<StartupParams> {
     if (params.get('fullscreen') === '1' || params.get('fullscreen') === 'true') {
       fullscreen = true;
     }
+    const urlOs = params.get('os') === 'true' || params.get('os') === '1';
+
+    return {
+      mode,
+      explicitMode,
+      serverUrl,
+      projectId,
+      fullscreen,
+      isOs: urlOs,
+    };
   }
 
   return {

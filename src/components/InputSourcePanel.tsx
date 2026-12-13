@@ -3,13 +3,16 @@ import {
   Camera,
   Code2,
   Film,
+  FolderArchive,
   Globe,
   Grid,
+  Image as ImageIcon,
   MonitorPlay,
   Music,
   Plus,
   Radio,
   RefreshCw,
+  Search,
   Trash2,
   Type,
   Upload,
@@ -20,8 +23,11 @@ import {
   HtmlSourceMode,
   InputSource,
   InputSourceType,
+  MediaAsset,
+  MediaAssetType,
   createDefaultCropConfig,
   createId,
+  formatDurationCompact,
   getInputSourceTypeLabel,
 } from '../types/program';
 import {
@@ -38,19 +44,22 @@ import {
 } from '../services/htmlBundleHelper';
 import { loadSavedServerUrl } from '../services/startupConfig';
 import { syncClient } from '../services/syncClient';
+import { ingestFileToAsset } from '../services/mediaLibraryStore';
 
 interface InputSourcePanelProps {
   open: boolean;
   sources: InputSource[];
+  assets?: MediaAsset[];
   hasActiveProgram: boolean;
   onClose: () => void;
   onAddSourceAsLayer: (source: InputSource) => void;
   onCreateProgramFromSource: (source: InputSource) => void;
+  onUploadToLibrary?: (files: FileList) => Promise<void>;
 }
 
 type PanelMode = 'pool' | 'create';
-type PoolFilter = 'all' | 'media' | 'device' | 'stream' | 'text' | 'html' | 'testpattern';
-type CreateSourceKind = 'file' | 'device' | 'stream' | 'text' | 'html' | 'testpattern';
+type PoolFilter = 'all' | 'asset' | 'media' | 'device' | 'stream' | 'text' | 'html' | 'testpattern';
+type CreateSourceKind = 'asset' | 'file' | 'device' | 'stream' | 'text' | 'html' | 'testpattern';
 
 function getMediaFileDuration(file: File, isAudio: boolean): Promise<number> {
   return new Promise((resolve) => {
@@ -72,6 +81,8 @@ function getMediaFileDuration(file: File, isAudio: boolean): Promise<number> {
 
 function getSourceIcon(type: InputSourceType) {
   switch (type) {
+    case 'asset':
+      return <FolderArchive className="w-4 h-4 text-[#2563EB] shrink-0" />;
     case 'video':
       return <Film className="w-4 h-4 text-[#2563EB] shrink-0" />;
     case 'audio':
@@ -88,20 +99,30 @@ function getSourceIcon(type: InputSourceType) {
       return <MonitorPlay className="w-4 h-4 text-[#64748B] dark:text-[#94A3B8] shrink-0" />;
     case 'html':
       return <Code2 className="w-4 h-4 text-[#2563EB] shrink-0" />;
+    case 'lyric':
+      return <Music className="w-4 h-4 text-[#06B6D4] shrink-0" />;
   }
 }
 
 export function InputSourcePanel({
   open,
   sources,
+  assets = [],
   hasActiveProgram,
   onClose,
   onAddSourceAsLayer,
   onCreateProgramFromSource,
+  onUploadToLibrary,
 }: InputSourcePanelProps) {
   const [mode, setMode] = useState<PanelMode>('pool');
   const [filter, setFilter] = useState<PoolFilter>('all');
-  const [createKind, setCreateKind] = useState<CreateSourceKind>('device');
+  const [createKind, setCreateKind] = useState<CreateSourceKind>('asset');
+
+  // Media Library browsing state in create mode
+  const [assetSearch, setAssetSearch] = useState('');
+  const [assetFilter, setAssetFilter] = useState<'all' | MediaAssetType>('all');
+  const [uploadingAsset, setUploadingAsset] = useState(false);
+  const libraryFileInputRef = useRef<HTMLInputElement>(null);
 
   // File upload state
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -215,9 +236,76 @@ export function InputSourcePanel({
 
   const filteredSources = sources.filter((s) => {
     if (filter === 'all') return true;
+    if (filter === 'asset') return s.type === 'asset' || Boolean(s.assetId);
     if (filter === 'media') return s.type === 'video' || s.type === 'audio';
     return s.type === filter;
   });
+
+  const filteredAssets = assets.filter((a) => {
+    if (assetFilter !== 'all' && a.type !== assetFilter) return false;
+    const q = assetSearch.trim().toLowerCase();
+    if (!q) return true;
+    return a.name.toLowerCase().includes(q) || a.fileName.toLowerCase().includes(q);
+  });
+
+  const handleAddAssetAsInputSource = (asset: MediaAsset, action?: 'layer' | 'program') => {
+    const existing = sources.find((s) => s.assetId === asset.id);
+    let targetSource = existing;
+    if (!targetSource) {
+      targetSource = addInputSource({
+        name: asset.name,
+        type: 'asset',
+        assetId: asset.id,
+        mediaId: asset.mediaId,
+        fileName: asset.fileName,
+        mimeType: asset.mimeType,
+        thumbnailDataUrl: asset.thumbnailDataUrl,
+        duration: asset.duration,
+        lyricConfig:
+          asset.type === 'song'
+            ? {
+                songId: asset.songId || asset.songData?.id || '',
+                stylePreset: asset.songData?.stylePreset || 'dual_line',
+                fontSize: asset.songData?.fontSize || 36,
+                colors: asset.songData?.colors,
+              }
+            : undefined,
+        volume: 85,
+        muted: false,
+        crop: createDefaultCropConfig(),
+      });
+    }
+
+    if (action === 'layer' && hasActiveProgram) {
+      onAddSourceAsLayer(targetSource);
+      onClose();
+    } else if (action === 'program') {
+      onCreateProgramFromSource(targetSource);
+      onClose();
+    } else {
+      setMode('pool');
+      setFilter('all');
+    }
+  };
+
+  const handleLibraryUploadFromPanel = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploadingAsset(true);
+    setFormNotice(null);
+    try {
+      if (onUploadToLibrary) {
+        await onUploadToLibrary(files);
+      } else {
+        for (const file of Array.from(files)) {
+          await ingestFileToAsset(file);
+        }
+      }
+    } catch (err) {
+      setFormNotice(err instanceof Error ? err.message : '上传素材失败');
+    } finally {
+      setUploadingAsset(false);
+    }
+  };
 
   const handleLocalFileUpload = async (files: FileList | null, insertImmediately: boolean) => {
     if (!files || files.length === 0) return;
@@ -536,11 +624,12 @@ export function InputSourcePanel({
               {(
                 [
                   { id: 'all', label: '全部' },
-                  { id: 'media', label: '音视频文件' },
-                  { id: 'device', label: '采集卡/相机' },
+                  { id: 'asset', label: '素材库' },
+                  { id: 'media', label: '音视频' },
+                  { id: 'device', label: '采集设备' },
                   { id: 'stream', label: '网络流' },
                   { id: 'text', label: '图文字幕' },
-                  { id: 'html', label: 'HTML网页' },
+                  { id: 'html', label: '网页' },
                   { id: 'testpattern', label: '测试彩条' },
                 ] as const
               ).map((tab) => (
@@ -594,10 +683,12 @@ export function InputSourcePanel({
                         </div>
                         <div className="text-xs text-[#64748B] dark:text-[#94A3B8] truncate">
                           {getInputSourceTypeLabel(src.type)}
+                          {src.assetId ? ' · 素材库' : ''}
                           {src.streamUrl ? ` · ${src.streamUrl}` : ''}
                           {src.deviceLabel ? ` · ${src.deviceLabel}` : ''}
                           {src.htmlConfig?.url ? ` · ${src.htmlConfig.url}` : ''}
                           {src.htmlConfig?.entryPath ? ` · ${src.htmlConfig.entryPath}` : ''}
+                          {src.lyricConfig ? ` · 歌曲同步` : ''}
                         </div>
                       </div>
                     </div>
@@ -612,7 +703,7 @@ export function InputSourcePanel({
                           }}
                           className="h-7 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                         >
-                          置入节目
+                          置入
                         </button>
                       )}
                       <button
@@ -623,7 +714,7 @@ export function InputSourcePanel({
                         }}
                         className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        建新节目
+                        新建
                       </button>
                       <button
                         type="button"
@@ -643,15 +734,16 @@ export function InputSourcePanel({
           /* Create Source Form */
           <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
             {/* Kind Selector */}
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+            <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
               {(
                 [
-                  { id: 'file', label: '本地音视频', icon: Upload },
-                  { id: 'device', label: '采集卡/相机', icon: Camera },
-                  { id: 'stream', label: '网络流地址', icon: Radio },
+                  { id: 'asset', label: '素材库', icon: FolderArchive },
+                  { id: 'file', label: '本地文件', icon: Upload },
+                  { id: 'device', label: '采集设备', icon: Camera },
+                  { id: 'stream', label: '网络流', icon: Radio },
                   { id: 'text', label: '图文字幕', icon: Type },
-                  { id: 'html', label: 'HTML网页', icon: Globe },
-                  { id: 'testpattern', label: '色条测试图', icon: Grid },
+                  { id: 'html', label: '网页', icon: Globe },
+                  { id: 'testpattern', label: '测试彩条', icon: Grid },
                 ] as const
               ).map((kind) => {
                 const Icon = kind.icon;
@@ -664,7 +756,7 @@ export function InputSourcePanel({
                       setCreateKind(kind.id);
                       setFormNotice(null);
                     }}
-                    className={`h-9 px-2 rounded border text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`h-9 px-1 rounded border text-xs font-medium flex items-center justify-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
                       active
                         ? 'bg-[#2563EB] border-[#2563EB] text-white'
                         : 'bg-[#F8FAFC] dark:bg-[#222832] border-[#E2E8F0] dark:border-[#2D3542] text-[#475569] dark:text-[#94A3B8]'
@@ -680,6 +772,159 @@ export function InputSourcePanel({
             {formNotice && (
               <div className="px-3 py-2 rounded border border-[#D97706] bg-[#FEF3C7] dark:bg-[#78350F]/30 text-xs text-[#92400E] dark:text-[#FCD34D]">
                 {formNotice}
+              </div>
+            )}
+
+            {/* 0. Media Library Assets */}
+            {createKind === 'asset' && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-md bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542]">
+                  <div className="flex items-center gap-1 overflow-x-auto">
+                    {(
+                      [
+                        { id: 'all', label: '全部' },
+                        { id: 'video', label: '视频' },
+                        { id: 'image', label: '图片' },
+                        { id: 'audio', label: '音频' },
+                        { id: 'song', label: '歌曲组合' },
+                      ] as { id: 'all' | MediaAssetType; label: string }[]
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setAssetFilter(t.id)}
+                        className={`h-7 px-2.5 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                          assetFilter === t.id
+                            ? 'bg-[#2563EB] text-white'
+                            : 'bg-[#FFFFFF] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] border border-[#E2E8F0] dark:border-[#2D3542]'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                    <div className="relative flex-1 sm:w-44">
+                      <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={assetSearch}
+                        onChange={(e) => setAssetSearch(e.target.value)}
+                        placeholder="搜索素材..."
+                        className="w-full h-7 pl-8 pr-2 rounded bg-[#FFFFFF] dark:bg-[#181C22] border border-[#E2E8F0] dark:border-[#2D3542] text-xs focus:outline-none focus:border-[#2563EB]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={uploadingAsset}
+                      onClick={() => libraryFileInputRef.current?.click()}
+                      className="h-7 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Upload className="w-3 h-3" />
+                      <span>{uploadingAsset ? '上传中' : '上传'}</span>
+                    </button>
+                    <input
+                      ref={libraryFileInputRef}
+                      type="file"
+                      accept="video/*,audio/*,image/*"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleLibraryUploadFromPanel(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {filteredAssets.length === 0 ? (
+                  <div className="py-12 border border-dashed border-[#CBD5E1] dark:border-[#334155] rounded-md text-center">
+                    <p className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                      {assets.length === 0 ? '素材库暂无素材' : '无匹配素材'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+                    {filteredAssets.map((asset) => {
+                      const isLinkedAsInput = sources.some((s) => s.assetId === asset.id);
+                      return (
+                        <div
+                          key={asset.id}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3 py-2 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#111418] hover:border-[#2563EB] transition-colors"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-9 h-9 rounded bg-[#0A0C10] flex items-center justify-center overflow-hidden shrink-0">
+                              {asset.thumbnailDataUrl ? (
+                                <img
+                                  src={asset.thumbnailDataUrl}
+                                  alt={asset.name}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : asset.type === 'song' ? (
+                                <Music className="w-4 h-4 text-[#2563EB]" />
+                              ) : asset.type === 'audio' ? (
+                                <Music className="w-4 h-4 text-[#16A34A]" />
+                              ) : asset.type === 'video' ? (
+                                <Film className="w-4 h-4 text-[#2563EB]" />
+                              ) : (
+                                <ImageIcon className="w-4 h-4 text-[#D97706]" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
+                                {asset.name}
+                              </div>
+                              <div className="text-[11px] text-[#64748B] dark:text-[#94A3B8] flex items-center gap-2 truncate">
+                                <span className="text-[#2563EB]">
+                                  {asset.type === 'song'
+                                    ? '歌曲组合'
+                                    : asset.type === 'audio'
+                                    ? '音频'
+                                    : asset.type === 'image'
+                                    ? '图片'
+                                    : '视频'}
+                                </span>
+                                {asset.duration && asset.duration > 0 && (
+                                  <span>{formatDurationCompact(asset.duration)}</span>
+                                )}
+                                {isLinkedAsInput && (
+                                  <span className="text-[#16A34A]">已添加</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-end gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleAddAssetAsInputSource(asset)}
+                              className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#1E232B] hover:border-[#2563EB] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              添加信号
+                            </button>
+                            {hasActiveProgram && (
+                              <button
+                                type="button"
+                                onClick={() => handleAddAssetAsInputSource(asset, 'layer')}
+                                className="h-7 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                置入
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleAddAssetAsInputSource(asset, 'program')}
+                              className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#1E232B] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              新建
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

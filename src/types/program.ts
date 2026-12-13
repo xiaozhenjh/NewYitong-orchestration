@@ -6,9 +6,9 @@ export type FitMode = 'contain' | 'cover';
 
 export type ProjectSnapshotTag = 'draft' | 'rehearsal' | 'live';
 
-export type MediaAssetType = 'video' | 'image';
+export type MediaAssetType = 'video' | 'image' | 'audio' | 'song';
 
-export type AppMode = 'director' | 'screen';
+export type AppMode = 'director' | 'screen' | 'remote';
 
 export type StandbyClockStyle = 'modern' | 'minimal' | 'dual';
 
@@ -99,6 +99,13 @@ export interface MediaAsset {
   duration?: number;
   width?: number;
   height?: number;
+  songId?: string;
+  songData?: LyricSong;
+  vocalMediaId?: string;
+  vocalMediaName?: string;
+  accompanimentMediaId?: string;
+  accompanimentMediaName?: string;
+  activeAudioTrack?: 'accompaniment' | 'vocal';
   createdAt: string;
 }
 
@@ -123,7 +130,8 @@ export type InputSourceType =
   | 'testpattern'
   | 'color'
   | 'html'
-  | 'lyric';
+  | 'lyric'
+  | 'asset';
 
 export type LyricStylePreset =
   | 'dual_line'
@@ -136,6 +144,8 @@ export interface LyricColors {
   active: string;
   sung: string;
   bg: string;
+  bgTransparent?: boolean;
+  textStroke?: boolean;
 }
 
 export interface LyricCharNode {
@@ -231,6 +241,10 @@ export interface LyricLayerConfig {
   stylePreset?: LyricStylePreset;
   fontSize?: number;
   colors?: Partial<LyricColors>;
+  bgTransparent?: boolean;
+  textStroke?: boolean;
+  accompanimentDisabled?: boolean;
+  songSnapshot?: LyricSong;
 }
 
 export type HtmlSourceMode = 'file' | 'zip' | 'url';
@@ -256,6 +270,7 @@ export interface InputSource {
   id: string;
   name: string;
   type: InputSourceType;
+  assetId?: string;
   mediaId?: string;
   fileName?: string;
   mimeType?: string;
@@ -330,6 +345,7 @@ export interface ProgramLayer {
   naturalDuration?: number;
   startTime: number;
   endTime: number;
+  customTrimmed?: boolean;
   loop: boolean;
   volume: number; // 0 - 100
   muted: boolean;
@@ -449,6 +465,78 @@ export function createLayerFromAsset(
   defaults: GlobalDefaults,
   isFullscreen = false
 ): ProgramLayer {
+  if (asset.type === 'song') {
+    const song = asset.songData;
+    const isBottomBar = song?.stylePreset === 'bottom_bar';
+    const dur = asset.duration || song?.durationSec || 180;
+    return {
+      id: createId('lyr'),
+      name: asset.name,
+      type: 'lyric',
+      assetId: asset.id,
+      mediaId: asset.mediaId,
+      mediaName: asset.fileName,
+      thumbnailDataUrl: asset.thumbnailDataUrl,
+      x: isFullscreen ? 0 : isBottomBar ? 6 : 8,
+      y: isFullscreen ? 0 : isBottomBar ? 74 : 18,
+      width: isFullscreen ? 100 : isBottomBar ? 88 : 84,
+      height: isFullscreen ? 100 : isBottomBar ? 20 : 64,
+      opacity: 100,
+      visible: true,
+      locked: false,
+      fitMode: defaults.fitMode,
+      color:
+        song?.colors?.bgTransparent !== false
+          ? 'transparent'
+          : song?.colors?.bg || defaults.bgColor,
+      crop: createDefaultCropConfig(),
+      lyricConfig: {
+        songId: asset.songId || song?.id || '',
+        stylePreset: song?.stylePreset || 'dual_line',
+        fontSize: song?.fontSize || 42,
+        colors: song?.colors ? { ...song.colors } : undefined,
+        bgTransparent: song?.colors?.bgTransparent ?? true,
+        textStroke: song?.colors?.textStroke ?? true,
+        songSnapshot: song ? { ...song } : undefined,
+      },
+      naturalDuration: dur,
+      startTime: 0,
+      endTime: dur,
+      loop: false,
+      volume: defaults.volume,
+      muted: false,
+    };
+  }
+
+  if (asset.type === 'audio') {
+    const dur = asset.duration && asset.duration > 0 ? asset.duration : 0;
+    return {
+      id: createId('lyr'),
+      name: asset.name,
+      type: 'audio',
+      assetId: asset.id,
+      mediaId: asset.mediaId,
+      mediaName: asset.fileName,
+      thumbnailDataUrl: asset.thumbnailDataUrl,
+      x: 2,
+      y: 90,
+      width: 32,
+      height: 7,
+      opacity: 100,
+      visible: true,
+      locked: false,
+      fitMode: defaults.fitMode,
+      color: defaults.bgColor,
+      crop: createDefaultCropConfig(),
+      naturalDuration: dur > 0 ? dur : undefined,
+      startTime: 0,
+      endTime: dur,
+      loop: false,
+      volume: defaults.volume,
+      muted: false,
+    };
+  }
+
   const dur = asset.duration ?? defaults.imageStayDuration;
   return {
     id: createId('lyr'),
@@ -482,24 +570,46 @@ export function createLayerFromInputSource(
   defaults: GlobalDefaults,
   isFullscreen = false
 ): ProgramLayer {
-  const isTimed = source.type === 'video' || source.type === 'audio';
-  const dur = source.duration ?? (isTimed ? 10 : defaults.imageStayDuration);
-  const isText = source.type === 'text';
-  const isAudio = source.type === 'audio';
+  let resolvedType: LayerSourceType = source.type === 'asset' ? 'video' : source.type;
+  if (source.type === 'asset') {
+    if (source.lyricConfig) {
+      resolvedType = 'lyric';
+    } else if (source.mimeType?.startsWith('audio/')) {
+      resolvedType = 'audio';
+    } else if (source.mimeType?.startsWith('image/')) {
+      resolvedType = 'image';
+    } else {
+      resolvedType = 'video';
+    }
+  }
+
+  const isTimed = resolvedType === 'video' || resolvedType === 'audio' || resolvedType === 'lyric';
+  const dur =
+    resolvedType === 'lyric'
+      ? source.duration || getLyricSongDurationSec(source.lyricConfig?.songSnapshot) || 0
+      : isTimed
+        ? source.duration || 0
+        : defaults.imageStayDuration;
+  const isText = resolvedType === 'text';
+  const isAudio = resolvedType === 'audio';
+  const isLyric = resolvedType === 'lyric';
 
   const defaultBox = isFullscreen
     ? { x: 0, y: 0, width: 100, height: 100 }
     : isText
       ? { x: 8, y: 80, width: 84, height: 14 }
       : isAudio
-        ? { x: 20, y: 42, width: 60, height: 12 }
-        : { x: 15, y: 15, width: 50, height: 50 };
+        ? { x: 2, y: 90, width: 32, height: 7 }
+        : isLyric
+          ? { x: 8, y: 18, width: 84, height: 64 }
+          : { x: 15, y: 15, width: 50, height: 50 };
 
   return {
     id: createId('lyr'),
     name: source.name,
-    type: source.type,
+    type: resolvedType,
     sourceId: source.id,
+    assetId: source.assetId,
     mediaId: source.mediaId,
     mediaName: source.fileName,
     thumbnailDataUrl: source.thumbnailDataUrl,
@@ -551,18 +661,407 @@ export function createLayerFromInputSource(
           }
         : undefined,
     lyricConfig:
-      source.type === 'lyric' && source.lyricConfig
+      (source.type === 'lyric' || resolvedType === 'lyric') && source.lyricConfig
         ? {
+            bgTransparent: true,
+            textStroke: true,
             ...source.lyricConfig,
           }
         : undefined,
-    naturalDuration: isTimed ? dur : undefined,
+      naturalDuration: isTimed && dur > 0 ? dur : undefined,
+      startTime: 0,
+      endTime: isTimed && dur > 0 ? dur : 0,
+      loop: false,
+      volume: source.volume ?? defaults.volume,
+      muted: source.muted ?? false,
+    };
+  }
+
+export function createAccompanimentLayerIfNeeded(params: {
+  existingLayers: ProgramLayer[];
+  title: string;
+  mediaId?: string;
+  mediaName?: string;
+  durationSec?: number;
+  defaults: GlobalDefaults;
+  assetId?: string;
+  sourceId?: string;
+  volume?: number;
+  muted?: boolean;
+}): ProgramLayer | null {
+  const { existingLayers, mediaId } = params;
+  if (!mediaId) return null;
+  const alreadyPresent = existingLayers.some(
+    (l) => l.type === 'audio' && l.mediaId === mediaId
+  );
+  if (alreadyPresent) return null;
+  const dur = params.durationSec && params.durationSec > 0 ? params.durationSec : 0;
+  return {
+    id: createId('lyr'),
+    name: `${params.title} 伴奏`,
+    type: 'audio',
+    sourceId: params.sourceId,
+    assetId: params.assetId,
+    mediaId,
+    mediaName: params.mediaName || `${params.title} 伴奏`,
+    x: 2,
+    y: 90,
+    width: 32,
+    height: 7,
+    opacity: 100,
+    visible: true,
+    locked: false,
+    fitMode: params.defaults.fitMode,
+    color: params.defaults.bgColor,
+    crop: createDefaultCropConfig(),
+    naturalDuration: dur > 0 ? dur : undefined,
     startTime: 0,
-    endTime: isTimed ? dur : 0,
+    endTime: dur,
     loop: false,
-    volume: source.volume ?? defaults.volume,
-    muted: source.muted ?? false,
+    volume: params.volume ?? params.defaults.volume,
+    muted: params.muted ?? false,
   };
+}
+
+export function getLyricSongDurationSec(song: LyricSong | null | undefined): number {
+  if (!song) return 0;
+  const lines = song.lines || [];
+  const lastEnd = lines.length > 0 ? lines[lines.length - 1].endSec : 0;
+  return Math.max(song.durationSec || 0, lastEnd > 0 ? Math.ceil(lastEnd + 2) : 0);
+}
+
+export function resolveLayerLyricSong(
+  layer: ProgramLayer | null | undefined,
+  songs: LyricSong[]
+): LyricSong | null {
+  if (!layer?.lyricConfig) return null;
+  const sid = layer.lyricConfig.songId;
+  if (sid) {
+    const matched = songs.find((s) => s.id === sid);
+    if (matched) return matched;
+  }
+  return layer.lyricConfig.songSnapshot || null;
+}
+
+export function resolveActiveCueLyricSong(
+  item: ProgramItem | null | undefined,
+  songs: LyricSong[]
+): LyricSong | null {
+  if (!item) return null;
+  const layers = getProgramLayers(item);
+  const lyricLayer =
+    layers.find((l) => l.visible && l.type === 'lyric' && (l.lyricConfig?.songId || l.lyricConfig?.songSnapshot)) ||
+    layers.find((l) => l.type === 'lyric' && (l.lyricConfig?.songId || l.lyricConfig?.songSnapshot));
+  return resolveLayerLyricSong(lyricLayer, songs);
+}
+
+export function hasTimedCueDriver(item: ProgramItem | null | undefined): boolean {
+  if (!item) return false;
+  if (item.type === 'video') return true;
+  return getProgramLayers(item).some(
+    (l) => l.visible && (l.type === 'video' || l.type === 'audio' || l.type === 'lyric')
+  );
+}
+
+export function resolvePrimaryTimedLayer(
+  item: ProgramItem | null | undefined,
+  preferredLayerId?: string | null
+): ProgramLayer | null {
+  if (!item) return null;
+  const layers = getProgramLayers(item);
+  const visibleTimed = layers.filter(
+    (l) => l.visible && (l.type === 'video' || l.type === 'audio' || l.type === 'lyric')
+  );
+  if (visibleTimed.length === 0) return null;
+
+  if (preferredLayerId) {
+    const preferred = visibleTimed.find(
+      (l) => l.id === preferredLayerId && (l.type === 'video' || l.type === 'audio')
+    );
+    if (preferred && !preferred.loop) return preferred;
+  }
+
+  const hasLyric = visibleTimed.some((l) => l.type === 'lyric');
+  const nonLoopAudio = visibleTimed.find((l) => l.type === 'audio' && !l.loop);
+  const nonLoopVideo = visibleTimed.find((l) => l.type === 'video' && !l.loop);
+  const anyAudio = visibleTimed.find((l) => l.type === 'audio');
+  const anyVideo = visibleTimed.find((l) => l.type === 'video');
+  const anyLyric = visibleTimed.find((l) => l.type === 'lyric');
+
+  // If lyrics are present alongside an audio track, audio governs song duration rather than a looping backdrop video
+  if (hasLyric && nonLoopAudio) return nonLoopAudio;
+  if (nonLoopVideo) return nonLoopVideo;
+  if (nonLoopAudio) return nonLoopAudio;
+  if (anyAudio) return anyAudio;
+  if (anyVideo) return anyVideo;
+  return anyLyric || null;
+}
+
+export function getLayerPlayEndTime(
+  layer: ProgramLayer,
+  naturalOverride?: number
+): number {
+  const start = Math.max(0, layer.startTime || 0);
+  const natural =
+    naturalOverride && Number.isFinite(naturalOverride) && naturalOverride > 0
+      ? naturalOverride
+      : layer.naturalDuration && layer.naturalDuration > 0
+        ? layer.naturalDuration
+        : 0;
+
+  if (layer.customTrimmed && layer.endTime > start) {
+    return natural > 0 ? Math.min(layer.endTime, natural) : layer.endTime;
+  }
+
+  // Respect explicit legacy trims where endTime was explicitly set significantly shorter than known naturalDuration
+  if (
+    natural > 0 &&
+    layer.endTime > start &&
+    layer.naturalDuration &&
+    layer.naturalDuration > start + 1 &&
+    layer.endTime < layer.naturalDuration - 0.5
+  ) {
+    return Math.min(layer.endTime, natural);
+  }
+
+  if (natural > 0) {
+    return Math.max(natural, layer.endTime > start ? layer.endTime : 0);
+  }
+  return layer.endTime > start ? layer.endTime : 0;
+}
+
+export function getEffectiveCueDuration(
+  item: ProgramItem | null | undefined,
+  songs: LyricSong[] = [],
+  fallbackStayDuration = 6
+): number {
+  if (!item) return 0;
+  const layers = getProgramLayers(item);
+  const hasVisibleLyric = layers.some((l) => l.visible && l.type === 'lyric');
+
+  let bestTimedSpan = 0;
+  for (const l of layers) {
+    if (!l.visible) continue;
+    if (l.type === 'lyric') {
+      const song = resolveLayerLyricSong(l, songs);
+      const songDur = getLyricSongDurationSec(song);
+      const end = Math.max(
+        songDur,
+        l.endTime > l.startTime ? l.endTime : l.naturalDuration || 0
+      );
+      if (end > l.startTime) {
+        bestTimedSpan = Math.max(bestTimedSpan, end - l.startTime);
+      }
+    } else if (l.type === 'audio' || l.type === 'video') {
+      // Skip looping background video duration if there is a lyric or audio driver
+      if (l.type === 'video' && l.loop && (hasVisibleLyric || layers.some((o) => o.visible && o.type === 'audio'))) {
+        continue;
+      }
+      const end = getLayerPlayEndTime(l);
+      if (end > l.startTime) {
+        bestTimedSpan = Math.max(bestTimedSpan, end - l.startTime);
+      }
+    }
+  }
+
+  if (bestTimedSpan > 0) {
+    return Math.max(1, Math.round(bestTimedSpan * 10) / 10);
+  }
+
+  if (hasVisibleLyric) {
+    return Math.max(1, item.duration || fallbackStayDuration || 30);
+  }
+
+  if (item.type === 'video') {
+    const end = item.endTime > item.startTime ? item.endTime : item.naturalDuration || item.duration;
+    return Math.max(0.5, Math.round((end - item.startTime) * 10) / 10);
+  }
+
+  return Math.max(1, item.duration || fallbackStayDuration);
+}
+
+export function syncCueItemWithLayers(
+  item: ProgramItem,
+  nextLayers: ProgramLayer[],
+  songs: LyricSong[] = [],
+  defaults?: GlobalDefaults
+): ProgramItem {
+  const nextBase: ProgramItem = {
+    ...item,
+    layers: nextLayers,
+  };
+  const primary = nextLayers[0];
+  if (primary?.thumbnailDataUrl && !item.thumbnailDataUrl) {
+    nextBase.thumbnailDataUrl = primary.thumbnailDataUrl;
+  }
+
+  const hasTimed = hasTimedCueDriver(nextBase);
+  if (item.type === 'blank' && nextLayers.length > 0) {
+    const hasVisualOrTimed = nextLayers.some(
+      (l) => l.type === 'video' || l.type === 'audio' || l.type === 'lyric'
+    );
+    nextBase.type = hasVisualOrTimed ? 'video' : 'image';
+  }
+
+  if (hasTimed) {
+    const effDur = getEffectiveCueDuration(
+      nextBase,
+      songs,
+      defaults?.imageStayDuration || item.duration || 6
+    );
+    const driver = resolvePrimaryTimedLayer(nextBase);
+    const roundedDur = Math.max(1, Math.round(effDur * 10) / 10);
+    nextBase.duration = roundedDur;
+    nextBase.naturalDuration = roundedDur;
+    nextBase.startTime = driver ? driver.startTime : 0;
+    nextBase.endTime = driver ? Math.max(roundedDur, getLayerPlayEndTime(driver)) : roundedDur;
+    if (nextBase.type === 'blank') {
+      nextBase.type = 'video';
+    }
+  } else if (nextBase.type === 'video' && nextLayers.length > 0 && !nextLayers.some((l) => l.type === 'video' || l.type === 'audio')) {
+    nextBase.type = 'image';
+    nextBase.duration = defaults?.imageStayDuration || item.duration || 6;
+    nextBase.naturalDuration = undefined;
+    nextBase.startTime = 0;
+    nextBase.endTime = 0;
+  }
+
+  return nextBase;
+}
+
+export function syncProjectsWithLyricSongs(
+  projects: Project[],
+  songs: LyricSong[],
+  _mediaAssets?: MediaAsset[]
+): Project[] {
+  if (projects.length === 0 || songs.length === 0) return projects;
+  const songMap = new Map(songs.map((s) => [s.id, s]));
+  let anyProjectChanged = false;
+
+  const nextProjects = projects.map((proj) => {
+    let projChanged = false;
+    const nextItems = proj.items.map((item) => {
+      const layers = getProgramLayers(item);
+      const hasBoundLyric = layers.some(
+        (l) => l.type === 'lyric' && l.lyricConfig?.songId && songMap.has(l.lyricConfig.songId)
+      );
+      if (!hasBoundLyric) return item;
+
+      let itemChanged = false;
+      let updatedLayers = [...layers];
+
+      for (let i = 0; i < updatedLayers.length; i++) {
+        const lyr = updatedLayers[i];
+        if (lyr.type !== 'lyric' || !lyr.lyricConfig?.songId) continue;
+        const song = songMap.get(lyr.lyricConfig.songId);
+        if (!song) continue;
+
+        const songDur = getLyricSongDurationSec(song);
+        const prevSnapshot = lyr.lyricConfig.songSnapshot;
+        const snapshotStale =
+          !prevSnapshot ||
+          prevSnapshot.updatedAt !== song.updatedAt ||
+          prevSnapshot.mediaId !== song.mediaId ||
+          prevSnapshot.durationSec !== song.durationSec ||
+          prevSnapshot.lines.length !== song.lines.length;
+
+        const nextEndTime = lyr.customTrimmed
+          ? lyr.endTime
+          : Math.max(songDur, lyr.endTime || 0);
+
+        if (
+          snapshotStale ||
+          lyr.mediaId !== song.mediaId ||
+          (songDur > 0 && Math.abs((lyr.naturalDuration || 0) - songDur) > 0.5)
+        ) {
+          itemChanged = true;
+          updatedLayers[i] = {
+            ...lyr,
+            name: lyr.name.startsWith('歌词 ·') ? `歌词 · ${song.title}` : lyr.name,
+            mediaId: song.mediaId,
+            mediaName: song.mediaName,
+            naturalDuration: songDur > 0 ? songDur : lyr.naturalDuration,
+            endTime: nextEndTime,
+            lyricConfig: {
+              ...lyr.lyricConfig,
+              songSnapshot: { ...song },
+            },
+          };
+        }
+
+        // Sync or attach paired accompaniment track if song has audio and user didn't disable it
+        if (song.mediaId && !lyr.lyricConfig.accompanimentDisabled) {
+          const prevMediaId = prevSnapshot?.mediaId || lyr.mediaId;
+          const existingAudioIdx = updatedLayers.findIndex(
+            (a) =>
+              a.type === 'audio' &&
+              (a.mediaId === song.mediaId ||
+                (prevMediaId && a.mediaId === prevMediaId) ||
+                a.name === `${song.title} 伴奏` ||
+                (prevSnapshot?.title && a.name === `${prevSnapshot.title} 伴奏`))
+          );
+
+          if (existingAudioIdx >= 0) {
+            const audioLyr = updatedLayers[existingAudioIdx];
+            const nextAudioEnd = audioLyr.customTrimmed
+              ? audioLyr.endTime
+              : Math.max(songDur, audioLyr.naturalDuration || 0);
+            if (
+              audioLyr.mediaId !== song.mediaId ||
+              (songDur > 0 && Math.abs((audioLyr.naturalDuration || 0) - songDur) > 0.5)
+            ) {
+              itemChanged = true;
+              updatedLayers[existingAudioIdx] = {
+                ...audioLyr,
+                name: `${song.title} 伴奏`,
+                mediaId: song.mediaId,
+                mediaName: song.mediaName || `${song.title} 伴奏`,
+                naturalDuration: songDur > 0 ? songDur : audioLyr.naturalDuration,
+                endTime: nextAudioEnd,
+              };
+            }
+          } else {
+            const newAccom = createAccompanimentLayerIfNeeded({
+              existingLayers: updatedLayers,
+              title: song.title,
+              mediaId: song.mediaId,
+              mediaName: song.mediaName,
+              durationSec: songDur,
+              defaults: proj.defaults,
+            });
+            if (newAccom) {
+              itemChanged = true;
+              updatedLayers.splice(i + 1, 0, newAccom);
+            }
+          }
+        }
+      }
+
+      const synced = syncCueItemWithLayers(item, updatedLayers, songs, proj.defaults);
+      if (
+        itemChanged ||
+        synced.duration !== item.duration ||
+        synced.endTime !== item.endTime ||
+        synced.type !== item.type
+      ) {
+        projChanged = true;
+        return synced;
+      }
+      return item;
+    });
+
+    if (projChanged) {
+      anyProjectChanged = true;
+      return {
+        ...proj,
+        items: nextItems,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return proj;
+  });
+
+  return anyProjectChanged ? nextProjects : projects;
 }
 
 export function formatTimecode(seconds: number): string {
@@ -615,6 +1114,8 @@ export function getInputSourceTypeLabel(type: InputSourceType): string {
       return 'HTML网页';
     case 'lyric':
       return '歌词同步';
+    case 'asset':
+      return '素材库';
   }
 }
 

@@ -1,11 +1,14 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Plus, Search, Upload, Download, Copy, Trash2, FolderOpen } from 'lucide-react';
 import {
+  LyricSong,
   Project,
   ProjectSnapshotTag,
   formatDurationCompact,
+  getEffectiveCueDuration,
   getSnapshotTagLabel,
 } from '../types/program';
+import { subscribeLyricSongs } from '../services/lyricStore';
 
 interface ProjectsPageProps {
   projects: Project[];
@@ -35,7 +38,10 @@ export function ProjectsPage({
   const [versionTag, setVersionTag] = useState<ProjectSnapshotTag>('draft');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => subscribeLyricSongs(setLyricSongs), []);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,13 +76,11 @@ export function ProjectsPage({
   };
 
   const computeTotalDuration = (project: Project) => {
-    return project.items.reduce((sum, item) => {
-      if (item.type === 'video') {
-        const end = item.endTime > 0 ? item.endTime : item.naturalDuration || item.duration;
-        return sum + Math.max(0, end - item.startTime);
-      }
-      return sum + item.duration;
-    }, 0);
+    return project.items.reduce(
+      (sum, item) =>
+        sum + getEffectiveCueDuration(item, lyricSongs, project.defaults.imageStayDuration),
+      0
+    );
   };
 
   return (

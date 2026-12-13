@@ -5,6 +5,7 @@ import {
   GripHorizontal,
   Image as ImageIcon,
   Layers,
+  Music,
   Plus,
   Search,
   Upload,
@@ -117,7 +118,7 @@ export function AssetPickerDrawer({
             <input
               ref={fileInputRef}
               type="file"
-              accept="video/*,image/*"
+              accept="video/*,image/*,audio/*"
               multiple
               className="hidden"
               onChange={(e) => {
@@ -139,19 +140,21 @@ export function AssetPickerDrawer({
 
         {/* Filter & Search Bar */}
         <div className="px-4 sm:px-5 py-2.5 border-b border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#14181F] flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-1 p-0.5 bg-[#FFFFFF] dark:bg-[#1E293B] rounded border border-[#E2E8F0] dark:border-[#2D3542]">
+          <div className="flex items-center gap-1 p-0.5 bg-[#FFFFFF] dark:bg-[#1E293B] rounded border border-[#E2E8F0] dark:border-[#2D3542] overflow-x-auto">
             {(
               [
                 { id: 'all', label: '全部' },
                 { id: 'video', label: '视频' },
                 { id: 'image', label: '图片' },
+                { id: 'audio', label: '音频' },
+                { id: 'song', label: '歌曲组合' },
               ] as { id: 'all' | MediaAssetType; label: string }[]
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setFilterType(t.id)}
-                className={`h-7 px-2.5 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                className={`h-7 px-2.5 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   filterType === t.id
                     ? 'bg-[#2563EB] text-white'
                     : 'text-[#64748B] dark:text-[#94A3B8]'
@@ -197,9 +200,6 @@ export function AssetPickerDrawer({
               <p className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6]">
                 {assets.length === 0 ? '暂无素材，请先上传' : '无匹配素材'}
               </p>
-              <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-1">
-                点击上方上传按钮或将视频/图片拖入窗口
-              </p>
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
@@ -228,6 +228,10 @@ export function AssetPickerDrawer({
                         />
                       ) : asset.type === 'video' ? (
                         <Film className="w-5 h-5 text-[#64748B]" />
+                      ) : asset.type === 'audio' ? (
+                        <Music className="w-5 h-5 text-[#16A34A]" />
+                      ) : asset.type === 'song' ? (
+                        <Music className="w-5 h-5 text-[#2563EB]" />
                       ) : (
                         <ImageIcon className="w-5 h-5 text-[#64748B]" />
                       )}
@@ -242,11 +246,6 @@ export function AssetPickerDrawer({
                       >
                         <Check className="w-3.5 h-3.5" />
                       </div>
-
-                      {/* Desktop Drag Affordance Tag */}
-                      <span className="hidden sm:inline-block absolute bottom-1 left-1.5 px-1 py-0.5 rounded bg-black/60 text-[10px] text-white/80 pointer-events-none">
-                        拖入画布
-                      </span>
                     </div>
 
                     <div className="p-2 space-y-0.5">
@@ -254,8 +253,17 @@ export function AssetPickerDrawer({
                         {asset.name}
                       </div>
                       <div className="text-[11px] font-mono-tabular text-[#64748B] dark:text-[#94A3B8] flex items-center gap-1.5">
-                        <span>{asset.type === 'video' ? '视频' : '图片'}</span>
-                        {asset.type === 'video' && asset.duration ? (
+                        <span>
+                          {asset.type === 'video'
+                            ? '视频'
+                            : asset.type === 'audio'
+                            ? '音频'
+                            : asset.type === 'song'
+                            ? '歌曲组合'
+                            : '图片'}
+                        </span>
+                        {(asset.type === 'video' || asset.type === 'audio' || asset.type === 'song') &&
+                        asset.duration ? (
                           <>
                             <span aria-hidden="true">·</span>
                             <span>{formatDurationCompact(asset.duration)}</span>

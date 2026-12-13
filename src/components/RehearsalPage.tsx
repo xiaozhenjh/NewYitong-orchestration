@@ -13,12 +13,18 @@ import {
 } from 'lucide-react';
 import {
   GlobalDefaults,
+  LyricSong,
   ProgramItem,
   RehearsalLogEntry,
   createId,
   formatTimecode,
+  getEffectiveCueDuration,
   getProgramTypeLabel,
+  hasTimedCueDriver,
+  resolvePrimaryTimedLayer,
 } from '../types/program';
+import { subscribeLyricSongs } from '../services/lyricStore';
+import { sharedLyricFollowEngine } from '../services/lyricFollowEngine';
 import { MediaStage } from './MediaStage';
 
 interface RehearsalPageProps {
@@ -42,13 +48,26 @@ export function RehearsalPage({
   const [globalFallback, setGlobalFallback] = useState(false);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
   const [logs, setLogs] = useState<RehearsalLogEntry[]>([]);
+  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
 
   const itemStartPerfRef = useRef<number>(Date.now());
+
+  useEffect(() => subscribeLyricSongs(setLyricSongs), []);
 
   const currentItem: ProgramItem | null =
     items.length > 0 && currentIndex >= 0 && currentIndex < items.length
       ? items[currentIndex]
       : null;
+
+  const hasTimedDriver = hasTimedCueDriver(currentItem);
+  const primaryTimedDriver = resolvePrimaryTimedLayer(currentItem);
+
+  // Rehearsal strictly follows pre-aligned lyric timestamps without mic follow interference
+  useEffect(() => {
+    if (sharedLyricFollowEngine.getFollowEnabled()) {
+      void sharedLyricFollowEngine.setFollowEnabled(false);
+    }
+  }, []);
 
   const appendLog = (action: string, programName: string, elapsedSeconds?: number) => {
     const now = new Date();
@@ -82,15 +101,17 @@ export function RehearsalPage({
       setRemainingSeconds(0);
       return;
     }
-    if (currentItem.type === 'video') {
-      const start = currentItem.startTime || 0;
-      const natural = currentItem.naturalDuration || currentItem.duration;
-      const end = currentItem.endTime > start ? currentItem.endTime : natural;
-      setRemainingSeconds(Math.max(0, end - start));
-    } else {
-      setRemainingSeconds(currentItem.duration);
-    }
-  }, [currentItem?.id]);
+    setRemainingSeconds(
+      getEffectiveCueDuration(currentItem, lyricSongs, defaults.imageStayDuration)
+    );
+  }, [currentItem?.id, hasTimedDriver]);
+
+  useEffect(() => {
+    if (!currentItem || isPlaying) return;
+    setRemainingSeconds(
+      getEffectiveCueDuration(currentItem, lyricSongs, defaults.imageStayDuration)
+    );
+  }, [currentItem, lyricSongs, defaults.imageStayDuration, isPlaying]);
 
   const jumpToIndex = (nextIdx: number, reason: string) => {
     if (items.length === 0) return;
@@ -119,7 +140,7 @@ export function RehearsalPage({
 
   // Auto countdown for image / ppt / blank items
   useEffect(() => {
-    if (!isPlaying || !autoAdvance || globalFallback || !currentItem || currentItem.type === 'video') {
+    if (!isPlaying || !autoAdvance || globalFallback || !currentItem || hasTimedDriver) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -139,7 +160,7 @@ export function RehearsalPage({
       });
     }, 100);
     return () => window.clearInterval(timer);
-  }, [isPlaying, autoAdvance, globalFallback, currentItem?.id, currentIndex, items.length]);
+  }, [isPlaying, autoAdvance, globalFallback, currentItem?.id, hasTimedDriver, currentIndex, items.length]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -224,11 +245,16 @@ export function RehearsalPage({
               defaults={defaults}
               isPlaying={isPlaying}
               forceFallback={globalFallback}
+              lyricSyncMode="timeline"
               onTimeUpdate={(curr, effectiveDur) => {
-                if (!currentItem || currentItem.type !== 'video') return;
-                const start = currentItem.startTime || 0;
+                if (!currentItem || !hasTimedDriver) return;
+                const start = primaryTimedDriver?.startTime || currentItem.startTime || 0;
                 const passed = Math.max(0, curr - start);
-                setRemainingSeconds(Math.max(0, effectiveDur - passed));
+                const resolvedDur =
+                  effectiveDur > 0
+                    ? effectiveDur
+                    : getEffectiveCueDuration(currentItem, lyricSongs, defaults.imageStayDuration);
+                setRemainingSeconds(Math.max(0, resolvedDur - passed));
               }}
               onEnded={() => {
                 if (!currentItem) return;

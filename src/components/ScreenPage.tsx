@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Bluetooth,
+  Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -8,27 +11,38 @@ import {
   FolderOpen,
   Globe,
   List,
+  LogOut,
   Maximize2,
   Minimize2,
+  Monitor,
   Pause,
   Play,
   SlidersHorizontal,
+  Smartphone,
   X,
 } from 'lucide-react';
+import { returnToLauncher, useOsEnvironment } from '../services/osBridge';
 import {
+  AppMode,
   LiveControlState,
+  LyricSong,
   MediaAsset,
   Project,
   ScreenRuntimeReport,
   StandbyConfig,
   formatTimecode,
+  getEffectiveCueDuration,
   getProgramTypeLabel,
+  hasTimedCueDriver,
+  resolvePrimaryTimedLayer,
 } from '../types/program';
+import { subscribeLyricSongs } from '../services/lyricStore';
 import {
   MediaPreloadProgress,
   preloadProjectMedia,
 } from '../services/screenCacheManager';
 import { ConnectionStatus } from '../services/syncClient';
+import { BluetoothLinkState } from '../services/bluetoothTransport';
 import { MediaStage } from './MediaStage';
 import { StandbyClockView } from './StandbyClockView';
 
@@ -41,11 +55,12 @@ interface ScreenPageProps {
   serverUrl: string;
   connectionStatus: ConnectionStatus;
   rttMs: number | null;
+  bluetoothState?: BluetoothLinkState;
   mediaRefreshKey: number;
   burstNotice: string | null;
   onSendLivePatch: (patch: Partial<LiveControlState>) => void;
   onReportRuntime: (report: ScreenRuntimeReport) => void;
-  onSwitchToDirector: () => void;
+  onSwitchMode: (mode: AppMode) => void;
   onOpenConnectionModal: () => void;
 }
 
@@ -58,17 +73,21 @@ export function ScreenPage({
   serverUrl,
   connectionStatus,
   rttMs,
+  bluetoothState,
   mediaRefreshKey,
   burstNotice,
   onSendLivePatch,
   onReportRuntime,
-  onSwitchToDirector,
+  onSwitchMode,
   onOpenConnectionModal,
 }: ScreenPageProps) {
   const [dockVisible, setDockVisible] = useState(false);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [drawerPanel, setDrawerPanel] = useState<'none' | 'projects' | 'cues'>('none');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hideDownloadOverlay, setHideDownloadOverlay] = useState(false);
+
+  const { inOs } = useOsEnvironment();
 
   const [preloadInfo, setPreloadInfo] = useState<MediaPreloadProgress>({
     status: 'idle',
@@ -83,9 +102,12 @@ export function ScreenPage({
   const [currentSec, setCurrentSec] = useState(0);
   const [effectiveDur, setEffectiveDur] = useState(0);
   const [remainingImageSec, setRemainingImageSec] = useState(0);
+  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
 
   const hideTimerRef = useRef<number | null>(null);
   const reportThrottleRef = useRef<number>(0);
+
+  useEffect(() => subscribeLyricSongs(setLyricSongs), []);
 
   const activeProject =
     projects.find((p) => p.id === liveState.projectId) || projects[0] || null;
@@ -93,6 +115,8 @@ export function ScreenPage({
   const safeCueIndex =
     items.length > 0 ? Math.max(0, Math.min(items.length - 1, liveState.cueIndex)) : 0;
   const currentItem = items[safeCueIndex] || null;
+  const hasTimedStageDriver = hasTimedCueDriver(currentItem);
+  const primaryTimedDriver = resolvePrimaryTimedLayer(currentItem);
 
   const isStandby = liveState.status === 'standby' || !activeProject || !currentItem;
   const isPlaying = !isStandby && liveState.status === 'playing';
@@ -104,7 +128,7 @@ export function ScreenPage({
       window.clearTimeout(hideTimerRef.current);
     }
     hideTimerRef.current = window.setTimeout(() => {
-      if (drawerPanel === 'none') {
+      if (drawerPanel === 'none' && !modeMenuOpen) {
         setDockVisible(false);
       }
     }, 3200);
@@ -152,15 +176,23 @@ export function ScreenPage({
       (info) => {
         setPreloadInfo(info);
       },
-      controller.signal
+      controller.signal,
+      lyricSongs
     );
 
     return () => {
       controller.abort();
     };
-  }, [activeProject?.id, activeProject?.updatedAt, assets.length, serverUrl, mediaRefreshKey]);
+  }, [
+    activeProject?.id,
+    activeProject?.updatedAt,
+    assets.length,
+    lyricSongs.length,
+    serverUrl,
+    mediaRefreshKey,
+  ]);
 
-  // Reset image timer when current cue changes
+  // Reset image/stage timer when current cue changes
   useEffect(() => {
     setCurrentSec(0);
     if (!currentItem) {
@@ -168,20 +200,33 @@ export function ScreenPage({
       setEffectiveDur(0);
       return;
     }
-    if (currentItem.type === 'video') {
-      const start = currentItem.startTime || 0;
-      const natural = currentItem.naturalDuration || currentItem.duration;
-      const end = currentItem.endTime > start ? Math.min(currentItem.endTime, natural) : natural;
-      setEffectiveDur(Math.max(0.1, end - start));
-    } else {
-      setEffectiveDur(currentItem.duration);
-      setRemainingImageSec(currentItem.duration);
+    const resolvedDur = getEffectiveCueDuration(
+      currentItem,
+      lyricSongs,
+      activeProject?.defaults.imageStayDuration || 6
+    );
+    setEffectiveDur(resolvedDur);
+    if (!hasTimedStageDriver) {
+      setRemainingImageSec(resolvedDur);
     }
-  }, [currentItem?.id]);
+  }, [currentItem?.id, hasTimedStageDriver]);
+
+  // Reconcile effective duration if lyric song metadata updates while cue is loaded
+  useEffect(() => {
+    if (!currentItem) return;
+    const resolvedDur = getEffectiveCueDuration(
+      currentItem,
+      lyricSongs,
+      activeProject?.defaults.imageStayDuration || 6
+    );
+    if (resolvedDur > 0 && Math.abs(effectiveDur - resolvedDur) > 0.25 && currentSec < 0.2) {
+      setEffectiveDur(resolvedDur);
+    }
+  }, [currentItem, lyricSongs, activeProject?.defaults.imageStayDuration]);
 
   // Image/slide/blank auto-advance countdown
   useEffect(() => {
-    if (!isPlaying || !currentItem || currentItem.type === 'video' || liveState.blackout) {
+    if (!isPlaying || !currentItem || hasTimedStageDriver || liveState.blackout) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -208,7 +253,7 @@ export function ScreenPage({
       });
     }, 200);
     return () => window.clearInterval(timer);
-  }, [isPlaying, currentItem?.id, safeCueIndex, items.length, liveState.blackout]);
+  }, [isPlaying, currentItem?.id, hasTimedStageDriver, safeCueIndex, items.length, liveState.blackout]);
 
   // Report live runtime telemetry back to Director
   useEffect(() => {
@@ -239,7 +284,7 @@ export function ScreenPage({
     currentItem?.id,
     isStandby,
     liveState.status,
-    Math.floor(currentSec * 2),
+    Math.floor(currentSec * 4),
     effectiveDur,
     preloadInfo.status,
     preloadInfo.progressPct,
@@ -308,11 +353,14 @@ export function ScreenPage({
           fitModeOverride={liveState.fitModeOverride}
           blackout={liveState.blackout}
           mediaRefreshKey={mediaRefreshKey}
+          lyricSyncMode="live"
           onTimeUpdate={(curr, dur) => {
-            if (!currentItem || currentItem.type !== 'video') return;
-            const start = currentItem.startTime || 0;
+            if (!currentItem || !hasTimedStageDriver) return;
+            const start = primaryTimedDriver?.startTime || currentItem.startTime || 0;
             setCurrentSec(Math.max(0, curr - start));
-            setEffectiveDur(dur);
+            if (dur > 0) {
+              setEffectiveDur(dur);
+            }
           }}
           onEnded={() => {
             if (!currentItem) return;
@@ -512,10 +560,75 @@ export function ScreenPage({
         </div>
       )}
 
+      {/* Mode Switch Popover Above Dock */}
+      {modeMenuOpen && (
+        <div
+          className="absolute inset-0 z-40"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setModeMenuOpen(false);
+          }}
+        >
+          <div className="absolute bottom-16 right-4 sm:right-auto sm:left-1/2 sm:translate-x-32 w-40 bg-[#181C22] border border-[#2D3542] rounded-lg shadow-xl py-1 text-[#F3F4F6]">
+            <button
+              type="button"
+              onClick={() => {
+                setModeMenuOpen(false);
+                onSwitchMode('director');
+              }}
+              className="w-full px-3 py-2 text-xs text-left flex items-center gap-2 hover:bg-[#2563EB] whitespace-nowrap cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span>导播模式</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setModeMenuOpen(false);
+                onSwitchMode('screen');
+              }}
+              className="w-full px-3 py-2 text-xs text-left flex items-center justify-between gap-2 bg-[#2563EB]/20 text-[#60A5FA] font-medium whitespace-nowrap cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Monitor className="w-3.5 h-3.5 shrink-0" />
+                <span>大屏幕模式</span>
+              </span>
+              <Check className="w-3.5 h-3.5 shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setModeMenuOpen(false);
+                onSwitchMode('remote');
+              }}
+              className="w-full px-3 py-2 text-xs text-left flex items-center gap-2 hover:bg-[#2563EB] whitespace-nowrap cursor-pointer"
+            >
+              <Smartphone className="w-3.5 h-3.5 shrink-0" />
+              <span>遥控器模式</span>
+            </button>
+            {inOs && (
+              <>
+                <div className="h-px bg-[#2D3542] my-1" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModeMenuOpen(false);
+                    void returnToLauncher();
+                  }}
+                  className="w-full px-3 py-2 text-xs text-left flex items-center gap-2 hover:bg-[#2563EB] whitespace-nowrap cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  <span>返回启动台</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Auto-Hiding Bottom Control Dock */}
       <div
         className={`absolute inset-x-0 bottom-4 z-30 flex justify-center px-4 transition-opacity duration-200 ${
-          dockVisible || drawerPanel !== 'none'
+          dockVisible || drawerPanel !== 'none' || modeMenuOpen
             ? 'opacity-100 pointer-events-auto'
             : 'opacity-0 pointer-events-none'
         }`}
@@ -621,41 +734,62 @@ export function ScreenPage({
 
           <div className="h-5 w-px bg-[#2D3542] shrink-0" />
 
-          <button
-            type="button"
-            onClick={toggleFullscreen}
-            className="h-8 px-2.5 rounded bg-[#222832] border border-[#2D3542] text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {isFullscreen ? (
-              <Minimize2 className="w-3.5 h-3.5" />
-            ) : (
-              <Maximize2 className="w-3.5 h-3.5" />
-            )}
-            <span>{isFullscreen ? '退出全屏' : '全屏'}</span>
-          </button>
+          {inOs ? (
+            <button
+              type="button"
+              onClick={() => {
+                void returnToLauncher();
+              }}
+              className="h-8 px-2.5 rounded bg-[#222832] hover:bg-[#2D3542] border border-[#2D3542] text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              title="返回启动台"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>退出</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="h-8 px-2.5 rounded bg-[#222832] border border-[#2D3542] text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+              <span>{isFullscreen ? '退出全屏' : '全屏'}</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={onOpenConnectionModal}
             className="h-8 px-2.5 rounded bg-[#222832] border border-[#2D3542] text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Globe className="w-3.5 h-3.5" />
+            {bluetoothState?.status === 'connected' && connectionStatus !== 'connected' ? (
+              <Bluetooth className="w-3.5 h-3.5 text-[#60A5FA]" />
+            ) : (
+              <Globe className="w-3.5 h-3.5" />
+            )}
             <span className="font-mono-tabular">
               {connectionStatus === 'connected'
                 ? `${rttMs ?? 1}ms`
-                : connectionStatus === 'connecting'
-                  ? '连接中'
-                  : '离线'}
+                : bluetoothState?.status === 'connected'
+                  ? '蓝牙'
+                  : connectionStatus === 'connecting'
+                    ? '连接中'
+                    : '离线'}
             </span>
           </button>
 
           <button
             type="button"
-            onClick={onSwitchToDirector}
+            onClick={() => setModeMenuOpen((v) => !v)}
             className="h-8 px-2.5 rounded bg-[#222832] hover:bg-[#2D3542] border border-[#2D3542] text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>导播端</span>
+            <span>模式</span>
+            <ChevronDown className="w-3 h-3" />
           </button>
         </div>
       </div>

@@ -1,0 +1,201 @@
+# 新艺通 OS — Web 端（SWA）接入文档
+
+> 版本：v3.1（2026-12-13）
+> 适用：运行在大屏 OS 内的新艺通演出页（SWA），需要感知 OS 环境、触发"返回启动台 / 退出到桌面"等系统行为的 Web 前端。
+
+## 1. 架构与通信原理
+
+```
+┌─────────────────────────────────────────────┐
+│ 大屏（新艺通 OS，Ubuntu 24.04 Live）          │
+│                                             │
+│  浏览器（kiosk 全屏）                         │
+│  └─ SWA 演出页（来自 8.210.180.91:3000）      │
+│        │  fetch ① 同机回环调用                │
+│        ▼                                     │
+│  启动台桥服务 127.0.0.1:8765（本机 Python）    │
+│  ├─ /api/launcher   → 返回启动台              │
+│  ├─ /api/desktop    → 退出到原生桌面          │
+│  └─ ...             → 其他系统动作            │
+└─────────────────────────────────────────────┘
+```
+
+- 桥服务**只监听 127.0.0.1:8765**，外部网络无法直接访问。
+- SWA 页面运行在大屏浏览器里，用 `fetch` 调 `http://127.0.0.1:8765/...` 即可；桥服务 CORS 全开，跨源请求被放行。
+- 演出页通过普通 URL 打开时（手机/电脑直开），这些调用会连接失败——**必须做好失败静默**（见 §5）。
+
+## 2. OS 环境识别
+
+OS 的浏览器打开演出页时，URL 会自动附加以下预埋参数：
+
+```
+http://8.210.180.91:3000/?mode=screen&server=http%3A%2F%2F8.210.180.91%3A3000&os=true
+```
+
+| 参数 | 值 | 说明 |
+|---|---|---|
+| `os` | `true` | 当前运行在新艺通 OS 定制系统内 → Web 端据此显示"返回启动台"按钮 |
+| `mode` | `screen` | 大屏模式 |
+| `server` | 服务器地址（URL 编码） | 当前配置的服务器地址 |
+
+也可以运行时向桥服务查询完整配置（推荐，能拿到服务器地址的最新值）：
+
+```
+GET http://127.0.0.1:8765/api/status
+```
+
+响应示例：
+
+```json
+{
+  "ok": true,
+  "network": { "online": true },
+  "server":  { "ok": true, "status": 200 },
+  "config": {
+    "app_name": "新艺通 OS",
+    "server_url": "http://8.210.180.91:3000",
+    "swa_url": "http://8.210.180.91:3000/?mode=screen&server=...&os=true",
+    "autostart_swa": "no",
+    "bubble": "yes",
+    "os": "true",
+    "launcher_version": "3.1",
+    "device_mode": "screen",
+    "return_api": "/api/launcher",
+    "exit_api": "/api/desktop"
+  },
+  "uptime": 372
+}
+```
+
+> Web 端如需在页面里拼接指向桥服务的地址，用 `config.return_api` / `config.exit_api`，不要写死路径，这样桥服务版本升级时无需改 Web 端。
+
+## 3. API 列表
+
+基础地址：`http://127.0.0.1:8765`（运行在大屏浏览器内时）
+
+### 3.1 POST /api/launcher —— 返回启动台（核心）
+
+Web 端"返回启动台"按钮调用此端点。
+
+```js
+fetch('http://127.0.0.1:8765/api/launcher', { method: 'POST' })
+```
+
+响应：`{"ok":true,"action":"launcher"}`
+
+效果：浏览器结束演出页，回到启动台界面。悬浮球/桌面图标是等效的本地入口。
+
+### 3.2 POST /api/desktop —— 退出到原生桌面
+
+```js
+fetch('http://127.0.0.1:8765/api/desktop', { method: 'POST' })
+```
+
+效果：关闭浏览器进程，留在 Ubuntu 原生桌面（用户可从桌面图标回启动台）。
+
+### 3.3 POST /api/launch —— 记录"开始演出"动作
+
+```js
+fetch('http://127.0.0.1:8765/api/launch', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ url: location.href })
+})
+```
+
+仅为桥服务记录事件（日志/状态），页面跳转由启动台前端完成。SWA 内一般不用。
+
+### 3.4 GET /api/status —— 状态与配置查询
+
+见 §2。可用于 Web 端展示连接状态、读取 server_url。
+
+### 3.5 GET /api/ping —— 存活探测
+
+```js
+fetch('http://127.0.0.1:8765/api/ping')   // → {"ok":true,"service":"newyitong-launcher"}
+```
+
+用于判断页面是否运行在 OS 环境内（比 URL 参数更可靠）。
+
+### 3.6 GET /api/log —— 运行日志（排障用）
+
+```js
+fetch('http://127.0.0.1:8765/api/log')   // → {"events":[{t,kind,detail},...]}
+```
+
+### 3.7 POST /api/power/reboot、POST /api/power/shutdown
+
+重启 / 关机大屏。⚠️ 现场规程**不使用重启**（热重启后 U 盘可能无法重新枚举），Web 端请勿提供重启入口；如需收尾退出系统，调 shutdown 即可。
+
+## 4. 推荐的前端封装（可直接抄）
+
+```js
+// ===== 新艺通 OS 桥接入 =====
+const BRIDGE = 'http://127.0.0.1:8765';
+let inOS = false;               // 是否运行在 OS 内
+let osConfig = null;
+
+async function detectOS() {
+  try {
+    const r = await fetch(`${BRIDGE}/api/ping`, { signal: AbortSignal.timeout(1500) });
+    const d = await r.json();
+    inOS = !!(d && d.ok);
+    if (inOS) osConfig = (await (await fetch(`${BRIDGE}/api/status`)).json()).config;
+  } catch { inOS = false; }
+  // inOS 为 true → 显示"返回启动台"按钮；false → 普通浏览器，隐藏
+}
+
+async function bridge(path, body) {
+  if (!inOS) return null;                       // 非 OS 环境静默跳过
+  try {
+    const r = await fetch(BRIDGE + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(3000),
+    });
+    return await r.json();
+  } catch (e) { console.warn('bridge fail', path, e); return null; }
+}
+
+// 页面加载时探测
+detectOS();
+
+// 返回启动台按钮
+btnBack.onclick = () => bridge('/api/launcher');
+// 退出到桌面（如需要）
+btnExit.onclick = () => bridge('/api/desktop');
+```
+
+要点：
+
+1. **先用 ping/status 探测**再显示 OS 专属按钮——同一页面在普通浏览器打开时不能出现无效按钮。
+2. **所有桥调用必须 try/catch + 超时**，失败静默（桥没起来≠页面不能用）。
+3. `inOS` 判断与 URL 参数 `os=true` 双保险：URL 参数可作首帧 UI 依据，ping 作最终依据。
+
+## 5. 跨源与网络注意事项
+
+- **协议必须 http→http**：SWA 站点是 `http://8.210.180.91:3000`，桥也是 http，浏览器允许这种混合调用；若未来 SWA 升级为 https，浏览器会**阻止向 http://127.0.0.1 的请求**（mixed content），到时需要 OS 侧把桥服务挂到 https 或 SWA 保持 http——升级前请先与 OS 侧确认。
+- **地址写 127.0.0.1 而不是大屏局域网 IP**：浏览器在本机执行，回环地址最直接，也避免防火墙问题。
+- 桥服务响应头已包含 `Access-Control-Allow-Origin: *`，无需预检配置（preflight 用的 OPTIONS 也已支持）。
+
+## 6. 验收测试（Web 端联调）
+
+在**大屏 OS 内**打开演出页后：
+
+| # | 测试 | 预期 |
+|---|---|---|
+| 1 | 浏览器控制台执行 `fetch('http://127.0.0.1:8765/api/ping').then(r=>r.json()).then(console.log)` | 返回 `{"ok":true,...}` |
+| 2 | `GET /api/status` | config.os === "true"，server_url 与实际一致 |
+| 3 | `POST /api/launcher` | 浏览器回到启动台界面 |
+| 4 | 从启动台重新进入演出页 → 页面显示返回按钮 | detectOS 生效 |
+| 5 | 普通电脑浏览器打开同一演出页 | 不显示返回按钮、无报错弹窗 |
+
+## 7. 版本对应关系
+
+| 桥服务版本 | 本文差异 |
+|---|---|
+| 3.0（v3 镜像） | 无 /api/settings、/api/launched 等设置类端点；Web 侧端点（launcher/desktop/launch/status/ping）相同 |
+| **3.1（v3.1 镜像）** | 本文所述全部端点 |
+
+设置类端点（`/api/settings-save`、`/api/test-server`、`/api/set-timezone`）属于启动台 UI 内部使用，Web 端一般无需调用；如确有远程配置需求，联系 OS 侧开放。

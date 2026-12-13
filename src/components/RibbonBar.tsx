@@ -3,10 +3,13 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpCircle,
+  Bluetooth,
+  Check,
   ChevronDown,
   ChevronRight,
   Clock,
   Copy,
+  Cpu,
   FilePlus,
   FileUp,
   Film,
@@ -22,18 +25,21 @@ import {
   Save,
   ShieldAlert,
   SlidersHorizontal,
+  Smartphone,
   Square,
   Sun,
   Trash2,
   Undo2,
 } from 'lucide-react';
 import {
+  AppMode,
   GlobalDefaults,
   ProjectSnapshotTag,
   TransitionType,
 } from '../types/program';
 import { ThemeMode } from '../services/projectStore';
 import { ConnectionStatus } from '../services/syncClient';
+import { BluetoothLinkState } from '../services/bluetoothTransport';
 
 export type RibbonTab = 'home' | 'insert' | 'transition' | 'show';
 
@@ -82,15 +88,18 @@ interface RibbonBarProps {
   onToggleFallbackTest: () => void;
   onStartRehearsalFromStart: () => void;
   onStartRehearsalFromCurrent: () => void;
-  // Sync, Dual-Mode & Live Screen controls
+  // Sync, Multi-Mode & Live Screen controls
+  currentMode?: AppMode;
   connectionStatus: ConnectionStatus;
   rttMs: number | null;
+  bluetoothState?: BluetoothLinkState;
   screenCount: number;
   onOpenConnectionModal: () => void;
-  onSwitchToScreenMode: () => void;
+  onSwitchMode: (mode: AppMode) => void;
   onOpenStandbyModal: () => void;
   onStartLiveBroadcast: () => void;
   onPushScreenStandby: () => void;
+  onOpenModelManagerModal?: () => void;
   onOpenServerUpdateModal?: () => void;
 }
 
@@ -137,21 +146,26 @@ export function RibbonBar({
   onToggleFallbackTest,
   onStartRehearsalFromStart,
   onStartRehearsalFromCurrent,
+  currentMode = 'director',
   connectionStatus,
   rttMs,
+  bluetoothState,
   screenCount,
   onOpenConnectionModal,
-  onSwitchToScreenMode,
+  onSwitchMode,
   onOpenStandbyModal,
   onStartLiveBroadcast,
   onPushScreenStandby,
+  onOpenModelManagerModal,
   onOpenServerUpdateModal,
 }: RibbonBarProps) {
   const [activeTab, setActiveTab] = useState<RibbonTab>('home');
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [snapshotSubOpen, setSnapshotSubOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const fileMenuRef = useRef<HTMLDivElement>(null);
+  const modeMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!fileMenuOpen) {
@@ -166,13 +180,31 @@ export function RibbonBar({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setFileMenuOpen(false);
     };
-    window.addEventListener('mousedown', onDown);
+    document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('mousedown', onDown);
+      document.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
   }, [fileMenuOpen]);
+
+  useEffect(() => {
+    if (!modeMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (modeMenuRef.current && !modeMenuRef.current.contains(e.target as Node)) {
+        setModeMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModeMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [modeMenuOpen]);
 
   return (
     <header className="shrink-0 bg-[#FFFFFF] dark:bg-[#181C22] border-b border-[#E2E8F0] dark:border-[#2D3542] select-none">
@@ -332,6 +364,18 @@ export function RibbonBar({
                   type="button"
                   onClick={() => {
                     setFileMenuOpen(false);
+                    onOpenModelManagerModal?.();
+                  }}
+                  className="w-full px-3 py-2 text-xs text-left flex items-center gap-2.5 hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white whitespace-nowrap cursor-pointer"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  <span>模型管理...</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileMenuOpen(false);
                     onOpenServerUpdateModal?.();
                   }}
                   className="w-full px-3 py-2 text-xs text-left flex items-center gap-2.5 hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white whitespace-nowrap cursor-pointer"
@@ -419,28 +463,98 @@ export function RibbonBar({
           <button
             type="button"
             onClick={onOpenConnectionModal}
-            title="服务器连接设置"
+            title="连接设置"
             className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Globe className="w-3.5 h-3.5" />
+            {bluetoothState?.status === 'connected' && connectionStatus !== 'connected' ? (
+              <Bluetooth className="w-3.5 h-3.5 text-[#2563EB]" />
+            ) : (
+              <Globe className="w-3.5 h-3.5" />
+            )}
             <span className="font-mono-tabular">
               {connectionStatus === 'connected'
                 ? `${rttMs ?? 1}ms`
-                : connectionStatus === 'connecting'
-                  ? '连接中'
-                  : '未连接'}
+                : bluetoothState?.status === 'connected'
+                  ? '蓝牙'
+                  : connectionStatus === 'connecting'
+                    ? '连接中'
+                    : '未连接'}
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={onSwitchToScreenMode}
-            title="切换至大屏幕播放模式"
-            className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Monitor className="w-3.5 h-3.5" />
-            <span>大屏幕</span>
-          </button>
+          <div ref={modeMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setModeMenuOpen((v) => !v)}
+              title="切换工作模式"
+              className="h-7 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6] text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Monitor className="w-3.5 h-3.5 shrink-0" />
+              <span>模式</span>
+              <ChevronDown className="w-3 h-3 text-[#64748B] shrink-0" />
+            </button>
+
+            {modeMenuOpen && (
+              <div className="absolute right-0 top-full mt-1 w-36 bg-[#FFFFFF] dark:bg-[#1F242D] border border-[#E2E8F0] dark:border-[#2D3542] rounded-lg shadow-lg py-1 z-50">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModeMenuOpen(false);
+                    onSwitchMode('director');
+                  }}
+                  className={`w-full px-3 py-2 text-xs text-left flex items-center justify-between gap-2 whitespace-nowrap cursor-pointer ${
+                    currentMode === 'director'
+                      ? 'bg-[#EFF6FF] dark:bg-[#2563EB]/20 text-[#2563EB] font-medium'
+                      : 'hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                    <span>导播模式</span>
+                  </span>
+                  {currentMode === 'director' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModeMenuOpen(false);
+                    onSwitchMode('screen');
+                  }}
+                  className={`w-full px-3 py-2 text-xs text-left flex items-center justify-between gap-2 whitespace-nowrap cursor-pointer ${
+                    currentMode === 'screen'
+                      ? 'bg-[#EFF6FF] dark:bg-[#2563EB]/20 text-[#2563EB] font-medium'
+                      : 'hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Monitor className="w-3.5 h-3.5 shrink-0" />
+                    <span>大屏幕模式</span>
+                  </span>
+                  {currentMode === 'screen' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModeMenuOpen(false);
+                    onSwitchMode('remote');
+                  }}
+                  className={`w-full px-3 py-2 text-xs text-left flex items-center justify-between gap-2 whitespace-nowrap cursor-pointer ${
+                    currentMode === 'remote'
+                      ? 'bg-[#EFF6FF] dark:bg-[#2563EB]/20 text-[#2563EB] font-medium'
+                      : 'hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                    <span>遥控器模式</span>
+                  </span>
+                  {currentMode === 'remote' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                </button>
+              </div>
+            )}
+          </div>
 
           {activeProjectName && (
             <button

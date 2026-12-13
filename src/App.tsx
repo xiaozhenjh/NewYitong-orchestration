@@ -13,13 +13,19 @@ import {
   ProgramLayer,
   Project,
   ProjectSnapshotTag,
+  ProgramType,
   ScreenRuntimeReport,
   StandbyConfig,
   TransitionType,
+  createAccompanimentLayerIfNeeded,
   createId,
   createLayerFromAsset,
   createLayerFromInputSource,
+  getLyricSongDurationSec,
   getProgramLayers,
+  hasTimedCueDriver,
+  syncCueItemWithLayers,
+  syncProjectsWithLyricSongs,
 } from './types/program';
 import {
   ThemeMode,
@@ -38,17 +44,21 @@ import {
   ingestFileToAsset,
   loadMediaLibrary,
   saveMediaLibrary,
+  syncSongToMediaAsset,
 } from './services/mediaLibraryStore';
 import {
   loadSavedServerUrl,
+  normalizeServerUrl,
   resolveStartupParams,
   saveServerUrl,
 } from './services/startupConfig';
+import { detectOsEnvironment, getOsConfig } from './services/osBridge';
 import {
   ConnectionStatus,
   deleteMediaFromServer,
   syncClient,
 } from './services/syncClient';
+import { BluetoothLinkState } from './services/bluetoothTransport';
 import {
   setInputSources,
   subscribeInputSources,
@@ -61,6 +71,7 @@ import { RehearsalPage } from './components/RehearsalPage';
 import { DefaultsPage } from './components/DefaultsPage';
 import { LiveControlPage } from './components/LiveControlPage';
 import { ScreenPage } from './components/ScreenPage';
+import { RemoteControlPage } from './components/RemoteControlPage';
 import { ConnectionModal } from './components/ConnectionModal';
 import { StandbyConfigModal } from './components/StandbyConfigModal';
 import { ServerUpdateModal } from './components/ServerUpdateModal';
@@ -71,11 +82,29 @@ import { MediaLibraryModal } from './components/MediaLibraryModal';
 import { AssetPickerDrawer } from './components/AssetPickerDrawer';
 import { InputSourcePanel } from './components/InputSourcePanel';
 import { LyricTimelinePage } from './components/LyricTimelinePage';
+import { ModelManagerModal, ModelManagerTab } from './components/ModelManagerModal';
 import {
   applyIncomingLyricSnapshot,
+  deleteLyricSong,
   loadLyricSongs,
   setLyricSongs,
+  subscribeLyricSongs,
+  upsertLyricSong,
 } from './services/lyricStore';
+
+function resolveProgramTypeForAsset(asset: MediaAsset): ProgramType {
+  return asset.type === 'image' ? 'image' : 'video';
+}
+
+function isTimedInputSource(source: InputSource): boolean {
+  if (source.type === 'video' || source.type === 'audio' || source.type === 'lyric') {
+    return true;
+  }
+  if (source.type === 'asset') {
+    return !source.mimeType?.startsWith('image/');
+  }
+  return false;
+}
 
 const STANDBY_STORAGE_KEY = 'xinyitong_standby_v1';
 
@@ -111,6 +140,10 @@ export default function App() {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [p2pReady, setP2pReady] = useState(false);
+  const [rtcPeerCount, setRtcPeerCount] = useState(0);
+  const [bluetoothState, setBluetoothState] = useState<BluetoothLinkState>(() =>
+    syncClient.getBluetoothState()
+  );
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [standbyConfig, setStandbyConfig] = useState<StandbyConfig>(() => loadSavedStandby());
   const [liveState, setLiveState] = useState<LiveControlState>(DEFAULT_LIVE_CONTROL_STATE);
@@ -142,6 +175,8 @@ export default function App() {
   const [connectionModalOpen, setConnectionModalOpen] = useState(false);
   const [standbyModalOpen, setStandbyModalOpen] = useState(false);
   const [serverUpdateModalOpen, setServerUpdateModalOpen] = useState(false);
+  const [modelManagerOpen, setModelManagerOpen] = useState(false);
+  const [modelManagerTab, setModelManagerTab] = useState<ModelManagerTab>('presets');
 
   // 20-step undo / redo stacks
   const [undoStack, setUndoStack] = useState<ProgramItem[][]>([]);
@@ -183,6 +218,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    return subscribeLyricSongs((songs) => {
+      setMediaAssets((prev) => {
+        const nonSongs = prev.filter((a) => a.type !== 'song');
+        const songAssets = songs.map((s) => syncSongToMediaAsset(s));
+        return [...nonSongs, ...songAssets];
+      });
+      setProjects((prev) => {
+        const synced = syncProjectsWithLyricSongs(prev, songs);
+        if (synced !== prev && appModeRef.current === 'director') {
+          syncClient.pushProjects(synced);
+        }
+        return synced;
+      });
+    });
+  }, []);
+
+  useEffect(() => {
     try {
       localStorage.setItem(STANDBY_STORAGE_KEY, JSON.stringify(standbyConfig));
     } catch {
@@ -197,14 +249,26 @@ export default function App() {
   // Resolve URL & Tauri Desktop CLI launch parameters
   useEffect(() => {
     let active = true;
-    resolveStartupParams().then((params) => {
+    resolveStartupParams().then(async (params) => {
       if (!active) return;
       if (params.explicitMode) {
         setAppMode(params.mode);
       }
-      if (params.serverUrl) {
-        setServerUrl(params.serverUrl);
-        saveServerUrl(params.serverUrl);
+      let targetServerUrl = params.serverUrl;
+      if (!targetServerUrl) {
+        const inOs = await detectOsEnvironment();
+        if (inOs) {
+          const conf = getOsConfig();
+          if (conf?.server_url) {
+            targetServerUrl = normalizeServerUrl(conf.server_url);
+          }
+        }
+      } else {
+        void detectOsEnvironment();
+      }
+      if (targetServerUrl) {
+        setServerUrl(targetServerUrl);
+        saveServerUrl(targetServerUrl);
       }
       if (params.projectId) {
         setActiveProjectId(params.projectId);
@@ -226,6 +290,7 @@ export default function App() {
         setConnectionStatus(status);
         setRttMs(rtt);
         setP2pReady(p2p);
+        setRtcPeerCount(syncClient.getRtcPeerCount());
       },
       onInitState: (payload) => {
         setPeers(payload.peers);
@@ -240,7 +305,15 @@ export default function App() {
         }
         // Reconcile projects & assets
         if (payload.projects.length > 0) {
-          setProjects(payload.projects);
+          const songsToSync = payload.lyrics && payload.lyrics.length > 0 ? payload.lyrics : loadLyricSongs();
+          setProjects(syncProjectsWithLyricSongs(payload.projects, songsToSync));
+          if (appModeRef.current === 'remote') {
+            setActiveProjectId((curr) =>
+              curr && payload.projects.some((p) => p.id === curr)
+                ? curr
+                : payload.liveState?.projectId || payload.projects[0].id
+            );
+          }
         } else if (appModeRef.current === 'director' && projectsRef.current.length > 0) {
           syncClient.pushProjects(projectsRef.current);
         }
@@ -273,7 +346,7 @@ export default function App() {
         }
       },
       onProjectsSync: (nextProjects) => {
-        setProjects(nextProjects);
+        setProjects(syncProjectsWithLyricSongs(nextProjects, loadLyricSongs()));
       },
       onAssetsSync: (nextAssets) => {
         setMediaAssets(nextAssets);
@@ -305,6 +378,10 @@ export default function App() {
         }, 3500);
       },
     });
+  }, []);
+
+  useEffect(() => {
+    return syncClient.subscribeBluetoothState(setBluetoothState);
   }, []);
 
   useEffect(() => {
@@ -350,6 +427,12 @@ export default function App() {
     setProjects((prev) => {
       const next = updater(prev);
       syncClient.pushProjects(next);
+      const hasLyrics = next.some((p) =>
+        p.items.some((it) => getProgramLayers(it).some((l) => l.type === 'lyric'))
+      );
+      if (hasLyrics) {
+        syncClient.pushLyrics(loadLyricSongs());
+      }
       return next;
     });
   };
@@ -383,11 +466,21 @@ export default function App() {
   };
 
   const handleRenameAsset = (id: string, name: string) => {
+    const target = mediaAssets.find((a) => a.id === id);
+    if (target?.type === 'song' && target.songData) {
+      upsertLyricSong({ ...target.songData, title: name }, true);
+      return;
+    }
     setAssetsAndSync((prev) => prev.map((a) => (a.id === id ? { ...a, name } : a)));
   };
 
   const handleDeleteAsset = (id: string) => {
     const target = mediaAssets.find((a) => a.id === id);
+    if (target?.type === 'song' && target.songId) {
+      deleteLyricSong(target.songId, true);
+      showToast('已从素材库移除歌曲');
+      return;
+    }
     setAssetsAndSync((prev) => prev.filter((a) => a.id !== id));
     if (target?.mediaId && serverUrl) {
       void deleteMediaFromServer(serverUrl, target.mediaId);
@@ -526,7 +619,7 @@ export default function App() {
       volume: nextDefaults.volume,
       fitMode: nextDefaults.fitMode,
       bgColor: nextDefaults.bgColor,
-      duration: it.type === 'video' ? it.duration : nextDefaults.imageStayDuration,
+      duration: hasTimedCueDriver(it) ? it.duration : nextDefaults.imageStayDuration,
     }));
     commitProjectItems(updatedItems);
     showToast('已应用模板至全部节目');
@@ -564,37 +657,73 @@ export default function App() {
     const existingLayers = getProgramLayers(targetItem);
     const isEmpty = existingLayers.length === 0;
     const newLayer = createLayerFromAsset(asset, activeProject.defaults, isEmpty);
-    const nextLayers = [newLayer, ...existingLayers];
+    const toPrepend: ProgramLayer[] = [newLayer];
 
+    if (asset.type === 'song') {
+      const accomMediaId = asset.accompanimentMediaId || asset.mediaId;
+      const accom = createAccompanimentLayerIfNeeded({
+        existingLayers: [...toPrepend, ...existingLayers],
+        title: asset.name,
+        mediaId: accomMediaId,
+        mediaName: asset.accompanimentMediaName || asset.fileName,
+        durationSec: asset.duration || getLyricSongDurationSec(asset.songData),
+        defaults: activeProject.defaults,
+        assetId: asset.id,
+      });
+      if (accom) toPrepend.push(accom);
+    }
+
+    const nextLayers = [...toPrepend, ...existingLayers];
+    const songs = loadLyricSongs();
     const nextItems = activeProject.items.map((it) => {
       if (it.id !== targetItem.id) return it;
+      const synced = syncCueItemWithLayers(it, nextLayers, songs, activeProject.defaults);
       return {
-        ...it,
-        type: it.type === 'blank' ? asset.type : it.type,
-        thumbnailDataUrl: it.thumbnailDataUrl || asset.thumbnailDataUrl,
-        layers: nextLayers,
+        ...synced,
+        thumbnailDataUrl: synced.thumbnailDataUrl || asset.thumbnailDataUrl,
       };
     });
     commitProjectItems(nextItems);
-    showToast(`已置入图层 ${asset.name}`);
+    showToast(
+      toPrepend.length > 1 ? `已置入 ${asset.name} 及伴奏音轨` : `已置入图层 ${asset.name}`
+    );
   };
 
   const handleCreateProgramFromAsset = (asset: MediaAsset) => {
     if (!activeProject) return;
-    const isVid = asset.type === 'video';
-    const dur = isVid ? asset.duration || 10 : activeProject.defaults.imageStayDuration;
+    const isTimed = asset.type === 'video' || asset.type === 'audio' || asset.type === 'song';
+    const rawDur =
+      asset.type === 'song'
+        ? asset.duration || getLyricSongDurationSec(asset.songData) || 30
+        : isTimed
+          ? asset.duration || 0
+          : activeProject.defaults.imageStayDuration;
+    const dur = rawDur > 0 ? rawDur : isTimed ? 10 : activeProject.defaults.imageStayDuration;
     const layer = createLayerFromAsset(asset, activeProject.defaults, true);
-    const newItem: ProgramItem = {
+    const layers: ProgramLayer[] = [layer];
+    if (asset.type === 'song') {
+      const accom = createAccompanimentLayerIfNeeded({
+        existingLayers: layers,
+        title: asset.name,
+        mediaId: asset.accompanimentMediaId || asset.mediaId,
+        mediaName: asset.accompanimentMediaName || asset.fileName,
+        durationSec: rawDur,
+        defaults: activeProject.defaults,
+        assetId: asset.id,
+      });
+      if (accom) layers.push(accom);
+    }
+    const baseItem: ProgramItem = {
       id: createId('cue'),
       name: asset.name,
-      type: asset.type,
+      type: resolveProgramTypeForAsset(asset),
       mediaId: asset.mediaId,
       mediaName: asset.fileName,
       thumbnailDataUrl: asset.thumbnailDataUrl,
       duration: dur,
-      naturalDuration: isVid ? dur : undefined,
+      naturalDuration: isTimed && rawDur > 0 ? rawDur : undefined,
       startTime: 0,
-      endTime: isVid ? dur : 0,
+      endTime: isTimed && rawDur > 0 ? rawDur : 0,
       loop: false,
       autoNext: true,
       volume: activeProject.defaults.volume,
@@ -606,8 +735,9 @@ export default function App() {
       transitionDuration: activeProject.defaults.transitionDuration,
       fallbackBgColor: '#000000',
       notes: '',
-      layers: [layer],
+      layers,
     };
+    const newItem = syncCueItemWithLayers(baseItem, layers, loadLyricSongs(), activeProject.defaults);
     commitProjectItems([...activeProject.items, newItem]);
     setSelectedId(newItem.id);
     showToast(`已新建节目 ${asset.name}`);
@@ -628,7 +758,8 @@ export default function App() {
     if (!targetItem) return;
 
     const existingLayers = getProgramLayers(targetItem);
-    const newLayers: ProgramLayer[] = assets.map((asset, idx) => {
+    const newLayers: ProgramLayer[] = [];
+    assets.forEach((asset, idx) => {
       const isFirstEmpty = existingLayers.length === 0 && idx === 0;
       const layer = createLayerFromAsset(asset, activeProject.defaults, isFirstEmpty);
       if (!isFirstEmpty) {
@@ -636,17 +767,29 @@ export default function App() {
         layer.x = Math.min(60, layer.x + offset);
         layer.y = Math.min(60, layer.y + offset);
       }
-      return layer;
+      newLayers.push(layer);
+      if (asset.type === 'song') {
+        const accom = createAccompanimentLayerIfNeeded({
+          existingLayers: [...newLayers, ...existingLayers],
+          title: asset.name,
+          mediaId: asset.accompanimentMediaId || asset.mediaId,
+          mediaName: asset.accompanimentMediaName || asset.fileName,
+          durationSec: asset.duration || getLyricSongDurationSec(asset.songData),
+          defaults: activeProject.defaults,
+          assetId: asset.id,
+        });
+        if (accom) newLayers.push(accom);
+      }
     });
 
     const nextLayers = [...newLayers, ...existingLayers];
+    const songs = loadLyricSongs();
     const nextItems = activeProject.items.map((it) => {
       if (it.id !== targetItem.id) return it;
+      const synced = syncCueItemWithLayers(it, nextLayers, songs, activeProject.defaults);
       return {
-        ...it,
-        type: it.type === 'blank' ? assets[0].type : it.type,
-        thumbnailDataUrl: it.thumbnailDataUrl || assets[0].thumbnailDataUrl,
-        layers: nextLayers,
+        ...synced,
+        thumbnailDataUrl: synced.thumbnailDataUrl || assets[0].thumbnailDataUrl,
       };
     });
     commitProjectItems(nextItems);
@@ -655,21 +798,41 @@ export default function App() {
 
   const handleCreateProgramsFromAssets = (assets: MediaAsset[]) => {
     if (!activeProject || assets.length === 0) return;
+    const songs = loadLyricSongs();
     const newItems: ProgramItem[] = assets.map((asset) => {
-      const isVid = asset.type === 'video';
-      const dur = isVid ? asset.duration || 10 : activeProject.defaults.imageStayDuration;
+      const isTimed = asset.type === 'video' || asset.type === 'audio' || asset.type === 'song';
+      const rawDur =
+        asset.type === 'song'
+          ? asset.duration || getLyricSongDurationSec(asset.songData) || 30
+          : isTimed
+            ? asset.duration || 0
+            : activeProject.defaults.imageStayDuration;
+      const dur = rawDur > 0 ? rawDur : isTimed ? 10 : activeProject.defaults.imageStayDuration;
       const layer = createLayerFromAsset(asset, activeProject.defaults, true);
-      return {
+      const layers: ProgramLayer[] = [layer];
+      if (asset.type === 'song') {
+        const accom = createAccompanimentLayerIfNeeded({
+          existingLayers: layers,
+          title: asset.name,
+          mediaId: asset.accompanimentMediaId || asset.mediaId,
+          mediaName: asset.accompanimentMediaName || asset.fileName,
+          durationSec: rawDur,
+          defaults: activeProject.defaults,
+          assetId: asset.id,
+        });
+        if (accom) layers.push(accom);
+      }
+      const baseItem: ProgramItem = {
         id: createId('cue'),
         name: asset.name,
-        type: asset.type,
+        type: resolveProgramTypeForAsset(asset),
         mediaId: asset.mediaId,
         mediaName: asset.fileName,
         thumbnailDataUrl: asset.thumbnailDataUrl,
         duration: dur,
-        naturalDuration: isVid ? dur : undefined,
+        naturalDuration: isTimed && rawDur > 0 ? rawDur : undefined,
         startTime: 0,
-        endTime: isVid ? dur : 0,
+        endTime: isTimed && rawDur > 0 ? rawDur : 0,
         loop: false,
         autoNext: true,
         volume: activeProject.defaults.volume,
@@ -681,8 +844,9 @@ export default function App() {
         transitionDuration: activeProject.defaults.transitionDuration,
         fallbackBgColor: '#000000',
         notes: '',
-        layers: [layer],
+        layers,
       };
+      return syncCueItemWithLayers(baseItem, layers, songs, activeProject.defaults);
     });
     const next = [...activeProject.items];
     const insertIdx =
@@ -712,21 +876,36 @@ export default function App() {
       activeProject.defaults,
       existingLayers.length === 0
     );
-    const layerWidth = 40;
-    const layerHeight = 40;
-    newLayer.x = Math.max(0, Math.min(100 - layerWidth, Math.round(xPct - layerWidth / 2)));
-    newLayer.y = Math.max(0, Math.min(100 - layerHeight, Math.round(yPct - layerHeight / 2)));
-    newLayer.width = layerWidth;
-    newLayer.height = layerHeight;
+    if (existingLayers.length > 0 && asset.type !== 'audio') {
+      const layerWidth = asset.type === 'song' ? 84 : 40;
+      const layerHeight = asset.type === 'song' ? 64 : 40;
+      newLayer.x = Math.max(0, Math.min(100 - layerWidth, Math.round(xPct - layerWidth / 2)));
+      newLayer.y = Math.max(0, Math.min(100 - layerHeight, Math.round(yPct - layerHeight / 2)));
+      newLayer.width = layerWidth;
+      newLayer.height = layerHeight;
+    }
 
-    const nextLayers = [newLayer, ...existingLayers];
+    const nextLayers: ProgramLayer[] = [newLayer, ...existingLayers];
+    if (asset.type === 'song') {
+      const accom = createAccompanimentLayerIfNeeded({
+        existingLayers: nextLayers,
+        title: asset.name,
+        mediaId: asset.accompanimentMediaId || asset.mediaId,
+        mediaName: asset.accompanimentMediaName || asset.fileName,
+        durationSec: asset.duration || getLyricSongDurationSec(asset.songData),
+        defaults: activeProject.defaults,
+        assetId: asset.id,
+      });
+      if (accom) nextLayers.splice(1, 0, accom);
+    }
+
+    const songs = loadLyricSongs();
     const nextItems = activeProject.items.map((it) => {
       if (it.id !== targetItem.id) return it;
+      const synced = syncCueItemWithLayers(it, nextLayers, songs, activeProject.defaults);
       return {
-        ...it,
-        type: it.type === 'blank' ? asset.type : it.type,
-        thumbnailDataUrl: it.thumbnailDataUrl || asset.thumbnailDataUrl,
-        layers: nextLayers,
+        ...synced,
+        thumbnailDataUrl: synced.thumbnailDataUrl || asset.thumbnailDataUrl,
       };
     });
     commitProjectItems(nextItems);
@@ -738,21 +917,35 @@ export default function App() {
     const targetItem = activeProject.items.find((it) => it.id === selectedId);
     if (!targetItem) return;
 
+    const songs = loadLyricSongs();
+    const matchedSong = source.lyricConfig?.songId
+      ? songs.find((s) => s.id === source.lyricConfig!.songId)
+      : undefined;
     const existingLayers = getProgramLayers(targetItem);
     const isEmpty = existingLayers.length === 0;
     const newLayer = createLayerFromInputSource(source, activeProject.defaults, isEmpty);
-    const nextLayers = [newLayer, ...existingLayers];
+    const toPrepend: ProgramLayer[] = [newLayer];
 
+    if (newLayer.type === 'lyric' && (source.mediaId || matchedSong?.mediaId)) {
+      const accom = createAccompanimentLayerIfNeeded({
+        existingLayers: [...toPrepend, ...existingLayers],
+        title: source.name,
+        mediaId: source.mediaId || matchedSong?.mediaId,
+        mediaName: source.fileName || matchedSong?.mediaName,
+        durationSec: source.duration || getLyricSongDurationSec(matchedSong),
+        defaults: activeProject.defaults,
+        assetId: source.assetId,
+        sourceId: source.id,
+        volume: source.volume,
+        muted: source.muted,
+      });
+      if (accom) toPrepend.push(accom);
+    }
+
+    const nextLayers = [...toPrepend, ...existingLayers];
     const nextItems = activeProject.items.map((it) => {
       if (it.id !== targetItem.id) return it;
-      return {
-        ...it,
-        type:
-          it.type === 'blank' && (source.type === 'video' || source.type === 'audio')
-            ? 'video'
-            : it.type,
-        layers: nextLayers,
-      };
+      return syncCueItemWithLayers(it, nextLayers, songs, activeProject.defaults);
     });
     commitProjectItems(nextItems);
     showToast(`已置入输入源 ${source.name}`);
@@ -760,22 +953,47 @@ export default function App() {
 
   const handleCreateProgramFromInputSource = (source: InputSource) => {
     if (!activeProject) return;
-    const isTimedMedia = source.type === 'video' || source.type === 'audio';
+    const songs = loadLyricSongs();
+    const matchedSong = source.lyricConfig?.songId
+      ? songs.find((s) => s.id === source.lyricConfig!.songId)
+      : undefined;
+    const isTimedMedia = isTimedInputSource(source);
+    const isImageAsset = source.type === 'asset' && source.mimeType?.startsWith('image/');
+    const resolvedDur =
+      source.duration ||
+      getLyricSongDurationSec(matchedSong || source.lyricConfig?.songSnapshot) ||
+      0;
     const dur = isTimedMedia
-      ? source.duration || 10
+      ? resolvedDur || 10
       : activeProject.defaults.imageStayDuration;
     const layer = createLayerFromInputSource(source, activeProject.defaults, true);
-    const newItem: ProgramItem = {
+    const layers: ProgramLayer[] = [layer];
+    if (layer.type === 'lyric' && (source.mediaId || matchedSong?.mediaId)) {
+      const accom = createAccompanimentLayerIfNeeded({
+        existingLayers: layers,
+        title: source.name,
+        mediaId: source.mediaId || matchedSong?.mediaId,
+        mediaName: source.fileName || matchedSong?.mediaName,
+        durationSec: resolvedDur,
+        defaults: activeProject.defaults,
+        assetId: source.assetId,
+        sourceId: source.id,
+        volume: source.volume,
+        muted: source.muted,
+      });
+      if (accom) layers.push(accom);
+    }
+    const baseItem: ProgramItem = {
       id: createId('cue'),
       name: source.name,
-      type: isTimedMedia ? 'video' : 'blank',
-      mediaId: source.mediaId,
-      mediaName: source.fileName,
+      type: isImageAsset ? 'image' : isTimedMedia ? 'video' : 'blank',
+      mediaId: source.mediaId || matchedSong?.mediaId,
+      mediaName: source.fileName || matchedSong?.mediaName,
       thumbnailDataUrl: source.thumbnailDataUrl,
       duration: dur,
-      naturalDuration: isTimedMedia ? dur : undefined,
+      naturalDuration: isTimedMedia && resolvedDur > 0 ? resolvedDur : undefined,
       startTime: 0,
-      endTime: isTimedMedia ? dur : 0,
+      endTime: isTimedMedia && resolvedDur > 0 ? resolvedDur : 0,
       loop: false,
       autoNext: isTimedMedia,
       volume: source.volume ?? activeProject.defaults.volume,
@@ -787,8 +1005,9 @@ export default function App() {
       transitionDuration: activeProject.defaults.transitionDuration,
       fallbackBgColor: '#000000',
       notes: '',
-      layers: [layer],
+      layers,
     };
+    const newItem = syncCueItemWithLayers(baseItem, layers, songs, activeProject.defaults);
     commitProjectItems([...activeProject.items, newItem]);
     setSelectedId(newItem.id);
     showToast(`已新建节目 ${source.name}`);
@@ -805,32 +1024,45 @@ export default function App() {
       return;
     }
 
+    const songs = loadLyricSongs();
+    const matchedSong = source.lyricConfig?.songId
+      ? songs.find((s) => s.id === source.lyricConfig!.songId)
+      : undefined;
     const existingLayers = getProgramLayers(targetItem);
     const newLayer = createLayerFromInputSource(
       source,
       activeProject.defaults,
       existingLayers.length === 0
     );
-    if (existingLayers.length > 0) {
-      const layerWidth = source.type === 'text' ? 76 : 42;
-      const layerHeight = source.type === 'text' ? 14 : 42;
+    if (existingLayers.length > 0 && newLayer.type !== 'audio') {
+      const layerWidth = source.type === 'text' ? 76 : newLayer.type === 'lyric' ? 84 : 42;
+      const layerHeight = source.type === 'text' ? 14 : newLayer.type === 'lyric' ? 64 : 42;
       newLayer.x = Math.max(0, Math.min(100 - layerWidth, Math.round(xPct - layerWidth / 2)));
       newLayer.y = Math.max(0, Math.min(100 - layerHeight, Math.round(yPct - layerHeight / 2)));
       newLayer.width = layerWidth;
       newLayer.height = layerHeight;
     }
 
-    const nextLayers = [newLayer, ...existingLayers];
+    const nextLayers: ProgramLayer[] = [newLayer, ...existingLayers];
+    if (newLayer.type === 'lyric' && (source.mediaId || matchedSong?.mediaId)) {
+      const accom = createAccompanimentLayerIfNeeded({
+        existingLayers: nextLayers,
+        title: source.name,
+        mediaId: source.mediaId || matchedSong?.mediaId,
+        mediaName: source.fileName || matchedSong?.mediaName,
+        durationSec: source.duration || getLyricSongDurationSec(matchedSong),
+        defaults: activeProject.defaults,
+        assetId: source.assetId,
+        sourceId: source.id,
+        volume: source.volume,
+        muted: source.muted,
+      });
+      if (accom) nextLayers.splice(1, 0, accom);
+    }
+
     const nextItems = activeProject.items.map((it) => {
       if (it.id !== targetItem.id) return it;
-      return {
-        ...it,
-        type:
-          it.type === 'blank' && (source.type === 'video' || source.type === 'audio')
-            ? 'video'
-            : it.type,
-        layers: nextLayers,
-      };
+      return syncCueItemWithLayers(it, nextLayers, songs, activeProject.defaults);
     });
     commitProjectItems(nextItems);
     showToast(`已拖入输入源 ${source.name}`);
@@ -849,6 +1081,7 @@ export default function App() {
 
     const existingLayers = getProgramLayers(targetItem);
     const isBottomBar = song.stylePreset === 'bottom_bar';
+    const songDur = getLyricSongDurationSec(song);
     const newLayer: ProgramLayer = {
       id: createId('lyr'),
       name: `歌词 · ${song.title}`,
@@ -863,27 +1096,49 @@ export default function App() {
       visible: true,
       locked: false,
       fitMode: activeProject.defaults.fitMode,
-      color: song.colors.bg,
+      color:
+        song.colors.bgTransparent !== false ? 'transparent' : song.colors.bg,
       lyricConfig: {
         songId: song.id,
         stylePreset: song.stylePreset,
         fontSize: song.fontSize,
         colors: { ...song.colors },
+        bgTransparent: song.colors.bgTransparent ?? true,
+        textStroke: song.colors.textStroke ?? true,
+        songSnapshot: { ...song },
       },
+      naturalDuration: songDur > 0 ? songDur : undefined,
       startTime: 0,
-      endTime: 0,
+      endTime: songDur > 0 ? songDur : 0,
       loop: false,
       volume: 0,
       muted: true,
     };
 
+    const nextLayers: ProgramLayer[] = [newLayer, ...existingLayers];
+    const accom = createAccompanimentLayerIfNeeded({
+      existingLayers: nextLayers,
+      title: song.title,
+      mediaId: song.mediaId,
+      mediaName: song.mediaName,
+      durationSec: songDur,
+      defaults: activeProject.defaults,
+    });
+    if (accom) {
+      nextLayers.splice(1, 0, accom);
+    }
+
+    const songs = loadLyricSongs();
     const nextItems = activeProject.items.map((it) =>
-      it.id === targetItem.id ? { ...it, layers: [newLayer, ...existingLayers] } : it
+      it.id === targetItem.id
+        ? syncCueItemWithLayers(it, nextLayers, songs, activeProject.defaults)
+        : it
     );
     commitProjectItems(nextItems);
+    syncClient.pushLyrics(songs);
     setSelectedId(targetItem.id);
     setViewMode('studio');
-    showToast(`已置入歌词图层 ${song.title}`);
+    showToast(accom ? `已置入歌词及伴奏 ${song.title}` : `已置入歌词图层 ${song.title}`);
   };
 
   const handleBatchTransition = (type: TransitionType, duration: number) => {
@@ -944,6 +1199,7 @@ export default function App() {
   const handleStartLiveBroadcast = () => {
     if (!activeProject || activeProject.items.length === 0) return;
     syncClient.pushProjects(projects);
+    syncClient.pushLyrics(loadLyricSongs());
     const startIdx = Math.max(0, selectedIndex);
     const startItem = activeProject.items[startIdx] || activeProject.items[0];
     handleSendLivePatch(
@@ -989,11 +1245,12 @@ export default function App() {
           serverUrl={serverUrl}
           connectionStatus={connectionStatus}
           rttMs={rttMs}
+          bluetoothState={bluetoothState}
           mediaRefreshKey={mediaRefreshKey}
           burstNotice={burstNotice}
           onSendLivePatch={(patch) => handleSendLivePatch(patch, 'screen')}
           onReportRuntime={(report) => syncClient.sendScreenReport(report)}
-          onSwitchToDirector={() => handleSwitchMode('director')}
+          onSwitchMode={handleSwitchMode}
           onOpenConnectionModal={() => setConnectionModalOpen(true)}
         />
 
@@ -1003,6 +1260,56 @@ export default function App() {
           connectionStatus={connectionStatus}
           rttMs={rttMs}
           p2pReady={p2pReady}
+          bluetoothState={bluetoothState}
+          peers={peers}
+          currentMode={appMode}
+          onClose={() => setConnectionModalOpen(false)}
+          onSaveServerUrl={(nextUrl) => {
+            setServerUrl(nextUrl);
+            saveServerUrl(nextUrl);
+          }}
+          onSwitchMode={handleSwitchMode}
+          onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
+        />
+
+        <ServerUpdateModal
+          open={serverUpdateModalOpen}
+          serverUrl={serverUrl}
+          onClose={() => setServerUpdateModalOpen(false)}
+        />
+      </>
+    );
+  }
+
+  if (appMode === 'remote') {
+    return (
+      <>
+        <RemoteControlPage
+          projects={projects}
+          activeProjectId={activeProjectId}
+          liveState={liveState}
+          screenReport={screenReport}
+          connectionStatus={connectionStatus}
+          rttMs={rttMs}
+          p2pReady={p2pReady}
+          rtcPeerCount={rtcPeerCount}
+          bluetoothState={bluetoothState}
+          screenCount={screenCount}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onSelectProjectId={(pid) => setActiveProjectId(pid)}
+          onSendLivePatch={(patch) => handleSendLivePatch(patch, 'remote')}
+          onSwitchMode={handleSwitchMode}
+          onOpenConnectionModal={() => setConnectionModalOpen(true)}
+        />
+
+        <ConnectionModal
+          open={connectionModalOpen}
+          serverUrl={serverUrl}
+          connectionStatus={connectionStatus}
+          rttMs={rttMs}
+          p2pReady={p2pReady}
+          bluetoothState={bluetoothState}
           peers={peers}
           currentMode={appMode}
           onClose={() => setConnectionModalOpen(false)}
@@ -1119,16 +1426,22 @@ export default function App() {
             setRehearsalStartIndex(Math.max(0, selectedIndex));
             setViewMode('rehearsal');
           }}
+          currentMode={appMode}
           connectionStatus={connectionStatus}
           rttMs={rttMs}
+          bluetoothState={bluetoothState}
           screenCount={screenCount}
           onOpenConnectionModal={() => setConnectionModalOpen(true)}
-          onSwitchToScreenMode={() => handleSwitchMode('screen')}
+          onSwitchMode={handleSwitchMode}
           onOpenStandbyModal={() => setStandbyModalOpen(true)}
           onStartLiveBroadcast={handleStartLiveBroadcast}
           onPushScreenStandby={() => {
             handleSendLivePatch({ status: 'standby', blackout: false }, 'director');
             showToast('大屏幕已切换待机画面');
+          }}
+          onOpenModelManagerModal={() => {
+            setModelManagerTab('presets');
+            setModelManagerOpen(true);
           }}
           onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
         />
@@ -1142,6 +1455,11 @@ export default function App() {
           hasSelectedProgram={Boolean(selectedId || activeProject?.items.length)}
           onPlaceLyricLayer={handlePlaceLyricLayer}
           onShowToast={showToast}
+          onOpenModelManager={(tab = 'presets') => {
+            setModelManagerTab(tab);
+            setModelManagerOpen(true);
+          }}
+          onRegisterAssets={registerAssets}
         />
       ) : isLiveVisible && activeProject ? (
         <LiveControlPage
@@ -1275,10 +1593,12 @@ export default function App() {
       <InputSourcePanel
         open={inputSourcePanelOpen}
         sources={inputSources}
+        assets={mediaAssets}
         hasActiveProgram={Boolean(isStudioVisible && selectedId)}
         onClose={() => setInputSourcePanelOpen(false)}
         onAddSourceAsLayer={handleAddLayerFromInputSource}
         onCreateProgramFromSource={handleCreateProgramFromInputSource}
+        onUploadToLibrary={handleUploadToLibrary}
       />
 
       {activeProject && (
@@ -1338,6 +1658,7 @@ export default function App() {
         connectionStatus={connectionStatus}
         rttMs={rttMs}
         p2pReady={p2pReady}
+        bluetoothState={bluetoothState}
         peers={peers}
         currentMode={appMode}
         onClose={() => setConnectionModalOpen(false)}
@@ -1360,6 +1681,14 @@ export default function App() {
         open={serverUpdateModalOpen}
         serverUrl={serverUrl}
         onClose={() => setServerUpdateModalOpen(false)}
+      />
+
+      <ModelManagerModal
+        open={modelManagerOpen}
+        initialTab={modelManagerTab}
+        serverUrl={serverUrl}
+        onClose={() => setModelManagerOpen(false)}
+        onShowToast={showToast}
       />
 
       {toastMsg && (

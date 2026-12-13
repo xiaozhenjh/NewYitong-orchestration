@@ -1,4 +1,5 @@
-import { MediaAsset, Project, getProgramLayers } from '../types/program';
+import { LyricSong, MediaAsset, Project, getProgramLayers } from '../types/program';
+import { loadLyricSongs } from './lyricStore';
 import {
   RemoteMediaInfo,
   canBrowserDecodeMedia,
@@ -30,11 +31,17 @@ export interface ProjectMediaEntry {
 
 export function extractProjectMediaEntries(
   project: Project,
-  assets: MediaAsset[]
+  assets: MediaAsset[],
+  lyricSongs?: LyricSong[]
 ): ProjectMediaEntry[] {
   const assetByMediaId = new Map<string, MediaAsset>();
   for (const a of assets) {
     assetByMediaId.set(a.mediaId, a);
+  }
+  const songs = lyricSongs ?? loadLyricSongs();
+  const songById = new Map<string, LyricSong>();
+  for (const s of songs) {
+    songById.set(s.id, s);
   }
 
   const seen = new Map<string, ProjectMediaEntry>();
@@ -58,6 +65,14 @@ export function extractProjectMediaEntries(
     for (const lyr of layers) {
       if (lyr.type !== 'color') {
         register(lyr.mediaId, lyr.mediaName || lyr.name, lyr.type === 'video');
+      }
+      if (lyr.type === 'lyric' && lyr.lyricConfig) {
+        const song =
+          (lyr.lyricConfig.songId ? songById.get(lyr.lyricConfig.songId) : undefined) ||
+          lyr.lyricConfig.songSnapshot;
+        if (song?.mediaId) {
+          register(song.mediaId, song.mediaName || `${song.title} 伴奏`, false);
+        }
       }
     }
   }
@@ -87,9 +102,10 @@ export async function preloadProjectMedia(
   assets: MediaAsset[],
   serverUrl: string,
   onProgress: (info: MediaPreloadProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  lyricSongs?: LyricSong[]
 ): Promise<boolean> {
-  const entries = extractProjectMediaEntries(project, assets);
+  const entries = extractProjectMediaEntries(project, assets, lyricSongs);
   if (entries.length === 0) {
     onProgress({
       status: 'ready',

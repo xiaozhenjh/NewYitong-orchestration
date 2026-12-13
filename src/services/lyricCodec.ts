@@ -12,6 +12,8 @@ export const DEFAULT_LYRIC_COLORS: LyricColors = {
   active: '#38BDF8',
   sung: '#10B981',
   bg: '#080C14',
+  bgTransparent: true,
+  textStroke: true,
 };
 
 export function createDefaultLyricColors(): LyricColors {

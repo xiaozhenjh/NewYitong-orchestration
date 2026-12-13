@@ -4,9 +4,16 @@ import Hls from 'hls.js';
 import { CameraOff, Code2, Radio, Volume2 } from 'lucide-react';
 import {
   GlobalDefaults,
+  LyricSong,
   ProgramItem,
   ProgramLayer,
+  createAccompanimentLayerIfNeeded,
+  getEffectiveCueDuration,
+  getLayerPlayEndTime,
+  getLyricSongDurationSec,
   getProgramLayers,
+  resolveLayerLyricSong,
+  resolvePrimaryTimedLayer,
 } from '../types/program';
 import {
   fetchAndCacheCompatMedia,
@@ -18,6 +25,7 @@ import {
   isPreferCompat,
   markPreferCompat,
 } from '../services/mediaStore';
+import { subscribeLyricSongs } from '../services/lyricStore';
 import {
   buildOfflineHtmlBundleSrcDoc,
   normalizeWebUrl,
@@ -48,9 +56,11 @@ interface MediaStageProps {
   blackout?: boolean;
   previewMuted?: boolean;
   mediaRefreshKey?: number;
+  lyricSyncMode?: 'live' | 'timeline';
   onTimeUpdate?: (currentTime: number, effectiveDuration: number) => void;
   onEnded?: () => void;
   onErrorFallback?: (reason: string) => void;
+  onLayerMetadataDuration?: (layerId: string, naturalDuration: number) => void;
   // OBS Interactive Canvas Editing Props
   editable?: boolean;
   selectedLayerId?: string | null;
@@ -67,14 +77,19 @@ interface LayerRendererProps {
   editable: boolean;
   isPlaying: boolean;
   isPrimaryTimeDriver: boolean;
+  stageTimeSec: number;
+  lyricSyncMode: 'live' | 'timeline';
   masterVolume: number;
   masterMuted: boolean;
   fitModeOverride: 'auto' | 'contain' | 'cover';
   mediaRefreshKey: number;
+  unlockSeq: number;
   seekRequest?: { time: number; seq: number; layerId?: string } | null;
   onTimeUpdate?: (currentTime: number, effectiveDuration: number) => void;
   onPrimaryEnded?: () => void;
   onMediaError?: (reason: string) => void;
+  onAutoplayBlocked?: (blocked: boolean) => void;
+  onLayerMetadataDuration?: (layerId: string, naturalDuration: number) => void;
 }
 
 type VideoRecoveryStage = 'default' | 'server_raw' | 'server_compat' | 'failed';
@@ -124,14 +139,19 @@ function LayerContent({
   editable,
   isPlaying,
   isPrimaryTimeDriver,
+  stageTimeSec,
+  lyricSyncMode,
   masterVolume,
   masterMuted,
   fitModeOverride,
   mediaRefreshKey,
+  unlockSeq,
   seekRequest,
   onTimeUpdate,
   onPrimaryEnded,
   onMediaError,
+  onAutoplayBlocked,
+  onLayerMetadataDuration,
 }: LayerRendererProps) {
   const [url, setUrl] = useState<string | null>(null);
   const [stage, setStage] = useState<VideoRecoveryStage>('default');
@@ -192,25 +212,57 @@ function LayerContent({
       v.volume = effectiveVol;
       v.muted = isMuted;
       if (isPlaying) {
-        v.play().catch(() => {});
+        if (stageTimeSec > 0.3 && Math.abs(v.currentTime - stageTimeSec) > 0.8 && v.readyState >= 1) {
+          try {
+            v.currentTime = stageTimeSec;
+          } catch {
+            // Ignore seek failure
+          }
+        }
+        v.play()
+          .then(() => {
+            onAutoplayBlocked?.(false);
+          })
+          .catch((err) => {
+            if (err && (err as { name?: string }).name === 'NotAllowedError') {
+              onAutoplayBlocked?.(true);
+            }
+          });
       } else {
         v.pause();
+        onAutoplayBlocked?.(false);
       }
     } else if (layer.type === 'audio' && audioRef.current) {
       const a = audioRef.current;
       a.volume = effectiveVol;
       a.muted = isMuted;
       if (isPlaying) {
-        a.play().catch(() => {});
+        if (stageTimeSec > 0.3 && Math.abs(a.currentTime - stageTimeSec) > 0.8 && a.readyState >= 1) {
+          try {
+            a.currentTime = stageTimeSec;
+          } catch {
+            // Ignore seek failure
+          }
+        }
+        a.play()
+          .then(() => {
+            onAutoplayBlocked?.(false);
+          })
+          .catch((err) => {
+            if (err && (err as { name?: string }).name === 'NotAllowedError') {
+              onAutoplayBlocked?.(true);
+            }
+          });
       } else {
         a.pause();
+        onAutoplayBlocked?.(false);
       }
     } else if (layer.type === 'stream' && streamVideoRef.current) {
       const s = streamVideoRef.current;
       s.volume = effectiveVol;
       s.muted = isMuted;
     }
-  }, [isPlaying, layer.id, layer.type, layer.volume, layer.muted, masterVolume, masterMuted, url]);
+  }, [isPlaying, layer.id, layer.type, layer.volume, layer.muted, masterVolume, masterMuted, url, unlockSeq]);
 
   // 3. Seek synchronization for video / audio
   useEffect(() => {
@@ -225,8 +277,9 @@ function LayerContent({
     const natural =
       el.duration && Number.isFinite(el.duration)
         ? el.duration
-        : layer.naturalDuration || 10;
-    const maxT = layer.endTime > minT ? Math.min(layer.endTime, natural) : natural;
+        : layer.naturalDuration || 0;
+    const rawEnd = getLayerPlayEndTime(layer, natural > 0 ? natural : undefined);
+    const maxT = rawEnd > minT ? rawEnd : Math.max(minT + 1, seekRequest.time + 1);
     try {
       el.currentTime = Math.max(minT, Math.min(Math.max(0, maxT - 0.05), seekRequest.time));
     } catch {
@@ -589,7 +642,15 @@ function LayerContent({
   }
 
   if (layer.type === 'lyric') {
-    return <LyricLayerView layer={layer} isPlaying={isPlaying} />;
+    return (
+      <LyricLayerView
+        layer={layer}
+        isPlaying={isPlaying}
+        stageTimeSec={stageTimeSec}
+        seekSeq={seekRequest?.seq ?? 0}
+        lyricSyncMode={lyricSyncMode}
+      />
+    );
   }
 
   if (layer.type === 'html') {
@@ -676,7 +737,7 @@ function LayerContent({
 
   if (layer.type === 'audio') {
     return (
-      <div className="w-full h-full flex items-center justify-center pointer-events-none">
+      <div className="w-full h-full flex items-end justify-start pointer-events-none">
         {url && (
           <audio
             ref={audioRef}
@@ -685,37 +746,56 @@ function LayerContent({
             onLoadedMetadata={(e) => {
               const a = e.currentTarget;
               const natural =
-                a.duration && Number.isFinite(a.duration)
+                a.duration && Number.isFinite(a.duration) && a.duration > 0
                   ? a.duration
-                  : layer.naturalDuration || 10;
-              const start = Math.max(0, Math.min(layer.startTime || 0, Math.max(0, natural - 0.1)));
-              if (start > 0 && a.currentTime < start) {
+                  : layer.naturalDuration || 0;
+              if (natural > 0) {
+                onLayerMetadataDuration?.(layer.id, Math.round(natural * 10) / 10);
+              }
+              const start = Math.max(
+                0,
+                Math.min(layer.startTime || 0, Math.max(0, (natural || 10) - 0.1))
+              );
+              const syncPos = stageTimeSec > start + 0.3 && natural > stageTimeSec ? stageTimeSec : start;
+              if (syncPos > 0 && Math.abs(a.currentTime - syncPos) > 0.25) {
                 try {
-                  a.currentTime = start;
+                  a.currentTime = syncPos;
                 } catch {
                   // Ignore
                 }
               }
-              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
-              if (isPrimaryTimeDriver) {
+              const end = getLayerPlayEndTime(layer, natural > 0 ? natural : undefined);
+              if (isPrimaryTimeDriver && end > start) {
                 onTimeUpdate?.(a.currentTime, Math.max(0.1, end - start));
               }
               if (isPlaying) {
-                a.play().catch(() => {});
+                a.play()
+                  .then(() => {
+                    onAutoplayBlocked?.(false);
+                  })
+                  .catch((err) => {
+                    if (err && (err as { name?: string }).name === 'NotAllowedError') {
+                      onAutoplayBlocked?.(true);
+                    }
+                  });
               }
             }}
             onTimeUpdate={(e) => {
               const a = e.currentTarget;
               const start = Math.max(0, layer.startTime || 0);
               const natural =
-                a.duration && Number.isFinite(a.duration)
+                a.duration && Number.isFinite(a.duration) && a.duration > 0
                   ? a.duration
-                  : layer.naturalDuration || 10;
-              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
+                  : layer.naturalDuration || 0;
+              const end = getLayerPlayEndTime(layer, natural > 0 ? natural : undefined);
+              const effectiveEnd = end > start ? end : natural > start ? natural : 0;
               if (isPrimaryTimeDriver) {
-                onTimeUpdate?.(a.currentTime, Math.max(0.1, end - start));
+                onTimeUpdate?.(
+                  a.currentTime,
+                  effectiveEnd > start ? Math.max(0.1, effectiveEnd - start) : 0
+                );
               }
-              if (a.currentTime >= end - 0.08) {
+              if (effectiveEnd > start && a.currentTime >= effectiveEnd - 0.08) {
                 if (layer.loop) {
                   a.currentTime = start;
                   a.play().catch(() => {});
@@ -740,10 +820,10 @@ function LayerContent({
           />
         )}
         {editable && (
-          <div className="w-full h-full bg-[#131720]/90 border border-[#2D3542] flex items-center justify-center gap-2 px-3">
-            <Volume2 className="w-4 h-4 text-[#2563EB] shrink-0" />
-            <span className="text-xs font-medium text-[#E2E8F0] truncate">
-              音频通道 · {layer.name}
+          <div className="w-full h-full bg-[#131720]/75 border border-[#2D3542] rounded flex items-center gap-1.5 px-2.5">
+            <Volume2 className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+            <span className="text-[11px] font-medium text-[#E2E8F0] truncate">
+              {layer.name}
             </span>
           </div>
         )}
@@ -815,37 +895,56 @@ function LayerContent({
                 markPreferCompat(layer.mediaId);
               }
               const natural =
-                v.duration && Number.isFinite(v.duration)
+                v.duration && Number.isFinite(v.duration) && v.duration > 0
                   ? v.duration
-                  : layer.naturalDuration || 10;
-              const start = Math.max(0, Math.min(layer.startTime || 0, Math.max(0, natural - 0.1)));
-              if (start > 0 && v.currentTime < start) {
+                  : layer.naturalDuration || 0;
+              if (natural > 0) {
+                onLayerMetadataDuration?.(layer.id, Math.round(natural * 10) / 10);
+              }
+              const start = Math.max(
+                0,
+                Math.min(layer.startTime || 0, Math.max(0, (natural || 10) - 0.1))
+              );
+              const syncPos = stageTimeSec > start + 0.3 && natural > stageTimeSec ? stageTimeSec : start;
+              if (syncPos > 0 && Math.abs(v.currentTime - syncPos) > 0.25) {
                 try {
-                  v.currentTime = start;
+                  v.currentTime = syncPos;
                 } catch {
                   // Ignore seek errors on early metadata
                 }
               }
-              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
-              if (isPrimaryTimeDriver) {
+              const end = getLayerPlayEndTime(layer, natural > 0 ? natural : undefined);
+              if (isPrimaryTimeDriver && end > start) {
                 onTimeUpdate?.(v.currentTime, Math.max(0.1, end - start));
               }
               if (isPlaying) {
-                v.play().catch(() => {});
+                v.play()
+                  .then(() => {
+                    onAutoplayBlocked?.(false);
+                  })
+                  .catch((err) => {
+                    if (err && (err as { name?: string }).name === 'NotAllowedError') {
+                      onAutoplayBlocked?.(true);
+                    }
+                  });
               }
             }}
             onTimeUpdate={(e) => {
               const v = e.currentTarget;
               const start = Math.max(0, layer.startTime || 0);
               const natural =
-                v.duration && Number.isFinite(v.duration)
+                v.duration && Number.isFinite(v.duration) && v.duration > 0
                   ? v.duration
-                  : layer.naturalDuration || 10;
-              const end = layer.endTime > start ? Math.min(layer.endTime, natural) : natural;
+                  : layer.naturalDuration || 0;
+              const end = getLayerPlayEndTime(layer, natural > 0 ? natural : undefined);
+              const effectiveEnd = end > start ? end : natural > start ? natural : 0;
               if (isPrimaryTimeDriver) {
-                onTimeUpdate?.(v.currentTime, Math.max(0.1, end - start));
+                onTimeUpdate?.(
+                  v.currentTime,
+                  effectiveEnd > start ? Math.max(0.1, effectiveEnd - start) : 0
+                );
               }
-              if (v.currentTime >= end - 0.08) {
+              if (effectiveEnd > start && v.currentTime >= effectiveEnd - 0.08) {
                 if (layer.loop) {
                   v.currentTime = start;
                   v.play().catch(() => {});
@@ -917,9 +1016,11 @@ export function MediaStage({
   blackout = false,
   previewMuted = false,
   mediaRefreshKey = 0,
+  lyricSyncMode = 'timeline',
   onTimeUpdate,
   onEnded,
   onErrorFallback,
+  onLayerMetadataDuration,
   editable = false,
   selectedLayerId = null,
   onSelectLayer,
@@ -931,6 +1032,14 @@ export function MediaStage({
 }: MediaStageProps) {
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
   const [primaryFailed, setPrimaryFailed] = useState(false);
+  const [stageTimeSec, setStageTimeSec] = useState(0);
+  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [unlockSeq, setUnlockSeq] = useState(0);
+  const stageTimeRef = useRef(0);
+  const lastMediaUpdateMsRef = useRef(0);
+
+  useEffect(() => subscribeLyricSongs(setLyricSongs), []);
 
   // Interactive OBS transform state
   const stageRef = useRef<HTMLDivElement>(null);
@@ -948,6 +1057,122 @@ export function MediaStage({
     x: null,
     y: null,
   });
+
+  // Reset stage clock when active cue changes
+  useEffect(() => {
+    const startSec = item?.startTime && item.startTime > 0 ? item.startTime : 0;
+    stageTimeRef.current = startSec;
+    lastMediaUpdateMsRef.current = 0;
+    setAutoplayBlocked(false);
+    setStageTimeSec(startSec);
+  }, [item?.id]);
+
+  // Snap stage clock immediately when scrub/seek occurs (works even while paused)
+  useEffect(() => {
+    if (!seekRequest) return;
+    const t = Math.max(0, seekRequest.time);
+    stageTimeRef.current = t;
+    setStageTimeSec(t);
+  }, [seekRequest?.seq]);
+
+  const rawLayersSnapshot = item ? getProgramLayers(item) : [];
+  // Build implicit accompaniment layer when cue has a bound lyric song with audio but no explicit audio layer yet
+  const implicitAccompanimentLayer = (() => {
+    if (!item) return null;
+    const hasExplicitAudio = rawLayersSnapshot.some((l) => l.type === 'audio');
+    if (hasExplicitAudio) return null;
+    const lyricLyr = rawLayersSnapshot.find((l) => l.visible && l.type === 'lyric');
+    if (!lyricLyr || lyricLyr.lyricConfig?.accompanimentDisabled) return null;
+    const resolvedSong = resolveLayerLyricSong(lyricLyr, lyricSongs);
+    const accomMediaId = resolvedSong?.mediaId || lyricLyr.mediaId;
+    if (!accomMediaId) return null;
+    const dur = getLyricSongDurationSec(resolvedSong) || lyricLyr.naturalDuration || 0;
+    return createAccompanimentLayerIfNeeded({
+      existingLayers: rawLayersSnapshot,
+      title: resolvedSong?.title || lyricLyr.name,
+      mediaId: accomMediaId,
+      mediaName: resolvedSong?.mediaName || lyricLyr.mediaName,
+      durationSec: dur,
+      defaults,
+      volume: defaults.volume,
+      muted: false,
+    });
+  })();
+
+  const layersSnapshot = implicitAccompanimentLayer
+    ? [...rawLayersSnapshot, implicitAccompanimentLayer]
+    : rawLayersSnapshot;
+
+  const primaryDriverSnapshot = resolvePrimaryTimedLayer(
+    item ? { ...item, layers: layersSnapshot } : null,
+    selectedLayerId
+  );
+  const hasMediaElementDriver = Boolean(
+    primaryDriverSnapshot &&
+      (primaryDriverSnapshot.type === 'video' || primaryDriverSnapshot.type === 'audio') &&
+      Boolean(primaryDriverSnapshot.mediaId)
+  );
+  const lyricDriverLayer = layersSnapshot.find((l) => l.visible && l.type === 'lyric') || null;
+  const resolvedCueDuration = item
+    ? getEffectiveCueDuration(
+        { ...item, layers: layersSnapshot },
+        lyricSongs,
+        defaults.imageStayDuration
+      )
+    : 0;
+
+  // Resilient stage clock:
+  // - Drives lyric-only cues directly.
+  // - Also acts as live watchdog fallback whenever a video/audio driver is missing URL, blocked by browser autoplay, or stalled!
+  useEffect(() => {
+    if (!item || (!lyricDriverLayer && hasMediaElementDriver)) return;
+    const dur = Math.max(1, resolvedCueDuration);
+    if (!hasMediaElementDriver) {
+      onTimeUpdate?.(stageTimeRef.current, dur);
+    }
+    if (!isPlaying) return;
+
+    let lastMs = performance.now();
+    let lastEmitMs = 0;
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const dt = Math.min(0.25, Math.max(0, (now - lastMs) / 1000));
+      lastMs = now;
+
+      // If an audio/video driver updated stageTime recently (< 450ms ago), let it own the clock
+      if (hasMediaElementDriver && now - lastMediaUpdateMsRef.current < 450) {
+        return;
+      }
+
+      let nextT = stageTimeRef.current + dt;
+      if (nextT >= dur) {
+        if (item.loop || lyricDriverLayer?.loop) {
+          nextT = 0;
+        } else {
+          stageTimeRef.current = dur;
+          setStageTimeSec(dur);
+          onTimeUpdate?.(dur, dur);
+          onEnded?.();
+          window.clearInterval(timer);
+          return;
+        }
+      }
+      stageTimeRef.current = nextT;
+      setStageTimeSec(nextT);
+      if (now - lastEmitMs >= 100) {
+        lastEmitMs = now;
+        onTimeUpdate?.(nextT, dur);
+      }
+    }, 50);
+
+    return () => window.clearInterval(timer);
+  }, [
+    item?.id,
+    hasMediaElementDriver,
+    lyricDriverLayer?.id,
+    resolvedCueDuration,
+    isPlaying,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1103,15 +1328,11 @@ export function MediaStage({
         ? defaults.transitionDuration
         : item.transitionDuration;
 
-  const layers = getProgramLayers(item);
+  const layers = layersSnapshot;
   const useFallback = forceFallback || primaryFailed;
   const stageBg = useFallback ? item.fallbackBgColor || '#000000' : item.bgColor || defaults.bgColor;
 
-  const primaryVideoLayer =
-    layers.find((l) => l.visible && (l.type === 'video' || l.type === 'audio') && l.id === selectedLayerId) ||
-    layers.find((l) => l.visible && l.type === 'video') ||
-    layers.find((l) => l.visible && l.type === 'audio') ||
-    null;
+  const primaryVideoLayer = primaryDriverSnapshot;
 
   const getMotionVariants = () => {
     switch (transitionType) {
@@ -1332,16 +1553,28 @@ export function MediaStage({
                   <div className="w-full h-full overflow-hidden" style={clipStyle}>
                     <LayerContent
                       layer={layer}
-                      editable={editable}
+                      editable={editable && layer.id !== implicitAccompanimentLayer?.id}
                       isPlaying={isPlaying}
                       isPrimaryTimeDriver={primaryVideoLayer?.id === layer.id}
+                      stageTimeSec={stageTimeSec}
+                      lyricSyncMode={lyricSyncMode}
                       masterVolume={masterVolume}
                       masterMuted={masterMuted || previewMuted || blackout}
                       fitModeOverride={fitModeOverride}
                       mediaRefreshKey={mediaRefreshKey}
+                      unlockSeq={unlockSeq}
                       seekRequest={seekRequest}
-                      onTimeUpdate={onTimeUpdate}
+                      onTimeUpdate={(t, dur) => {
+                        lastMediaUpdateMsRef.current = performance.now();
+                        stageTimeRef.current = t;
+                        setStageTimeSec(t);
+                        const reportedDur =
+                          dur > 0 ? dur : resolvedCueDuration > 0 ? resolvedCueDuration : item.duration;
+                        onTimeUpdate?.(t, reportedDur);
+                      }}
                       onPrimaryEnded={onEnded}
+                      onAutoplayBlocked={(blocked) => setAutoplayBlocked(blocked)}
+                      onLayerMetadataDuration={onLayerMetadataDuration}
                       onMediaError={(msg) => {
                         if (layers.length <= 1) {
                           setPrimaryFailed(true);
@@ -1357,6 +1590,23 @@ export function MediaStage({
           )}
         </motion.div>
       </AnimatePresence>
+
+      {autoplayBlocked && isPlaying && !(masterMuted || previewMuted || blackout) && (
+        <div className="absolute bottom-4 right-4 z-40">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setAutoplayBlocked(false);
+              setUnlockSeq((s) => s + 1);
+            }}
+            className="h-9 px-3.5 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium flex items-center gap-1.5 shadow-lg whitespace-nowrap cursor-pointer"
+          >
+            <Volume2 className="w-4 h-4 shrink-0" />
+            <span>点击恢复声音</span>
+          </button>
+        </div>
+      )}
 
       {blackout && (
         <div className="absolute inset-0 bg-[#000000] z-40 pointer-events-none" />

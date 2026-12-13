@@ -4,6 +4,7 @@ import {
   Film,
   Image as ImageIcon,
   Layers,
+  Music,
   Pencil,
   Plus,
   Search,
@@ -126,7 +127,7 @@ export function MediaLibraryModal({
             <input
               ref={fileInputRef}
               type="file"
-              accept="video/*,image/*"
+              accept="video/*,image/*,audio/*"
               multiple
               className="hidden"
               onChange={(e) => {
@@ -149,12 +150,14 @@ export function MediaLibraryModal({
 
         {/* Filter and Search Bar */}
         <div className="px-4 sm:px-5 py-2.5 border-b border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#14181F] flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-1 p-0.5 bg-[#FFFFFF] dark:bg-[#1E293B] rounded border border-[#E2E8F0] dark:border-[#2D3542]">
+          <div className="flex items-center gap-1 p-0.5 bg-[#FFFFFF] dark:bg-[#1E293B] rounded border border-[#E2E8F0] dark:border-[#2D3542] overflow-x-auto">
             {(
               [
                 { id: 'all', label: '全部' },
                 { id: 'video', label: '视频' },
                 { id: 'image', label: '图片' },
+                { id: 'audio', label: '音频' },
+                { id: 'song', label: '歌曲组合' },
               ] as { id: 'all' | MediaAssetType; label: string }[]
             ).map((tab) => (
               <button
@@ -198,9 +201,6 @@ export function MediaLibraryModal({
               <p className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6]">
                 {assets.length === 0 ? '素材库暂无文件' : '无匹配素材'}
               </p>
-              <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-1">
-                可拖入本地视频、图片或点击右上角上传素材
-              </p>
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
@@ -220,6 +220,10 @@ export function MediaLibraryModal({
                         />
                       ) : asset.type === 'video' ? (
                         <Film className="w-6 h-6 text-[#64748B]" />
+                      ) : asset.type === 'audio' ? (
+                        <Music className="w-6 h-6 text-[#16A34A]" />
+                      ) : asset.type === 'song' ? (
+                        <Music className="w-6 h-6 text-[#2563EB]" />
                       ) : (
                         <ImageIcon className="w-6 h-6 text-[#64748B]" />
                       )}
@@ -281,8 +285,17 @@ export function MediaLibraryModal({
                         )}
 
                         <div className="text-[11px] font-mono-tabular text-[#64748B] dark:text-[#94A3B8] mt-0.5 flex items-center gap-1.5">
-                          <span>{asset.type === 'video' ? '视频' : '图片'}</span>
-                          {asset.type === 'video' && asset.duration ? (
+                          <span>
+                            {asset.type === 'video'
+                              ? '视频'
+                              : asset.type === 'audio'
+                              ? '音频'
+                              : asset.type === 'song'
+                              ? '歌曲组合'
+                              : '图片'}
+                          </span>
+                          {(asset.type === 'video' || asset.type === 'audio' || asset.type === 'song') &&
+                          asset.duration ? (
                             <>
                               <span aria-hidden="true">·</span>
                               <span>{formatDurationCompact(asset.duration)}</span>

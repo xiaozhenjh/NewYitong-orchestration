@@ -4,12 +4,13 @@ import type { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
-import { spawn } from 'child_process';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { createRequire } from 'module';
 import JSZip from 'jszip';
 import { WebSocketServer, WebSocket } from 'ws';
+import { HostBlePeripheralBridge, checkBlePeripheralSupport } from './blePeripheral.ts';
 
-type AppMode = 'director' | 'screen';
+type AppMode = 'director' | 'screen' | 'remote';
 
 function readCurrentVersion(): string {
   try {
@@ -30,7 +31,7 @@ function readCurrentVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.3.6';
+  return '1.3.19';
 }
 
 const SERVER_VERSION = readCurrentVersion();
@@ -150,9 +151,52 @@ const ASSETS_FILE = path.join(DATA_DIR, 'assets.json');
 const INPUTS_FILE = path.join(DATA_DIR, 'inputs.json');
 const LYRICS_FILE = path.join(DATA_DIR, 'lyrics.json');
 const MEDIA_INDEX_FILE = path.join(DATA_DIR, 'media-index.json');
+const MODEL_MANIFEST_FILE = path.join(DATA_DIR, 'models-manifest.json');
 const STANDBY_FILE = path.join(DATA_DIR, 'standby.json');
 const LIVE_FILE = path.join(DATA_DIR, 'live.json');
 const UPDATE_CONFIG_FILE = path.join(DATA_DIR, 'update-config.json');
+
+export type ServerModelPurpose = 'live_align' | 'offline_align' | 'vad' | 'vocab' | 'general';
+
+const VALID_MODEL_PURPOSES = new Set<ServerModelPurpose>([
+  'live_align',
+  'offline_align',
+  'vad',
+  'vocab',
+  'general',
+]);
+
+interface StoredModelManifestEntry {
+  fileName: string;
+  purpose: ServerModelPurpose;
+  sizeBytes: number;
+  updatedAt: string;
+  pairedVocabName?: string;
+}
+
+function normalizeModelPurpose(raw: unknown): ServerModelPurpose | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim() as ServerModelPurpose;
+  return VALID_MODEL_PURPOSES.has(trimmed) ? trimmed : null;
+}
+
+function readModelManifest(): Record<string, StoredModelManifestEntry> {
+  return readJsonSafe<Record<string, StoredModelManifestEntry>>(MODEL_MANIFEST_FILE, {});
+}
+
+function saveModelManifestEntry(entry: StoredModelManifestEntry): void {
+  const manifest = readModelManifest();
+  manifest[entry.fileName] = entry;
+  writeJsonAtomic(MODEL_MANIFEST_FILE, manifest);
+}
+
+function deleteModelManifestEntry(fileName: string): void {
+  const manifest = readModelManifest();
+  if (manifest[fileName]) {
+    delete manifest[fileName];
+    writeJsonAtomic(MODEL_MANIFEST_FILE, manifest);
+  }
+}
 
 export interface UpdateConfig {
   checkUrl: string;
@@ -523,6 +567,7 @@ interface ServerModelPullState {
   progress: number;
   downloadedBytes: number;
   totalBytes: number;
+  speedBps?: number;
   currentFile?: string;
   error?: string;
   updatedAt: string;
@@ -632,12 +677,12 @@ const PRESET_REDIRECT_ALLOWLIST = [
   'amazonaws.com',
 ];
 
-async function fetchFollowSafeRedirects(
+async function fetchFollowSafeRedirectsWithUrl(
   rawUrl: string,
   extraHeaders: Record<string, string>,
   allowPresetCdnRedirect: boolean,
   timeoutMs = 35000
-): Promise<globalThis.Response> {
+): Promise<{ resp: globalThis.Response; finalUrl: string }> {
   let currentUrl = validateDomesticModelUrl(rawUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -684,10 +729,25 @@ async function fetchFollowSafeRedirects(
       break;
     }
     if (!resp) throw new Error('镜像节点无响应');
-    return resp;
+    return { resp, finalUrl: currentUrl.toString() };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchFollowSafeRedirects(
+  rawUrl: string,
+  extraHeaders: Record<string, string>,
+  allowPresetCdnRedirect: boolean,
+  timeoutMs = 35000
+): Promise<globalThis.Response> {
+  const { resp } = await fetchFollowSafeRedirectsWithUrl(
+    rawUrl,
+    extraHeaders,
+    allowPresetCdnRedirect,
+    timeoutMs
+  );
+  return resp;
 }
 
 async function readWithIdleTimeout(
@@ -723,22 +783,26 @@ async function downloadModelFileFromMirrors(
 
   const MAX_PULL_BYTES = 1500 * 1024 * 1024;
   const CHUNK_BYTES = 12 * 1024 * 1024;
+  const CONCURRENCY = 3;
   const allowPresetCdnRedirect = Boolean(options?.isTrustedPreset);
 
   let lastErr = '拉取模型失败';
   for (const rawUrl of urls) {
     const tmpPath = `${targetPath}.tmp`;
+    const statePath = `${targetPath}.tmp.state.json`;
     try {
-      // Probe total size & range support with a 1-byte range request
       let totalSize = 0;
       let supportsRange = false;
+      let resolvedCdnUrl = rawUrl;
       try {
-        const probeResp = await fetchFollowSafeRedirects(
+        const probe = await fetchFollowSafeRedirectsWithUrl(
           rawUrl,
           { Range: 'bytes=0-0' },
           allowPresetCdnRedirect,
           25000
         );
+        const probeResp = probe.resp;
+        resolvedCdnUrl = probe.finalUrl;
         if (probeResp.status === 206) {
           supportsRange = true;
           const cr = probeResp.headers.get('content-range') || '';
@@ -762,91 +826,175 @@ async function downloadModelFileFromMirrors(
       }
 
       if (supportsRange && totalSize > 16 * 1024 * 1024) {
-        let downloaded = 0;
-        if (fs.existsSync(tmpPath)) {
-          const existing = fs.statSync(tmpPath).size;
-          if (existing > 0 && existing < totalSize) {
-            downloaded = existing;
-          } else {
-            fs.unlinkSync(tmpPath);
+        const numChunks = Math.ceil(totalSize / CHUNK_BYTES);
+        const completedSet = new Set<number>();
+
+        const existingState = readJsonSafe<{
+          totalSize?: number;
+          chunkSize?: number;
+          completedIndices?: number[];
+        }>(statePath, {});
+
+        if (
+          existingState.totalSize === totalSize &&
+          existingState.chunkSize === CHUNK_BYTES &&
+          Array.isArray(existingState.completedIndices) &&
+          fs.existsSync(tmpPath)
+        ) {
+          for (const idx of existingState.completedIndices) {
+            if (Number.isInteger(idx) && idx >= 0 && idx < numChunks) {
+              completedSet.add(idx);
+            }
+          }
+        } else {
+          if (fs.existsSync(tmpPath)) {
+            const legacySize = fs.statSync(tmpPath).size;
+            if (legacySize > 0 && legacySize < totalSize) {
+              const fullLegacyChunks = Math.floor(legacySize / CHUNK_BYTES);
+              for (let c = 0; c < fullLegacyChunks; c++) completedSet.add(c);
+            } else {
+              fs.unlinkSync(tmpPath);
+            }
           }
         }
-        onByteProgress(downloaded, totalSize);
 
-        while (downloaded < totalSize) {
-          const rangeEnd = Math.min(totalSize - 1, downloaded + CHUNK_BYTES - 1);
-          let chunkDone = false;
-          let chunkErr: unknown = null;
+        const fd = fs.openSync(tmpPath, fs.existsSync(tmpPath) ? 'r+' : 'w+');
+        try {
+          fs.ftruncateSync(fd, totalSize);
+        } catch {
+          // Ignore truncate if pre-allocated
+        }
 
-          for (let retry = 0; retry < 4; retry++) {
-            try {
-              const resp = await fetchFollowSafeRedirects(
-                rawUrl,
-                { Range: `bytes=${downloaded}-${rangeEnd}` },
-                allowPresetCdnRedirect,
-                45000
-              );
-              if (downloaded > 0 && resp.status !== 206) {
-                await resp.body?.cancel().catch(() => {});
-                throw new Error(`分片断点请求返回 HTTP ${resp.status}`);
-              }
-              if (resp.status !== 206 && !resp.ok) {
-                throw new Error(`分片返回 HTTP ${resp.status}`);
-              }
-              if (!resp.body) throw new Error('分片响应体为空');
+        const writeState = () => {
+          writeJsonAtomic(statePath, {
+            totalSize,
+            chunkSize: CHUNK_BYTES,
+            completedIndices: Array.from(completedSet),
+          });
+        };
 
-              const reader = resp.body.getReader();
-              const ws = fs.createWriteStream(tmpPath, {
-                flags: downloaded > 0 ? 'a' : 'w',
-              });
-              let lastReportAt = 0;
+        const chunkBytesWritten = new Map<number, number>();
+        for (const c of completedSet) {
+          const cStart = c * CHUNK_BYTES;
+          const cEnd = Math.min(totalSize, cStart + CHUNK_BYTES);
+          chunkBytesWritten.set(c, cEnd - cStart);
+        }
+
+        const calcTotalDownloaded = () => {
+          let sum = 0;
+          for (const v of chunkBytesWritten.values()) sum += v;
+          return Math.min(totalSize, sum);
+        };
+
+        let lastReportAt = 0;
+        const reportProgress = (force = false) => {
+          const now = Date.now();
+          if (force || now - lastReportAt >= 120) {
+            lastReportAt = now;
+            onByteProgress(calcTotalDownloaded(), totalSize);
+          }
+        };
+        reportProgress(true);
+
+        const pendingQueue: number[] = [];
+        for (let i = 0; i < numChunks; i++) {
+          if (!completedSet.has(i)) pendingQueue.push(i);
+        }
+
+        let fatalErr: Error | null = null;
+
+        const runWorker = async () => {
+          while (!fatalErr) {
+            const chunkIdx = pendingQueue.shift();
+            if (chunkIdx === undefined) return;
+            const cStart = chunkIdx * CHUNK_BYTES;
+            const cEnd = Math.min(totalSize - 1, cStart + CHUNK_BYTES - 1);
+            const expectedLen = cEnd - cStart + 1;
+            let chunkDone = false;
+            let chunkErr: unknown = null;
+
+            for (let retry = 0; retry < 4; retry++) {
               try {
+                // Use cached CDN URL on first attempt, re-resolve original mirror if expired/failed
+                const targetUrl = retry === 0 ? resolvedCdnUrl : rawUrl;
+                const { resp, finalUrl } = await fetchFollowSafeRedirectsWithUrl(
+                  targetUrl,
+                  { Range: `bytes=${cStart}-${cEnd}` },
+                  allowPresetCdnRedirect,
+                  45000
+                );
+                resolvedCdnUrl = finalUrl;
+
+                if (resp.status !== 206 || !resp.body) {
+                  await resp.body?.cancel().catch(() => {});
+                  throw new Error(`分片断点请求返回 HTTP ${resp.status}`);
+                }
+
+                const reader = resp.body.getReader();
+                let writeOffset = cStart;
+                let receivedInChunk = 0;
+                chunkBytesWritten.set(chunkIdx, 0);
+
                 while (true) {
                   const { done, value } = await readWithIdleTimeout(reader, 35000);
                   if (done) break;
-                  if (value) {
-                    downloaded += value.byteLength;
-                    if (downloaded > MAX_PULL_BYTES) {
-                      throw new Error('模型超过 1.5GB 限制');
+                  if (value && value.byteLength > 0) {
+                    const buf = Buffer.from(value);
+                    let pos = 0;
+                    while (pos < buf.length) {
+                      const written = fs.writeSync(fd, buf, pos, buf.length - pos, writeOffset);
+                      pos += written;
+                      writeOffset += written;
                     }
-                    if (!ws.write(Buffer.from(value))) {
-                      await new Promise<void>((r) => ws.once('drain', r));
-                    }
-                    const now = Date.now();
-                    if (now - lastReportAt >= 120) {
-                      lastReportAt = now;
-                      onByteProgress(downloaded, totalSize);
-                    }
+                    receivedInChunk += buf.length;
+                    chunkBytesWritten.set(chunkIdx, receivedInChunk);
+                    reportProgress(false);
                   }
                 }
-                await new Promise<void>((resolve, reject) => {
-                  ws.on('finish', resolve);
-                  ws.on('error', reject);
-                  ws.end();
-                });
-              } catch (streamErr) {
-                ws.destroy();
-                throw streamErr;
+
+                if (receivedInChunk !== expectedLen) {
+                  throw new Error(`分片大小不匹配 (${receivedInChunk}/${expectedLen})`);
+                }
+                completedSet.add(chunkIdx);
+                chunkBytesWritten.set(chunkIdx, expectedLen);
+                writeState();
+                reportProgress(true);
+                chunkDone = true;
+                break;
+              } catch (err) {
+                chunkErr = err;
+                chunkBytesWritten.set(chunkIdx, 0);
+                // If resolved CDN URL expired (403/401), reset to rawUrl
+                resolvedCdnUrl = rawUrl;
+                await new Promise((r) => setTimeout(r, 700 * (retry + 1)));
               }
-              onByteProgress(downloaded, totalSize);
-              chunkDone = true;
-              break;
-            } catch (err) {
-              chunkErr = err;
-              if (fs.existsSync(tmpPath)) {
-                downloaded = fs.statSync(tmpPath).size;
-              }
-              await new Promise((r) => setTimeout(r, 800 * (retry + 1)));
+            }
+
+            if (!chunkDone) {
+              fatalErr = chunkErr instanceof Error ? chunkErr : new Error('分片拉取中断');
+              return;
             }
           }
+        };
 
-          if (!chunkDone) {
-            throw chunkErr instanceof Error ? chunkErr : new Error('分片拉取中断');
-          }
+        try {
+          const workers = Array.from(
+            { length: Math.min(CONCURRENCY, Math.max(1, pendingQueue.length)) },
+            () => runWorker()
+          );
+          await Promise.all(workers);
+        } finally {
+          fs.closeSync(fd);
         }
 
+        if (fatalErr) {
+          throw fatalErr;
+        }
+
+        if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
         fs.renameSync(tmpPath, targetPath);
-        return downloaded;
+        onByteProgress(totalSize, totalSize);
+        return totalSize;
       }
 
       // Single-stream download for small files or servers without Range support
@@ -1327,6 +1475,7 @@ async function createCodeBackup(versionTag = SERVER_VERSION): Promise<BackupMeta
     'version.json',
     'metadata.json',
     'server.ts',
+    'blePeripheral.ts',
     'tsconfig.json',
     'vite.config.ts',
     'index.html',
@@ -1439,7 +1588,7 @@ function readPackageDepsSnapshot(): string {
 
 function detectZipRootPrefix(entryPaths: string[]): string {
   const normalized = entryPaths
-    .map((p) => p.replace(/\\/g, '/').replace(/^\/+/, ''))
+    .map((p) => p.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, ''))
     .filter((p) => p && !p.startsWith('__MACOSX/') && path.basename(p) !== '.DS_Store');
 
   if (normalized.length === 0) return '';
@@ -1483,7 +1632,7 @@ async function applyZipPayload(
   const fileEntries: Array<{ relPath: string; file: JSZip.JSZipObject }> = [];
   for (const [rawKey, file] of Object.entries(zip.files)) {
     if (file.dir) continue;
-    const cleanKey = rawKey.replace(/\\/g, '/').replace(/^\/+/, '');
+    const cleanKey = rawKey.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
     if (!cleanKey || cleanKey.startsWith('__MACOSX/') || path.basename(cleanKey) === '.DS_Store') {
       continue;
     }
@@ -1639,18 +1788,53 @@ async function resolveGithubOrRemoteManifest(
     };
   }
 
-  // Convert GitHub repository page URLs into API release checks
+  // Convert GitHub repository/release/blob URLs into API release or raw manifest URLs
   let fetchUrl = parsed.toString();
   let githubRepoSlug: string | null = null;
-  if (parsed.hostname.toLowerCase() === 'github.com') {
+  const hostLower = parsed.hostname.toLowerCase();
+  if (hostLower === 'github.com') {
     const parts = parsed.pathname.split('/').filter(Boolean);
     if (parts.length >= 2) {
       githubRepoSlug = `${parts[0]}/${parts[1].replace(/\.git$/i, '')}`;
-      if (parts.length === 2 || (parts.length === 3 && parts[2] === 'releases')) {
+      if (
+        parts.length === 2 ||
+        (parts.length === 3 && parts[2] === 'releases') ||
+        (parts.length === 4 && parts[2] === 'releases' && parts[3] === 'latest')
+      ) {
         fetchUrl = `https://api.github.com/repos/${githubRepoSlug}/releases/latest`;
+      } else if (parts.length >= 5 && parts[2] === 'releases' && parts[3] === 'tag') {
+        fetchUrl = `https://api.github.com/repos/${githubRepoSlug}/releases/tags/${encodeURIComponent(parts[4])}`;
+      } else if (parts.length >= 5 && parts[2] === 'blob') {
+        const branch = parts[3];
+        const filePath = parts.slice(4).join('/');
+        fetchUrl = `https://raw.githubusercontent.com/${githubRepoSlug}/${branch}/${filePath}`;
       }
     }
+  } else if (hostLower === 'raw.githubusercontent.com') {
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      githubRepoSlug = `${parts[0]}/${parts[1]}`;
+    }
   }
+
+  const pickReleaseZipAsset = (assets: unknown): { url: string; name: string } | null => {
+    if (!Array.isArray(assets)) return null;
+    const typed = assets as Array<{ browser_download_url?: string; name?: string }>;
+    const preferred = typed.find(
+      (a) =>
+        a.name &&
+        a.name.toLowerCase().endsWith('.zip') &&
+        (a.name.toLowerCase().includes('update') || a.name.toLowerCase().startsWith('xinyitong'))
+    );
+    if (preferred?.browser_download_url) {
+      return { url: preferred.browser_download_url, name: preferred.name || '' };
+    }
+    const fallback = typed.find((a) => a.name?.toLowerCase().endsWith('.zip'));
+    if (fallback?.browser_download_url) {
+      return { url: fallback.browser_download_url, name: fallback.name || '' };
+    }
+    return null;
+  };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
@@ -1709,12 +1893,25 @@ async function resolveGithubOrRemoteManifest(
         ) || rawJson[0] || {}) as Record<string, unknown>)
       : ((rawJson || {}) as Record<string, unknown>);
 
-    const versionRaw =
-      (typeof item.version === 'string' && item.version) ||
-      (typeof item.latestVersion === 'string' && item.latestVersion) ||
-      (typeof item.tag_name === 'string' && item.tag_name) ||
-      SERVER_VERSION;
-    const latest = versionRaw.replace(/^v/i, '').trim() || SERVER_VERSION;
+    const matchedZipAsset = pickReleaseZipAsset(item.assets);
+
+    const candidateStrings = [
+      typeof item.version === 'string' ? item.version : '',
+      typeof item.latestVersion === 'string' ? item.latestVersion : '',
+      typeof item.tag_name === 'string' ? item.tag_name : '',
+      typeof item.name === 'string' ? item.name : '',
+      matchedZipAsset?.name || '',
+    ];
+    let latest = SERVER_VERSION;
+    for (const candidate of candidateStrings) {
+      const cleaned = candidate.trim();
+      if (!cleaned) continue;
+      const semverMatch = cleaned.match(/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/i);
+      if (semverMatch) {
+        latest = semverMatch[1];
+        break;
+      }
+    }
 
     const notes =
       (typeof item.releaseNotes === 'string' && item.releaseNotes) ||
@@ -1722,16 +1919,37 @@ async function resolveGithubOrRemoteManifest(
       '常规优化与稳定性提升';
 
     let dlUrl = typeof item.downloadUrl === 'string' ? item.downloadUrl.trim() : '';
-    if (!dlUrl && Array.isArray(item.assets)) {
-      const zipAsset = (
-        item.assets as Array<{ browser_download_url?: string; name?: string }>
-      ).find((a) => a.name?.toLowerCase().endsWith('.zip'));
-      if (zipAsset?.browser_download_url) {
-        dlUrl = zipAsset.browser_download_url;
-      }
+    if (!dlUrl && matchedZipAsset) {
+      dlUrl = matchedZipAsset.url;
     }
     if (!dlUrl && typeof item.zipball_url === 'string') {
       dlUrl = item.zipball_url;
+    }
+
+    // If a GitHub raw version.json didn't specify downloadUrl, inspect the repo's latest release
+    if (!dlUrl && githubRepoSlug && hostLower === 'raw.githubusercontent.com') {
+      try {
+        const relResp = await fetch(
+          `https://api.github.com/repos/${githubRepoSlug}/releases/latest`,
+          {
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'Xinyitong-Updater/1.0',
+            },
+          }
+        );
+        if (relResp.ok) {
+          const relData = (await relResp.json()) as Record<string, unknown>;
+          const relAsset = pickReleaseZipAsset(relData.assets);
+          if (relAsset?.url) {
+            dlUrl = relAsset.url;
+          } else if (typeof relData.zipball_url === 'string') {
+            dlUrl = relData.zipball_url;
+          }
+        }
+      } catch {
+        // Ignore fallback lookup failure
+      }
     }
 
     if (dlUrl) {
@@ -1921,11 +2139,11 @@ async function startServer() {
     }
     res.setHeader(
       'Access-Control-Allow-Methods',
-      'GET, POST, PUT, DELETE, HEAD, OPTIONS'
+      'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS'
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id'
+      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id, X-Model-Purpose, X-Upload-Id, X-Offset'
     );
     res.setHeader(
       'Access-Control-Expose-Headers',
@@ -1948,7 +2166,480 @@ async function startServer() {
       peersCount: peers.length,
       directorsCount: peers.filter((p) => p.mode === 'director').length,
       screensCount: peers.filter((p) => p.mode === 'screen').length,
+      remotesCount: peers.filter((p) => p.mode === 'remote').length,
+      bluetoothConnected: Boolean(btBridgeStream),
     });
+  });
+
+  // Server Bluetooth RFCOMM / Serial Port Bridge
+  let btBridgePortPath: string | null = null;
+  let btBridgeStream: fs.ReadStream | null = null;
+  let btBridgeWriteFd: number | null = null;
+  let btWinSerialProc: ChildProcess | null = null;
+  let btBridgeRxBuffer = '';
+  let btBridgeError: string | null = null;
+  const serverBtSeenIds = new Set<string>();
+
+  function listCandidateBluetoothPorts(): string[] {
+    if (process.platform === 'win32') {
+      try {
+        const res = spawnSync(
+          'reg',
+          ['query', 'HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM'],
+          { encoding: 'utf8', timeout: 1500 }
+        );
+        if (res.status === 0 && res.stdout) {
+          const found = new Set<string>();
+          for (const line of res.stdout.split(/\r?\n/)) {
+            const match = line.match(/\b(COM\d{1,3})\b/i);
+            if (match) {
+              found.add(match[1].toUpperCase());
+            }
+          }
+          return Array.from(found).sort(
+            (a, b) => Number.parseInt(a.slice(3), 10) - Number.parseInt(b.slice(3), 10)
+          );
+        }
+      } catch {
+        // Ignore registry query failure
+      }
+      return [];
+    }
+    try {
+      const entries = fs.readdirSync('/dev');
+      if (process.platform === 'darwin') {
+        const audioPattern =
+          /incoming-port|airpod|headphone|headset|earphone|earbud|speaker|buds|beats|sony|wh-|wf-|bose|jbl|audio/i;
+        return entries
+          .filter(
+            (name) =>
+              name.startsWith('cu.') &&
+              name !== 'cu.debug-console' &&
+              name !== 'cu.wlan-debug' &&
+              !audioPattern.test(name)
+          )
+          .sort((a, b) => {
+            const aBt = /bluetooth|serial|usb|slab|wch/i.test(a) ? 0 : 1;
+            const bBt = /bluetooth|serial|usb|slab|wch/i.test(b) ? 0 : 1;
+            return aBt - bBt || a.localeCompare(b);
+          })
+          .map((name) => `/dev/${name}`);
+      }
+      return entries
+        .filter(
+          (name) =>
+            /^rfcomm\d+$/i.test(name) ||
+            /^ttyUSB\d+$/i.test(name) ||
+            /^ttyACM\d+$/i.test(name)
+        )
+        .map((name) => `/dev/${name}`);
+    } catch {
+      return [];
+    }
+  }
+
+  function isAllowedBluetoothPortPath(portPath: string): boolean {
+    const trimmed = portPath.trim();
+    return (
+      /^\/dev\/(rfcomm\d+|cu\.[A-Za-z0-9._-]+|tty\.[A-Za-z0-9._-]+|ttyUSB\d+|ttyACM\d+)$/.test(
+        trimmed
+      ) || /^(\\\\.\\)?COM\d{1,3}$/i.test(trimmed)
+    );
+  }
+
+  function buildServerBtStateSyncPayload() {
+    return {
+      liveState: store.liveState,
+      standbyConfig: store.standbyConfig,
+      projects: store.projects.slice(0, 12).map((rawProj) => {
+        const p = (rawProj && typeof rawProj === 'object'
+          ? rawProj
+          : {}) as Record<string, unknown>;
+        return {
+          ...p,
+          items: Array.isArray(p.items)
+            ? p.items.slice(0, 120).map((rawItem) => {
+                const it = (rawItem && typeof rawItem === 'object'
+                  ? rawItem
+                  : {}) as Record<string, unknown>;
+                return {
+                  ...it,
+                  thumbnailDataUrl: undefined,
+                  htmlContent: undefined,
+                };
+              })
+            : [],
+        };
+      }),
+    };
+  }
+
+  const blePeripheral = new HostBlePeripheralBridge({
+    onPacket: (pkt) => {
+      handleServerBtPacket(pkt);
+    },
+    onClientSubscribed: () => {
+      sendServerBtFrame('bt:state_sync', buildServerBtStateSyncPayload());
+    },
+  });
+
+  function hasActiveServerBtTransport(): boolean {
+    return btBridgeWriteFd !== null || btWinSerialProc !== null || blePeripheral.isActive();
+  }
+
+  function sendServerBtFrame(type: string, payload: unknown): void {
+    if (!hasActiveServerBtTransport()) return;
+    const msgId = `srv_bt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    serverBtSeenIds.add(msgId);
+    const line = `${JSON.stringify({
+      v: 1,
+      msgId,
+      originId: 'server_bridge',
+      type,
+      payload,
+    })}\n`;
+    if (btBridgeWriteFd !== null) {
+      try {
+        const buf = Buffer.from(line, 'utf8');
+        fs.write(btBridgeWriteFd, buf, 0, buf.length, null, () => {});
+      } catch {
+        // Ignore write error; stream close handles cleanup
+      }
+    }
+    if (btWinSerialProc && btWinSerialProc.stdin?.writable) {
+      try {
+        const b64 = Buffer.from(line, 'utf8').toString('base64');
+        btWinSerialProc.stdin.write(`TX:${b64}\n`);
+      } catch {
+        // Ignore write error
+      }
+    }
+    if (blePeripheral.isActive()) {
+      blePeripheral.sendLine(line);
+    }
+  }
+
+  function closeServerBtBridge(reason: string | null = null): void {
+    if (btBridgeStream) {
+      try {
+        btBridgeStream.destroy();
+      } catch {
+        // Ignore
+      }
+      btBridgeStream = null;
+    }
+    if (btBridgeWriteFd !== null) {
+      try {
+        fs.closeSync(btBridgeWriteFd);
+      } catch {
+        // Ignore
+      }
+      btBridgeWriteFd = null;
+    }
+    if (btWinSerialProc) {
+      const proc = btWinSerialProc;
+      btWinSerialProc = null;
+      try {
+        if (proc.stdin?.writable) proc.stdin.write('STOP\n');
+      } catch {
+        // Ignore
+      }
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
+    }
+    btBridgePortPath = null;
+    btBridgeRxBuffer = '';
+    btBridgeError = reason;
+  }
+
+  function handleServerBtPacket(pkt: {
+    msgId?: string;
+    originId?: string;
+    type?: string;
+    payload?: Record<string, unknown>;
+  }): void {
+    if (!pkt || typeof pkt.type !== 'string') return;
+    if (pkt.msgId) {
+      if (serverBtSeenIds.has(pkt.msgId)) return;
+      serverBtSeenIds.add(pkt.msgId);
+      if (serverBtSeenIds.size > 300) {
+        const oldest = serverBtSeenIds.values().next().value;
+        if (oldest) serverBtSeenIds.delete(oldest);
+      }
+    }
+    const payload = pkt.payload || {};
+
+    if (pkt.type === 'bt:ping' && typeof payload.ts === 'number') {
+      sendServerBtFrame('bt:pong', { ts: payload.ts });
+      return;
+    }
+
+    if (pkt.type === 'bt:hello') {
+      sendServerBtFrame('bt:state_sync', buildServerBtStateSyncPayload());
+      return;
+    }
+
+    if (pkt.type === 'live:command' && payload.patch && typeof payload.patch === 'object') {
+      const nextLive = applyLivePatch(payload.patch as Partial<LiveControlState>, 'remote');
+      broadcast({ type: 'sync:live', liveState: nextLive, senderId: 'server_bt_bridge' });
+      return;
+    }
+
+    if (pkt.type === 'standby:update' && payload.standbyConfig && typeof payload.standbyConfig === 'object') {
+      const nextConfig = sanitizeStandby(payload.standbyConfig as Partial<StandbyConfig>);
+      store.standbyConfig = nextConfig;
+      store.revisions.standby += 1;
+      writeJsonAtomic(STANDBY_FILE, nextConfig);
+      broadcast({
+        type: 'sync:standby',
+        standbyConfig: nextConfig,
+        revision: store.revisions.standby,
+        senderId: 'server_bt_bridge',
+      });
+      return;
+    }
+
+    if (pkt.type === 'lyric:command' && payload.command && typeof payload.command === 'object') {
+      broadcast({
+        type: 'lyric:command',
+        command: payload.command,
+        senderId: 'server_bt_bridge',
+      });
+    }
+  }
+
+  app.use('/api/bluetooth', express.json());
+
+  app.get('/api/bluetooth/status', (_req: Request, res: Response) => {
+    res.json({
+      connected: Boolean((btBridgeStream && btBridgeWriteFd !== null) || btWinSerialProc),
+      portPath: btBridgePortPath,
+      availablePorts: listCandidateBluetoothPorts(),
+      error: btBridgeError,
+      advertising: blePeripheral.getStatus(),
+    });
+  });
+
+  app.post('/api/bluetooth/advertise/start', async (req: Request, res: Response) => {
+    const localName =
+      typeof req.body?.localName === 'string' && req.body.localName.trim()
+        ? req.body.localName.trim()
+        : 'XinYiTong';
+    const result = await blePeripheral.start(localName);
+    if (!result.ok) {
+      res.status(400).json({
+        ok: false,
+        error: result.error || '主机 BLE 广播启动失败',
+        advertising: result.status,
+      });
+      return;
+    }
+    res.json({ ok: true, advertising: result.status });
+  });
+
+  app.post('/api/bluetooth/advertise/stop', async (_req: Request, res: Response) => {
+    await blePeripheral.stop();
+    res.json({ ok: true, advertising: blePeripheral.getStatus() });
+  });
+
+  app.post('/api/bluetooth/connect', async (req: Request, res: Response) => {
+    const portPath = typeof req.body?.portPath === 'string' ? req.body.portPath.trim() : '';
+    if (!portPath || !isAllowedBluetoothPortPath(portPath)) {
+      res.status(400).json({ ok: false, error: '无效的蓝牙串口设备路径' });
+      return;
+    }
+
+    const isWindowsCom = process.platform === 'win32' && /^(\\\\.\\)?COM\d{1,3}$/i.test(portPath);
+    if (isWindowsCom) {
+      const normalizedCom = portPath.replace(/^\\\\\.\\/, '').toUpperCase();
+      closeServerBtBridge(null);
+      const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+      const psBin = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const psScript = `
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$sp = New-Object System.IO.Ports.SerialPort '${normalizedCom}', 115200, 'None', 8, 'One'
+$sp.DtrEnable = $true
+$sp.RtsEnable = $true
+$sp.ReadTimeout = 50
+$sp.Open()
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+$readTask = [Console]::In.ReadLineAsync()
+$buf = New-Object byte[] 4096
+try {
+  while ($sp.IsOpen) {
+    if ($sp.BytesToRead -gt 0) {
+      $n = $sp.Read($buf, 0, [Math]::Min($buf.Length, $sp.BytesToRead))
+      if ($n -gt 0) {
+        $slice = New-Object byte[] $n
+        [Array]::Copy($buf, 0, $slice, 0, $n)
+        $b64 = [Convert]::ToBase64String($slice)
+        [Console]::Out.WriteLine("RX:$b64")
+        [Console]::Out.Flush()
+      }
+    }
+    if ($readTask.IsCompleted) {
+      $line = $readTask.Result
+      if ($null -eq $line -or $line -eq 'STOP') { break }
+      if ($line.StartsWith('TX:')) {
+        $raw = [Convert]::FromBase64String($line.Substring(3))
+        if ($raw.Length -gt 0) { $sp.Write($raw, 0, $raw.Length) }
+      }
+      $readTask = [Console]::In.ReadLineAsync()
+    }
+    Start-Sleep -Milliseconds 10
+  }
+} finally {
+  try { $sp.Close() } catch {}
+}
+`;
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+      const proc = spawn(
+        fs.existsSync(psBin) ? psBin : 'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        { stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+      btWinSerialProc = proc;
+      btBridgePortPath = normalizedCom;
+      btBridgeError = null;
+
+      let outBuf = '';
+      let settled = false;
+      const finishInit = (ok: boolean, errMsg?: string) => {
+        if (settled) return;
+        settled = true;
+        if (ok) {
+          sendServerBtFrame('bt:hello', {
+            clientId: 'server_bridge',
+            mode: 'director',
+            label: '服务端蓝牙网桥',
+          });
+          res.json({ ok: true, connected: true, portPath: normalizedCom });
+        } else {
+          closeServerBtBridge(errMsg || '打开 Windows 串口失败');
+          res.status(500).json({ ok: false, error: errMsg || '打开 Windows 串口失败' });
+        }
+      };
+
+      const initTimer = setTimeout(() => {
+        finishInit(false, `打开串口 ${normalizedCom} 超时`);
+      }, 6000);
+
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        outBuf += chunk.toString('utf8');
+        let nl = outBuf.indexOf('\n');
+        while (nl !== -1) {
+          const line = outBuf.slice(0, nl).trim();
+          outBuf = outBuf.slice(nl + 1);
+          if (line === 'READY') {
+            clearTimeout(initTimer);
+            finishInit(true);
+          } else if (line.startsWith('RX:')) {
+            const raw = Buffer.from(line.slice(3), 'base64').toString('utf8');
+            btBridgeRxBuffer += raw;
+            if (btBridgeRxBuffer.length > 262144) btBridgeRxBuffer = btBridgeRxBuffer.slice(-8192);
+            let pnl = btBridgeRxBuffer.indexOf('\n');
+            while (pnl !== -1) {
+              const pktLine = btBridgeRxBuffer.slice(0, pnl).trim();
+              btBridgeRxBuffer = btBridgeRxBuffer.slice(pnl + 1);
+              if (pktLine) {
+                try {
+                  handleServerBtPacket(JSON.parse(pktLine));
+                } catch {
+                  // Ignore partial packet
+                }
+              }
+              pnl = btBridgeRxBuffer.indexOf('\n');
+            }
+          }
+          nl = outBuf.indexOf('\n');
+        }
+      });
+
+      let errTail = '';
+      proc.stderr?.on('data', (d: Buffer) => {
+        errTail = (errTail + d.toString('utf8')).slice(-400);
+      });
+
+      proc.on('close', () => {
+        clearTimeout(initTimer);
+        if (!settled) {
+          finishInit(false, errTail.trim() || `无法打开串口 ${normalizedCom}`);
+        } else if (btWinSerialProc === proc) {
+          closeServerBtBridge('蓝牙串口已断开');
+        }
+      });
+      return;
+    }
+
+    if (!fs.existsSync(portPath)) {
+      res.status(404).json({ ok: false, error: `设备不存在: ${portPath}` });
+      return;
+    }
+    closeServerBtBridge(null);
+    try {
+      const sttyFlag = process.platform === 'darwin' ? '-f' : '-F';
+      spawnSync('stty', [sttyFlag, portPath, '115200', 'raw', '-echo'], { timeout: 1000 });
+    } catch {
+      // Best effort baud setup
+    }
+    try {
+      const writeFd = fs.openSync(portPath, 'w');
+      const readStream = fs.createReadStream(portPath, { encoding: 'utf8' });
+      btBridgeWriteFd = writeFd;
+      btBridgeStream = readStream;
+      btBridgePortPath = portPath;
+      btBridgeError = null;
+
+      readStream.on('data', (chunk: string | Buffer) => {
+        btBridgeRxBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        if (btBridgeRxBuffer.length > 262144) {
+          btBridgeRxBuffer = btBridgeRxBuffer.slice(-8192);
+        }
+        let nl = btBridgeRxBuffer.indexOf('\n');
+        while (nl !== -1) {
+          const line = btBridgeRxBuffer.slice(0, nl).trim();
+          btBridgeRxBuffer = btBridgeRxBuffer.slice(nl + 1);
+          if (line) {
+            try {
+              handleServerBtPacket(JSON.parse(line));
+            } catch {
+              // Ignore malformed partial line
+            }
+          }
+          nl = btBridgeRxBuffer.indexOf('\n');
+        }
+      });
+
+      readStream.on('error', (err) => {
+        closeServerBtBridge(err.message);
+      });
+
+      readStream.on('close', () => {
+        closeServerBtBridge('蓝牙串口已断开');
+      });
+
+      sendServerBtFrame('bt:hello', {
+        clientId: 'server_bridge',
+        mode: 'director',
+        label: '服务端蓝牙网桥',
+      });
+
+      res.json({ ok: true, connected: true, portPath });
+    } catch (err) {
+      closeServerBtBridge(err instanceof Error ? err.message : '打开蓝牙串口失败');
+      res.status(500).json({ ok: false, error: btBridgeError || '打开蓝牙串口失败' });
+    }
+  });
+
+  app.post('/api/bluetooth/disconnect', (_req: Request, res: Response) => {
+    closeServerBtBridge(null);
+    res.json({ ok: true, connected: false });
   });
 
   // Full State Snapshot
@@ -2502,10 +3193,17 @@ async function startServer() {
   app.get('/ort-wasm/:fileName', serveOrtWasmAsset);
 
   app.get('/api/models/status', (_req: Request, res: Response) => {
+    const manifest = readModelManifest();
     const existingMap = new Map<string, number>();
     if (fs.existsSync(MODELS_DIR)) {
       for (const e of fs.readdirSync(MODELS_DIR, { withFileTypes: true })) {
-        if (e.isFile() && !e.name.endsWith('.tmp')) {
+        if (
+          e.isFile() &&
+          !e.name.endsWith('.tmp') &&
+          !e.name.endsWith('.part') &&
+          !e.name.endsWith('.state.json') &&
+          !e.name.startsWith('.upload-')
+        ) {
           const stat = fs.statSync(path.join(MODELS_DIR, e.name));
           if (stat.size > 0) existingMap.set(e.name, stat.size);
         }
@@ -2564,6 +3262,7 @@ async function startServer() {
             : allReady
               ? diskBytes
               : preset.approxTotalBytes,
+        speedBps: status === 'downloading' ? pullState?.speedBps || 0 : 0,
         currentFile: pullState?.currentFile,
         error: status === 'error' ? pullState?.error : undefined,
       };
@@ -2573,6 +3272,8 @@ async function startServer() {
       .map(([fileName, sizeBytes]) => ({
         fileName,
         sizeBytes,
+        purpose: manifest[fileName]?.purpose || 'general',
+        pairedVocabName: manifest[fileName]?.pairedVocabName,
         url: `/api/models/${encodeURIComponent(fileName)}`,
       }))
       .sort((a, b) => a.fileName.localeCompare(b.fileName));
@@ -2626,6 +3327,10 @@ async function startServer() {
         try {
           let completedPrefixBytes = 0;
           const totalApprox = preset.files.reduce((acc, f) => acc + f.approxBytes, 0) || 1;
+          let speedWindowStart = Date.now();
+          let speedWindowBytes = 0;
+          let latestSpeedBps = 0;
+
           for (const spec of preset.files) {
             const p = resolveSafePathInDir(MODELS_DIR, spec.fileName);
             if (p && fs.existsSync(p) && fs.statSync(p).size > 0) {
@@ -2638,6 +3343,13 @@ async function startServer() {
               (received, contentLen) => {
                 const denom = Math.max(totalApprox, completedPrefixBytes + (contentLen || spec.approxBytes));
                 const totalSoFar = completedPrefixBytes + received;
+                const now = Date.now();
+                const dtMs = now - speedWindowStart;
+                if (dtMs >= 600) {
+                  latestSpeedBps = Math.max(0, Math.round(((totalSoFar - speedWindowBytes) * 1000) / dtMs));
+                  speedWindowStart = now;
+                  speedWindowBytes = totalSoFar;
+                }
                 const pct = Math.min(99, Math.max(2, Math.round((totalSoFar / denom) * 100)));
                 const st: ServerModelPullState = {
                   presetId: preset.id,
@@ -2645,6 +3357,7 @@ async function startServer() {
                   progress: pct,
                   downloadedBytes: totalSoFar,
                   totalBytes: denom,
+                  speedBps: latestSpeedBps,
                   currentFile: spec.fileName,
                   updatedAt: new Date().toISOString(),
                 };
@@ -2698,21 +3411,225 @@ async function startServer() {
       res.json({ ok: true, models: [] });
       return;
     }
+    const manifest = readModelManifest();
     const entries = fs.readdirSync(MODELS_DIR, { withFileTypes: true });
     const models = entries
-      .filter((e) => e.isFile() && !e.name.endsWith('.tmp'))
+      .filter(
+        (e) =>
+          e.isFile() &&
+          !e.name.endsWith('.tmp') &&
+          !e.name.endsWith('.part') &&
+          !e.name.endsWith('.state.json') &&
+          !e.name.startsWith('.upload-')
+      )
       .map((e) => {
         const full = path.join(MODELS_DIR, e.name);
         const stat = fs.statSync(full);
         return {
           fileName: e.name,
           sizeBytes: stat.size,
+          purpose: manifest[e.name]?.purpose || 'general',
+          pairedVocabName: manifest[e.name]?.pairedVocabName,
           updatedAt: stat.mtime.toISOString(),
           url: `/api/models/${encodeURIComponent(e.name)}`,
         };
       })
       .sort((a, b) => a.fileName.localeCompare(b.fileName));
     res.json({ ok: true, models });
+  });
+
+  // Resumable chunked model upload (requires purpose)
+  app.post('/api/models/upload/init', (req: Request, res: Response) => {
+    const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+      res.status(400).json({ error: '无效的 uploadId' });
+      return;
+    }
+    const fileName = sanitizeModelFileName(String(req.body?.fileName || ''));
+    if (!fileName) {
+      res.status(400).json({ error: '模型文件名无效，仅支持 .onnx/.json/.txt/.vocab/.bin' });
+      return;
+    }
+    const purpose = normalizeModelPurpose(req.body?.purpose);
+    if (!purpose) {
+      res.status(400).json({ error: '上传模型必须指定用途' });
+      return;
+    }
+    const totalSize = Number(req.body?.totalSize || 0);
+    const MAX_MODEL_BYTES = 1500 * 1024 * 1024;
+    if (!Number.isFinite(totalSize) || totalSize <= 0 || totalSize > MAX_MODEL_BYTES) {
+      res.status(400).json({ error: '模型大小必须在 1B - 1.5GB 之间' });
+      return;
+    }
+    const pairedVocabName =
+      typeof req.body?.pairedVocabName === 'string'
+        ? sanitizeModelFileName(req.body.pairedVocabName) || undefined
+        : undefined;
+
+    fs.mkdirSync(MODELS_DIR, { recursive: true });
+    const partPath = resolveSafePathInDir(MODELS_DIR, `.upload-${uploadId}.part`);
+    const metaPath = resolveSafePathInDir(MODELS_DIR, `.upload-${uploadId}.json`);
+    if (!partPath || !metaPath) {
+      res.status(400).json({ error: '无效上传路径' });
+      return;
+    }
+
+    let uploadedBytes = 0;
+    const prevMeta = readJsonSafe<{
+      fileName?: string;
+      totalSize?: number;
+      purpose?: ServerModelPurpose;
+    }>(metaPath, {});
+
+    if (
+      prevMeta.fileName === fileName &&
+      prevMeta.totalSize === totalSize &&
+      fs.existsSync(partPath)
+    ) {
+      const statSize = fs.statSync(partPath).size;
+      if (statSize <= totalSize) {
+        uploadedBytes = statSize;
+      } else {
+        fs.unlinkSync(partPath);
+      }
+    } else {
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      fs.writeFileSync(partPath, Buffer.alloc(0));
+    }
+
+    writeJsonAtomic(metaPath, {
+      uploadId,
+      fileName,
+      totalSize,
+      purpose,
+      pairedVocabName,
+      updatedAt: new Date().toISOString(),
+    });
+
+    res.json({
+      ok: true,
+      uploadId,
+      fileName,
+      totalSize,
+      purpose,
+      uploadedBytes,
+      chunkSize: 4 * 1024 * 1024,
+    });
+  });
+
+  app.put('/api/models/upload/chunk', (req: Request, res: Response) => {
+    const uploadId = String(req.headers['x-upload-id'] || req.query.uploadId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+      res.status(400).json({ error: '无效的 uploadId' });
+      return;
+    }
+    const offset = Number(req.headers['x-offset'] ?? req.query.offset);
+    if (!Number.isInteger(offset) || offset < 0) {
+      res.status(400).json({ error: '无效分片偏移量' });
+      return;
+    }
+
+    const partPath = resolveSafePathInDir(MODELS_DIR, `.upload-${uploadId}.part`);
+    const metaPath = resolveSafePathInDir(MODELS_DIR, `.upload-${uploadId}.json`);
+    if (!partPath || !metaPath || !fs.existsSync(metaPath)) {
+      res.status(404).json({ error: '上传会话不存在或已过期' });
+      return;
+    }
+
+    const meta = readJsonSafe<{ totalSize?: number }>(metaPath, {});
+    const totalSize = Number(meta.totalSize || 0);
+    const currentOffset = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+    if (offset !== currentOffset) {
+      res.status(409).json({ error: '分片偏移量不一致，请从当前进度续传', currentOffset });
+      return;
+    }
+
+    const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
+    let chunkBytes = 0;
+    let aborted = false;
+    const writeStream = fs.createWriteStream(partPath, { flags: 'a' });
+
+    req.on('data', (chunk: Buffer) => {
+      chunkBytes += chunk.length;
+      if (chunkBytes > MAX_CHUNK_BYTES || currentOffset + chunkBytes > totalSize) {
+        aborted = true;
+        writeStream.destroy();
+        if (!res.headersSent) {
+          res.status(413).json({ error: '分片超出允许大小限制' });
+        }
+      }
+    });
+
+    req.pipe(writeStream);
+    writeStream.on('finish', () => {
+      if (aborted) return;
+      const newSize = fs.existsSync(partPath) ? fs.statSync(partPath).size : currentOffset + chunkBytes;
+      res.json({ ok: true, uploadId, uploadedBytes: newSize });
+    });
+    writeStream.on('error', () => {
+      if (!aborted && !res.headersSent) {
+        res.status(500).json({ error: '写入分片失败' });
+      }
+    });
+  });
+
+  app.post('/api/models/upload/complete', (req: Request, res: Response) => {
+    const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+      res.status(400).json({ error: '无效的 uploadId' });
+      return;
+    }
+    const partPath = resolveSafePathInDir(MODELS_DIR, `.upload-${uploadId}.part`);
+    const metaPath = resolveSafePathInDir(MODELS_DIR, `.upload-${uploadId}.json`);
+    if (!partPath || !metaPath || !fs.existsSync(metaPath) || !fs.existsSync(partPath)) {
+      res.status(404).json({ error: '上传会话不存在' });
+      return;
+    }
+    const meta = readJsonSafe<{
+      fileName?: string;
+      totalSize?: number;
+      purpose?: ServerModelPurpose;
+      pairedVocabName?: string;
+    }>(metaPath, {});
+    const fileName = sanitizeModelFileName(String(meta.fileName || ''));
+    const purpose = normalizeModelPurpose(meta.purpose);
+    if (!fileName || !purpose) {
+      res.status(400).json({ error: '上传元数据无效' });
+      return;
+    }
+    const actualSize = fs.statSync(partPath).size;
+    if (actualSize !== meta.totalSize) {
+      res.status(400).json({
+        error: `文件大小校验未通过 (${actualSize}/${meta.totalSize})`,
+        uploadedBytes: actualSize,
+      });
+      return;
+    }
+    const targetPath = resolveSafePathInDir(MODELS_DIR, fileName);
+    if (!targetPath) {
+      res.status(400).json({ error: '目标存储路径无效' });
+      return;
+    }
+
+    fs.renameSync(partPath, targetPath);
+    fs.unlinkSync(metaPath);
+
+    const nowIso = new Date().toISOString();
+    saveModelManifestEntry({
+      fileName,
+      purpose,
+      sizeBytes: actualSize,
+      updatedAt: nowIso,
+      pairedVocabName: meta.pairedVocabName,
+    });
+
+    res.json({
+      ok: true,
+      fileName,
+      purpose,
+      sizeBytes: actualSize,
+      url: `/api/models/${encodeURIComponent(fileName)}`,
+    });
   });
 
   app.post('/api/models/upload', (req: Request, res: Response) => {
@@ -2728,6 +3645,8 @@ async function startServer() {
       res.status(400).json({ error: '模型文件名无效，仅支持 .onnx/.json/.txt/.vocab/.bin' });
       return;
     }
+    const purpose =
+      normalizeModelPurpose(req.headers['x-model-purpose'] || req.query.purpose) || 'general';
     const targetPath = resolveSafePathInDir(MODELS_DIR, fileName);
     if (!targetPath) {
       res.status(400).json({ error: '无效模型存储路径' });
@@ -2753,9 +3672,16 @@ async function startServer() {
     writeStream.on('finish', () => {
       if (aborted) return;
       fs.renameSync(tmpPath, targetPath);
+      saveModelManifestEntry({
+        fileName,
+        purpose,
+        sizeBytes: totalBytes,
+        updatedAt: new Date().toISOString(),
+      });
       res.json({
         ok: true,
         fileName,
+        purpose,
         sizeBytes: totalBytes,
         url: `/api/models/${encodeURIComponent(fileName)}`,
       });
@@ -2767,12 +3693,39 @@ async function startServer() {
     });
   });
 
+  app.patch('/api/models/:fileName/purpose', (req: Request, res: Response) => {
+    const fileName = sanitizeModelFileName(String(req.params.fileName || ''));
+    if (!fileName) {
+      res.status(400).json({ error: 'Invalid model filename' });
+      return;
+    }
+    const purpose = normalizeModelPurpose(req.body?.purpose);
+    if (!purpose) {
+      res.status(400).json({ error: '模型用途无效' });
+      return;
+    }
+    const targetPath = resolveSafePathInDir(MODELS_DIR, fileName);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: '模型文件不存在' });
+      return;
+    }
+    const stat = fs.statSync(targetPath);
+    saveModelManifestEntry({
+      fileName,
+      purpose,
+      sizeBytes: stat.size,
+      updatedAt: new Date().toISOString(),
+    });
+    res.json({ ok: true, fileName, purpose });
+  });
+
   app.post('/api/models/pull', async (req: Request, res: Response) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     const requestedName =
       typeof req.body?.fileName === 'string' && req.body.fileName.trim()
         ? req.body.fileName.trim()
         : path.basename(rawUrl.split('?')[0] || 'silero-vad-v5.onnx');
+    const purpose = normalizeModelPurpose(req.body?.purpose) || 'general';
 
     try {
       validateDomesticModelUrl(rawUrl);
@@ -2801,6 +3754,12 @@ async function startServer() {
           updatedAt: new Date().toISOString(),
         });
       });
+      saveModelManifestEntry({
+        fileName,
+        purpose,
+        sizeBytes: downloaded,
+        updatedAt: new Date().toISOString(),
+      });
       broadcast({
         type: 'model:pull_progress',
         presetId: fileName,
@@ -2814,6 +3773,7 @@ async function startServer() {
       res.json({
         ok: true,
         fileName,
+        purpose,
         sizeBytes: downloaded,
         url: `/api/models/${encodeURIComponent(fileName)}`,
       });
@@ -2875,6 +3835,7 @@ async function startServer() {
     if (targetPath && fs.existsSync(targetPath)) {
       fs.unlinkSync(targetPath);
     }
+    deleteModelManifestEntry(fileName);
     res.json({ ok: true });
   });
 
@@ -2926,7 +3887,12 @@ async function startServer() {
 
   app.put('/api/live', (req: Request, res: Response) => {
     const patch = (req.body?.patch || req.body || {}) as Partial<LiveControlState>;
-    const sourceMode: AppMode = req.body?.sourceMode === 'screen' ? 'screen' : 'director';
+    const sourceMode: AppMode =
+      req.body?.sourceMode === 'screen'
+        ? 'screen'
+        : req.body?.sourceMode === 'remote'
+          ? 'remote'
+          : 'director';
     const senderId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
     const next = applyLivePatch(patch, sourceMode);
     broadcast(
@@ -3030,61 +3996,10 @@ async function startServer() {
     });
   });
 
-  app.put('/api/system/update/config', (req: Request, res: Response) => {
-    const checkUrl =
-      typeof req.body?.checkUrl === 'string' ? req.body.checkUrl.trim() : updateConfig.checkUrl;
-    const autoCheck =
-      typeof req.body?.autoCheck === 'boolean' ? req.body.autoCheck : updateConfig.autoCheck;
-    updateConfig.checkUrl = checkUrl;
-    updateConfig.autoCheck = autoCheck;
-    writeJsonAtomic(UPDATE_CONFIG_FILE, updateConfig);
-    res.json({ ok: true, updateConfig });
-  });
-
-  app.post('/api/system/update/check', async (req: Request, res: Response) => {
-    const customUrl =
-      typeof req.body?.checkUrl === 'string' && req.body.checkUrl.trim()
-        ? req.body.checkUrl.trim()
-        : undefined;
-    try {
-      const result = await checkRemoteUpdate(customUrl);
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      res.status(500).json({
-        ok: false,
-        error: err instanceof Error ? err.message : '检查更新失败',
-      });
-    }
-  });
-
-  app.post('/api/system/update/apply', async (req: Request, res: Response) => {
-    if (isUpdateRunning) {
-      res.status(409).json({ error: '已有升级任务正在进行中' });
-      return;
-    }
-
-    let downloadUrl =
-      typeof req.body?.downloadUrl === 'string' && req.body.downloadUrl.trim()
-        ? req.body.downloadUrl.trim()
-        : (updateConfig.downloadUrl || '');
-
-    if (!downloadUrl) {
-      res.status(400).json({ error: '缺少升级包下载地址，请先检查更新或输入直链' });
-      return;
-    }
-
-    try {
-      validateRemoteHttpUrl(downloadUrl);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : '下载地址无效' });
-      return;
-    }
-
-    const targetVersionHint =
-      typeof req.body?.targetVersion === 'string' && req.body.targetVersion.trim()
-        ? req.body.targetVersion.trim()
-        : updateConfig.latestVersion || undefined;
-
+  const runOnlineUpdateInBackground = (
+    initialUrl: string,
+    targetVersionHint?: string
+  ) => {
     isUpdateRunning = true;
     emitUpdateProgress({
       status: 'downloading',
@@ -3092,14 +4007,15 @@ async function startServer() {
       message: '准备在线升级任务...',
       targetVersion: targetVersionHint,
     });
-    res.status(202).json({ ok: true, started: true, message: '已启动在线升级' });
 
     void (async () => {
       try {
+        let downloadUrl = initialUrl;
         // Resolve GitHub repo/manifest URLs if user pasted a non-.zip link directly
         const parsed = new URL(downloadUrl);
         if (
-          parsed.hostname.toLowerCase() === 'github.com' &&
+          (parsed.hostname.toLowerCase() === 'github.com' ||
+            parsed.hostname.toLowerCase() === 'raw.githubusercontent.com') &&
           !parsed.pathname.toLowerCase().endsWith('.zip')
         ) {
           emitUpdateProgress({
@@ -3140,6 +4056,163 @@ async function startServer() {
         isUpdateRunning = false;
       }
     })();
+  };
+
+  app.put('/api/system/update/config', (req: Request, res: Response) => {
+    const checkUrl =
+      typeof req.body?.checkUrl === 'string' ? req.body.checkUrl.trim() : updateConfig.checkUrl;
+    const autoCheck =
+      typeof req.body?.autoCheck === 'boolean' ? req.body.autoCheck : updateConfig.autoCheck;
+    if (checkUrl) {
+      try {
+        validateRemoteHttpUrl(checkUrl);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : '更新源地址无效' });
+        return;
+      }
+    }
+    updateConfig.checkUrl = checkUrl;
+    updateConfig.autoCheck = autoCheck;
+    if (typeof req.body?.downloadUrl === 'string' && req.body.downloadUrl.trim()) {
+      try {
+        validateRemoteHttpUrl(req.body.downloadUrl.trim());
+        updateConfig.downloadUrl = req.body.downloadUrl.trim();
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : '更新包地址无效' });
+        return;
+      }
+    }
+    writeJsonAtomic(UPDATE_CONFIG_FILE, updateConfig);
+    res.json({ ok: true, updateConfig });
+  });
+
+  // Receive pushed update package metadata / URL from GitHub Actions or CI pipelines
+  app.post('/api/system/update/push', (req: Request, res: Response) => {
+    const requiredToken = (process.env.UPDATE_PUSH_TOKEN || '').trim();
+    if (requiredToken) {
+      const authHeader = String(req.headers.authorization || '');
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const headerToken = String(req.headers['x-update-token'] || '').trim();
+      const providedToken = bearerToken || headerToken;
+      if (!providedToken || providedToken !== requiredToken) {
+        res.status(401).json({ ok: false, error: '推送令牌校验失败' });
+        return;
+      }
+    }
+
+    const rawDownloadUrl =
+      typeof req.body?.downloadUrl === 'string' ? req.body.downloadUrl.trim() : '';
+    const rawCheckUrl =
+      typeof req.body?.checkUrl === 'string' ? req.body.checkUrl.trim() : '';
+
+    if (!rawDownloadUrl) {
+      res.status(400).json({ ok: false, error: '缺少 downloadUrl 更新包地址' });
+      return;
+    }
+
+    try {
+      validateRemoteHttpUrl(rawDownloadUrl);
+      if (rawCheckUrl) {
+        validateRemoteHttpUrl(rawCheckUrl);
+      }
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '推送的更新地址无效',
+      });
+      return;
+    }
+
+    const rawVersion =
+      (typeof req.body?.latestVersion === 'string' && req.body.latestVersion.trim()) ||
+      (typeof req.body?.version === 'string' && req.body.version.trim()) ||
+      SERVER_VERSION;
+    const nextVersion = rawVersion.replace(/^v/i, '').trim() || SERVER_VERSION;
+    const notes =
+      typeof req.body?.releaseNotes === 'string' && req.body.releaseNotes.trim()
+        ? req.body.releaseNotes.trim()
+        : updateConfig.releaseNotes || 'GitHub Actions 自动构建更新包';
+
+    if (rawCheckUrl) {
+      updateConfig.checkUrl = rawCheckUrl;
+    }
+    updateConfig.downloadUrl = rawDownloadUrl;
+    updateConfig.latestVersion = nextVersion;
+    updateConfig.releaseNotes = notes;
+    updateConfig.lastCheckedAt = new Date().toISOString();
+    writeJsonAtomic(UPDATE_CONFIG_FILE, updateConfig);
+
+    broadcast({
+      type: 'update:config',
+      updateConfig,
+    });
+
+    const hasUpdate = compareSemver(nextVersion, SERVER_VERSION) > 0;
+    const autoApply = req.body?.autoApply === true || req.body?.autoApply === 'true';
+    let applyStarted = false;
+
+    if (autoApply && hasUpdate && !isUpdateRunning) {
+      applyStarted = true;
+      runOnlineUpdateInBackground(rawDownloadUrl, nextVersion);
+    }
+
+    res.json({
+      ok: true,
+      hasUpdate,
+      applyStarted,
+      currentVersion: SERVER_VERSION,
+      updateConfig,
+    });
+  });
+
+  app.post('/api/system/update/check', async (req: Request, res: Response) => {
+    const customUrl =
+      typeof req.body?.checkUrl === 'string' && req.body.checkUrl.trim()
+        ? req.body.checkUrl.trim()
+        : undefined;
+    try {
+      const result = await checkRemoteUpdate(customUrl);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '检查更新失败',
+      });
+    }
+  });
+
+  app.post('/api/system/update/apply', async (req: Request, res: Response) => {
+    if (isUpdateRunning) {
+      res.status(409).json({ error: '已有升级任务正在进行中' });
+      return;
+    }
+
+    const downloadUrl =
+      typeof req.body?.downloadUrl === 'string' && req.body.downloadUrl.trim()
+        ? req.body.downloadUrl.trim()
+        : (updateConfig.downloadUrl || '');
+
+    if (!downloadUrl) {
+      res.status(400).json({ error: '缺少升级包下载地址，请先检查更新或输入直链' });
+      return;
+    }
+
+    try {
+      validateRemoteHttpUrl(downloadUrl);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '下载地址无效' });
+      return;
+    }
+
+    const targetVersionHint =
+      typeof req.body?.targetVersion === 'string' && req.body.targetVersion.trim()
+        ? req.body.targetVersion.trim()
+        : updateConfig.latestVersion || undefined;
+
+    res.status(202).json({ ok: true, started: true, message: '已启动在线升级' });
+    runOnlineUpdateInBackground(downloadUrl, targetVersionHint);
   });
 
   // Direct offline update package upload (supports up to 250MB)
@@ -3342,13 +4415,20 @@ async function startServer() {
         if (typeof msg.clientId === 'string' && msg.clientId.length > 0) {
           conn.clientId = msg.clientId.slice(0, 64);
         }
-        conn.mode = msg.mode === 'screen' ? 'screen' : 'director';
+        conn.mode =
+          msg.mode === 'screen'
+            ? 'screen'
+            : msg.mode === 'remote'
+              ? 'remote'
+              : 'director';
         conn.label =
           typeof msg.label === 'string' && msg.label.trim()
             ? msg.label.trim().slice(0, 48)
             : conn.mode === 'screen'
               ? '大屏幕端'
-              : '导播台';
+              : conn.mode === 'remote'
+                ? '遥控器'
+                : '导播台';
 
         sendWs(ws, {
           type: 'init:state',
@@ -3446,6 +4526,7 @@ async function startServer() {
           },
           conn.clientId
         );
+        sendServerBtFrame('lyric:tick', { snapshot: msg.snapshot });
         return;
       }
 
@@ -3458,6 +4539,7 @@ async function startServer() {
           },
           conn.clientId
         );
+        sendServerBtFrame('lyric:command', { command: msg.command });
         return;
       }
 
@@ -3475,6 +4557,7 @@ async function startServer() {
           },
           conn.clientId
         );
+        sendServerBtFrame('standby:update', { standbyConfig: nextConfig });
         return;
       }
 
@@ -3488,6 +4571,7 @@ async function startServer() {
           },
           conn.clientId
         );
+        sendServerBtFrame('live:command', { patch: msg.patch, liveState: nextLive });
         return;
       }
 
@@ -3497,6 +4581,11 @@ async function startServer() {
           type: 'screen:telemetry',
           report: msg.report,
         });
+        broadcastToMode('remote', {
+          type: 'screen:telemetry',
+          report: msg.report,
+        });
+        sendServerBtFrame('screen:telemetry', { report: msg.report });
         return;
       }
 
@@ -3552,9 +4641,19 @@ async function startServer() {
     }
   }
 
+  const shutdownBle = () => {
+    void blePeripheral.stop();
+  };
+  process.once('SIGTERM', shutdownBle);
+  process.once('SIGINT', shutdownBle);
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[新艺通服务端] listening on http://0.0.0.0:${PORT}`);
     console.log(`[新艺通服务端] data directory: ${DATA_DIR}`);
+    const btSupport = checkBlePeripheralSupport();
+    if (btSupport.supported) {
+      void blePeripheral.start('XinYiTong').catch(() => {});
+    }
   });
 }
 

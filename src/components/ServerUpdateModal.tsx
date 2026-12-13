@@ -57,6 +57,24 @@ function formatBytesText(bytes?: number): string {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
+function compareSemverClient(v1: string, v2: string): number {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const p1 = parse(v1);
+  const p2 = parse(v2);
+  for (let i = 0; i < Math.max(p1.length, p2.length); i++) {
+    const n1 = p1[i] ?? 0;
+    const n2 = p2[i] ?? 0;
+    if (n1 > n2) return 1;
+    if (n1 < n2) return -1;
+  }
+  return 0;
+}
+
 export function ServerUpdateModal({ open, serverUrl, onClose }: ServerUpdateModalProps) {
   const [loading, setLoading] = useState(false);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
@@ -442,10 +460,15 @@ export function ServerUpdateModal({ open, serverUrl, onClose }: ServerUpdateModa
     return `${m}分`;
   };
 
-  const currentVersion = systemInfo?.version || '1.3.6';
+  const currentVersion = systemInfo?.version || '1.3.19';
   const latestVersion =
     checkResult?.latestVersion || systemInfo?.updateConfig?.latestVersion || null;
-  const hasUpdate = Boolean(checkResult?.hasUpdate);
+  const hasUpdate = Boolean(
+    checkResult?.hasUpdate ||
+      (latestVersion && compareSemverClient(latestVersion, currentVersion) > 0)
+  );
+  const effectiveReleaseNotes =
+    checkResult?.releaseNotes || systemInfo?.updateConfig?.releaseNotes || '';
   const canOnlineUpgrade = Boolean(
     (directZipUrl || checkResult?.downloadUrl || systemInfo?.updateConfig?.downloadUrl || '').trim()
   );
@@ -705,13 +728,13 @@ export function ServerUpdateModal({ open, serverUrl, onClose }: ServerUpdateModa
         </div>
 
         {/* Release Notes if update found */}
-        {checkResult?.releaseNotes && (hasUpdate || checkResult.directPackage) && (
+        {effectiveReleaseNotes && (hasUpdate || checkResult?.directPackage) && (
           <div className="p-3 rounded-md bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] space-y-1">
             <span className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6] block">
               版本说明
             </span>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] whitespace-pre-wrap">
-              {checkResult.releaseNotes}
+              {effectiveReleaseNotes}
             </p>
           </div>
         )}

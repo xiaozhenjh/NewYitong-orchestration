@@ -8,6 +8,7 @@ export type ModelPresetId =
   | 'silero-vad-v5'
   | 'wenet-ctc-zh';
 export type ModelSourceKind = 'builtin' | 'preset' | 'server' | 'mirror';
+export type ModelPurpose = 'live_align' | 'offline_align' | 'vad' | 'vocab' | 'general';
 
 export interface DomesticModelPreset {
   id: ModelPresetId;
@@ -111,10 +112,15 @@ export interface WorkerInitModelMsg {
   modelFileName?: string;
   serverBaseUrl?: string;
   mirrorUrl?: string;
+  purpose?: ModelPurpose;
 }
 
 export interface WorkerCheckCacheMsg {
   type: 'check_cache';
+}
+
+export interface WorkerClearCacheMsg {
+  type: 'clear_cache';
 }
 
 export interface WorkerOfflineAlignMsg {
@@ -139,6 +145,7 @@ export interface WorkerLiveAlignMsg {
 export type AlignmentWorkerRequest =
   | WorkerInitModelMsg
   | WorkerCheckCacheMsg
+  | WorkerClearCacheMsg
   | WorkerOfflineAlignMsg
   | WorkerLiveAlignMsg;
 
@@ -147,6 +154,7 @@ export type AlignmentWorkerResponse =
       type: 'cache_status';
       cachedFiles: string[];
       wasmCached: boolean;
+      totalBytes: number;
     }
   | {
       type: 'model_progress';
@@ -154,6 +162,7 @@ export type AlignmentWorkerResponse =
       progress: number;
       message: string;
       engine: AlignmentEngineKind;
+      speedBps?: number;
     }
   | {
       type: 'model_ready';
@@ -161,6 +170,7 @@ export type AlignmentWorkerResponse =
       presetId: ModelPresetId | 'custom';
       modelName: string;
       cached: boolean;
+      purpose?: ModelPurpose;
     }
   | {
       type: 'model_error';
@@ -246,32 +256,251 @@ function validateDomesticFetchUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
-async function listCachedModelKeys(): Promise<{ cachedFiles: string[]; wasmCached: boolean }> {
-  if (typeof caches === 'undefined') return { cachedFiles: [], wasmCached: false };
-  try {
-    const cache = await caches.open(MODEL_CACHE_NAME);
-    const keys = await cache.keys();
-    const names: string[] = [];
-    let wasmCached = false;
-    for (const req of keys) {
-      const url = req.url;
-      if (url.includes('wasm:ort-wasm-simd-threaded.wasm')) {
-        wasmCached = true;
-      } else {
-        const idx = url.indexOf('model:');
-        if (idx >= 0) {
-          names.push(decodeURIComponent(url.slice(idx + 6)));
+const MODEL_IDB_NAME = 'xinyitong-model-idb-v1';
+const MODEL_IDB_VERSION = 1;
+const MODEL_IDB_CHUNK_BYTES = 32 * 1024 * 1024;
+const MAX_CACHE_STORAGE_BYTES = 240 * 1024 * 1024;
+const MAX_IDB_CACHE_BYTES = 1500 * 1024 * 1024;
+const WORKER_RANGE_CHUNK_BYTES = 16 * 1024 * 1024;
+const WORKER_RANGE_CONCURRENCY = 3;
+
+interface ModelIdbMeta {
+  key: string;
+  totalBytes: number;
+  chunkSize: number;
+  chunkCount: number;
+  updatedAt: number;
+}
+
+function openModelIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(MODEL_IDB_NAME, MODEL_IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('meta')) {
+          db.createObjectStore('meta', { keyPath: 'key' });
         }
-      }
+        if (!db.objectStoreNames.contains('chunks')) {
+          db.createObjectStore('chunks', { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
     }
-    return { cachedFiles: names, wasmCached };
+  });
+}
+
+async function readIdbBinary(key: string): Promise<ArrayBuffer | null> {
+  const db = await openModelIdb();
+  if (!db) return null;
+  try {
+    const meta = await new Promise<ModelIdbMeta | undefined>((resolve) => {
+      const tx = db.transaction('meta', 'readonly');
+      const req = tx.objectStore('meta').get(key);
+      req.onsuccess = () => resolve(req.result as ModelIdbMeta | undefined);
+      req.onerror = () => resolve(undefined);
+    });
+    if (!meta || meta.totalBytes <= 0 || meta.chunkCount <= 0) return null;
+
+    const result = new Uint8Array(meta.totalBytes);
+    let offset = 0;
+    for (let idx = 0; idx < meta.chunkCount; idx++) {
+      const chunkRec = await new Promise<{ data?: ArrayBuffer } | undefined>((resolve) => {
+        const tx = db.transaction('chunks', 'readonly');
+        const req = tx.objectStore('chunks').get(`${key}#${idx}`);
+        req.onsuccess = () => resolve(req.result as { data?: ArrayBuffer } | undefined);
+        req.onerror = () => resolve(undefined);
+      });
+      if (!chunkRec?.data) return null;
+      const view = new Uint8Array(chunkRec.data);
+      if (offset + view.byteLength > result.byteLength) return null;
+      result.set(view, offset);
+      offset += view.byteLength;
+    }
+    return offset === meta.totalBytes ? (result.buffer as ArrayBuffer) : null;
   } catch {
-    return { cachedFiles: [], wasmCached: false };
+    return null;
+  } finally {
+    db.close();
   }
 }
 
-const MAX_BROWSER_CACHE_BYTES = 260 * 1024 * 1024;
-const WORKER_RANGE_CHUNK_BYTES = 16 * 1024 * 1024;
+async function writeIdbBinary(key: string, data: Uint8Array): Promise<boolean> {
+  if (data.byteLength <= 0 || data.byteLength > MAX_IDB_CACHE_BYTES) return false;
+  const db = await openModelIdb();
+  if (!db) return false;
+  try {
+    const totalBytes = data.byteLength;
+    const chunkCount = Math.ceil(totalBytes / MODEL_IDB_CHUNK_BYTES);
+    for (let idx = 0; idx < chunkCount; idx++) {
+      const start = idx * MODEL_IDB_CHUNK_BYTES;
+      const end = Math.min(totalBytes, start + MODEL_IDB_CHUNK_BYTES);
+      const sliceBuf = data.buffer.slice(data.byteOffset + start, data.byteOffset + end);
+      const ok = await new Promise<boolean>((resolve) => {
+        const tx = db.transaction('chunks', 'readwrite');
+        tx.objectStore('chunks').put({
+          id: `${key}#${idx}`,
+          key,
+          idx,
+          data: sliceBuf,
+        });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      });
+      if (!ok) return false;
+    }
+
+    const metaSaved = await new Promise<boolean>((resolve) => {
+      const tx = db.transaction('meta', 'readwrite');
+      const meta: ModelIdbMeta = {
+        key,
+        totalBytes,
+        chunkSize: MODEL_IDB_CHUNK_BYTES,
+        chunkCount,
+        updatedAt: Date.now(),
+      };
+      tx.objectStore('meta').put(meta);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    });
+    return metaSaved;
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+async function readCachedBinary(cacheKey: string): Promise<ArrayBuffer | null> {
+  const idbBuf = await readIdbBinary(cacheKey);
+  if (idbBuf && idbBuf.byteLength > 0) {
+    return idbBuf;
+  }
+  if (typeof caches !== 'undefined') {
+    try {
+      const cacheUrl = `https://cache.xinyitong.local/${encodeURIComponent(cacheKey)}`;
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(cacheUrl);
+      if (cached) {
+        const buf = await cached.arrayBuffer();
+        if (buf.byteLength > 0) return buf;
+      }
+    } catch {
+      // CacheStorage unavailable
+    }
+  }
+  return null;
+}
+
+async function writeCachedBinary(cacheKey: string, data: Uint8Array): Promise<void> {
+  const savedIdb = await writeIdbBinary(cacheKey, data);
+  if (!savedIdb && typeof caches !== 'undefined' && data.byteLength <= MAX_CACHE_STORAGE_BYTES) {
+    try {
+      const cacheUrl = `https://cache.xinyitong.local/${encodeURIComponent(cacheKey)}`;
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const sliceBuf = data.buffer.slice(
+        data.byteOffset,
+        data.byteOffset + data.byteLength
+      ) as ArrayBuffer;
+      await cache.put(
+        cacheUrl,
+        new Response(sliceBuf, {
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+    } catch {
+      // Ignore cache write errors
+    }
+  }
+}
+
+async function listCachedModelKeys(): Promise<{
+  cachedFiles: string[];
+  wasmCached: boolean;
+  totalBytes: number;
+}> {
+  const nameSet = new Set<string>();
+  let wasmCached = Boolean(cachedWasmBinary);
+  let totalBytes = 0;
+
+  const db = await openModelIdb();
+  if (db) {
+    try {
+      const metas = await new Promise<ModelIdbMeta[]>((resolve) => {
+        const tx = db.transaction('meta', 'readonly');
+        const req = tx.objectStore('meta').getAll();
+        req.onsuccess = () => resolve((req.result as ModelIdbMeta[]) || []);
+        req.onerror = () => resolve([]);
+      });
+      for (const m of metas) {
+        totalBytes += m.totalBytes || 0;
+        if (m.key === 'wasm:ort-wasm-simd-threaded.wasm') {
+          wasmCached = true;
+        } else if (m.key.startsWith('model:')) {
+          nameSet.add(m.key.slice(6));
+        }
+      }
+    } catch {
+      // Ignore IDB list failure
+    } finally {
+      db.close();
+    }
+  }
+
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const keys = await cache.keys();
+      for (const req of keys) {
+        const url = req.url;
+        if (url.includes('wasm:ort-wasm-simd-threaded.wasm')) {
+          wasmCached = true;
+        } else {
+          const idx = url.indexOf('model:');
+          if (idx >= 0) {
+            nameSet.add(decodeURIComponent(url.slice(idx + 6)));
+          }
+        }
+      }
+    } catch {
+      // Ignore CacheStorage error
+    }
+  }
+
+  return { cachedFiles: Array.from(nameSet), wasmCached, totalBytes };
+}
+
+async function clearAllCachedModels(): Promise<void> {
+  cachedWasmBinary = null;
+  if (typeof caches !== 'undefined') {
+    try {
+      await caches.delete(MODEL_CACHE_NAME);
+    } catch {
+      // Ignore
+    }
+  }
+  const db = await openModelIdb();
+  if (db) {
+    try {
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(['meta', 'chunks'], 'readwrite');
+        tx.objectStore('meta').clear();
+        tx.objectStore('chunks').clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } finally {
+      db.close();
+    }
+  }
+}
 
 function formatWorkerFetchError(err: unknown, label: string, isLocalApi: boolean): string {
   const raw = err instanceof Error ? err.message : String(err || '');
@@ -315,28 +544,16 @@ async function fetchBinaryWithProgress(
   progressSpan: number,
   engine: AlignmentEngineKind
 ): Promise<{ buffer: ArrayBuffer; fromCache: boolean; matchedUrl: string }> {
-  const cacheUrl = `https://cache.xinyitong.local/${encodeURIComponent(cacheKey)}`;
-
-  if (typeof caches !== 'undefined') {
-    try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      const cached = await cache.match(cacheUrl);
-      if (cached) {
-        const buf = await cached.arrayBuffer();
-        if (buf.byteLength > 0) {
-          emit({
-            type: 'model_progress',
-            stage: 'downloading',
-            progress: Math.min(95, progressStart + progressSpan),
-            message: `${label} 已命中缓存`,
-            engine,
-          });
-          return { buffer: buf, fromCache: true, matchedUrl: cacheUrl };
-        }
-      }
-    } catch {
-      // CacheStorage unavailable
-    }
+  const cachedBuf = await readCachedBinary(cacheKey);
+  if (cachedBuf && cachedBuf.byteLength > 0) {
+    emit({
+      type: 'model_progress',
+      stage: 'downloading',
+      progress: Math.min(95, progressStart + progressSpan),
+      message: `${label} 已命中缓存`,
+      engine,
+    });
+    return { buffer: cachedBuf, fromCache: true, matchedUrl: `idb://${cacheKey}` };
   }
 
   let lastError = `无法获取 ${label}`;
@@ -352,7 +569,18 @@ async function fetchBinaryWithProgress(
         engine,
       });
 
+      let speedWindowMs = performance.now();
+      let speedWindowBytes = 0;
+      let latestSpeedBps = 0;
+
       const emitProgress = (received: number, total: number) => {
+        const now = performance.now();
+        const dt = now - speedWindowMs;
+        if (dt >= 350) {
+          latestSpeedBps = Math.max(0, Math.round(((received - speedWindowBytes) * 1000) / dt));
+          speedWindowMs = now;
+          speedWindowBytes = received;
+        }
         const frac =
           total > 0 ? Math.min(1, received / total) : Math.min(0.9, received / (40 * 1024 * 1024));
         const pct = Math.min(94, progressStart + Math.round(frac * progressSpan));
@@ -366,12 +594,13 @@ async function fetchBinaryWithProgress(
               ? `加载 ${label} ${mb}/${(total / (1024 * 1024)).toFixed(1)} MB`
               : `加载 ${label} ${mb} MB`,
           engine,
+          speedBps: latestSpeedBps,
         });
       };
 
       let resultArray: Uint8Array | null = null;
 
-      // Use 16MB HTTP Range chunked fetching for large files on local/LAN server (/api/models/)
+      // Parallel 3-worker HTTP Range fetching for large files on local/LAN server (/api/models/)
       if (isLocalApi) {
         try {
           const headCtrl = new AbortController();
@@ -383,61 +612,88 @@ async function fetchBinaryWithProgress(
           const acceptsRange = (headResp.headers.get('accept-ranges') || '').toLowerCase().includes('bytes');
           if (headResp.ok && acceptsRange && totalLen > 24 * 1024 * 1024) {
             const target = new Uint8Array(totalLen);
-            let received = 0;
+            const ranges: Array<{ start: number; end: number }> = [];
+            for (let off = 0; off < totalLen; off += WORKER_RANGE_CHUNK_BYTES) {
+              ranges.push({
+                start: off,
+                end: Math.min(totalLen - 1, off + WORKER_RANGE_CHUNK_BYTES - 1),
+              });
+            }
+
+            let nextRangeIdx = 0;
+            let completedBytes = 0;
+            const inFlightBytes = new Array<number>(WORKER_RANGE_CONCURRENCY).fill(0);
             let lastEmit = 0;
 
-            while (received < totalLen) {
-              const rangeEnd = Math.min(totalLen - 1, received + WORKER_RANGE_CHUNK_BYTES - 1);
-              let chunkOk = false;
-              let chunkErr: unknown = null;
+            const runRangeWorker = async (workerSlot: number) => {
+              while (true) {
+                const idx = nextRangeIdx++;
+                if (idx >= ranges.length) break;
+                const { start, end } = ranges[idx];
+                const expectedLen = end - start + 1;
+                let chunkOk = false;
+                let chunkErr: unknown = null;
 
-              for (let retry = 0; retry < 3; retry++) {
-                const startOffset = received;
-                try {
-                  const chunkCtrl = new AbortController();
-                  const hdrTimer = setTimeout(() => chunkCtrl.abort(), 35000);
-                  const chunkResp = await fetch(safeUrl, {
-                    headers: { Range: `bytes=${startOffset}-${rangeEnd}` },
-                    signal: chunkCtrl.signal,
-                  });
-                  clearTimeout(hdrTimer);
+                for (let retry = 0; retry < 3; retry++) {
+                  inFlightBytes[workerSlot] = 0;
+                  try {
+                    const chunkCtrl = new AbortController();
+                    const hdrTimer = setTimeout(() => chunkCtrl.abort(), 35000);
+                    const chunkResp = await fetch(safeUrl, {
+                      headers: { Range: `bytes=${start}-${end}` },
+                      signal: chunkCtrl.signal,
+                    });
+                    clearTimeout(hdrTimer);
 
-                  if (chunkResp.status !== 206 || !chunkResp.body) {
-                    throw new Error(`分片响应 HTTP ${chunkResp.status}`);
-                  }
-                  const reader = chunkResp.body.getReader();
-                  let cursor = startOffset;
-                  while (true) {
-                    const { done, value } = await readStreamChunkWithIdleTimeout(reader, 35000);
-                    if (done) break;
-                    if (value) {
-                      target.set(value, cursor);
-                      cursor += value.byteLength;
-                      const now = Date.now();
-                      if (now - lastEmit >= 120) {
-                        lastEmit = now;
-                        emitProgress(cursor, totalLen);
+                    if (chunkResp.status !== 206 || !chunkResp.body) {
+                      throw new Error(`分片响应 HTTP ${chunkResp.status}`);
+                    }
+                    const reader = chunkResp.body.getReader();
+                    let cursor = start;
+                    while (true) {
+                      const { done, value } = await readStreamChunkWithIdleTimeout(reader, 35000);
+                      if (done) break;
+                      if (value) {
+                        target.set(value, cursor);
+                        cursor += value.byteLength;
+                        inFlightBytes[workerSlot] = cursor - start;
+                        const now = Date.now();
+                        if (now - lastEmit >= 120) {
+                          lastEmit = now;
+                          const inflightSum = inFlightBytes.reduce((a, b) => a + b, 0);
+                          emitProgress(Math.min(totalLen, completedBytes + inflightSum), totalLen);
+                        }
                       }
                     }
+                    if (cursor - start !== expectedLen) {
+                      throw new Error(`分片大小不匹配 (${cursor - start}/${expectedLen})`);
+                    }
+                    inFlightBytes[workerSlot] = 0;
+                    completedBytes += expectedLen;
+                    const inflightSum = inFlightBytes.reduce((a, b) => a + b, 0);
+                    emitProgress(Math.min(totalLen, completedBytes + inflightSum), totalLen);
+                    chunkOk = true;
+                    break;
+                  } catch (cErr) {
+                    inFlightBytes[workerSlot] = 0;
+                    chunkErr = cErr;
+                    await new Promise((r) => setTimeout(r, 450 * (retry + 1)));
                   }
-                  received = cursor;
-                  emitProgress(received, totalLen);
-                  chunkOk = true;
-                  break;
-                } catch (cErr) {
-                  chunkErr = cErr;
-                  await new Promise((r) => setTimeout(r, 500 * (retry + 1)));
+                }
+
+                if (!chunkOk) {
+                  throw chunkErr instanceof Error ? chunkErr : new Error('并发分片读取失败');
                 }
               }
+            };
 
-              if (!chunkOk) {
-                throw chunkErr instanceof Error ? chunkErr : new Error('分片读取失败');
-              }
-            }
+            const poolCount = Math.min(WORKER_RANGE_CONCURRENCY, ranges.length);
+            await Promise.all(
+              Array.from({ length: poolCount }, (_, slot) => runRangeWorker(slot))
+            );
             resultArray = target;
           }
         } catch (rangeErr) {
-          // If HEAD failed with network error on local API, rethrow so caller reports clearly
           if (resultArray === null && rangeErr instanceof TypeError) {
             throw rangeErr;
           }
@@ -508,23 +764,7 @@ async function fetchBinaryWithProgress(
         continue;
       }
 
-      if (typeof caches !== 'undefined' && resultArray.byteLength <= MAX_BROWSER_CACHE_BYTES) {
-        try {
-          const cache = await caches.open(MODEL_CACHE_NAME);
-          const sliceBuf = resultArray.buffer.slice(
-            resultArray.byteOffset,
-            resultArray.byteOffset + resultArray.byteLength
-          ) as ArrayBuffer;
-          await cache.put(
-            cacheUrl,
-            new Response(sliceBuf, {
-              headers: { 'Content-Type': 'application/octet-stream' },
-            })
-          );
-        } catch {
-          // Ignore cache write errors
-        }
-      }
+      await writeCachedBinary(cacheKey, resultArray);
 
       const finalBuffer =
         resultArray.byteOffset === 0 && resultArray.byteLength === resultArray.buffer.byteLength
@@ -625,7 +865,12 @@ async function ensureOnnxWasmReady(
     cachedWasmUrl = cachedMjsUrl.replace(/ort-wasm-simd-threaded\.mjs$/, 'ort-wasm-simd-threaded.wasm');
   }
 
-  ort.env.wasm.numThreads = 1;
+  const canMultiThread = Boolean(
+    (self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated
+  );
+  const hwThreads = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2;
+  ort.env.wasm.simd = true;
+  ort.env.wasm.numThreads = canMultiThread ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
   ort.env.wasm.proxy = false;
   ort.env.wasm.initTimeout = 25000;
   ort.env.wasm.wasmBinary = cachedWasmBinary;
@@ -640,9 +885,12 @@ async function createSessionWithTimeout(
   label: string,
   timeoutMs = 35000
 ): Promise<ort.InferenceSession> {
+  const isLargeModel = buffer.byteLength >= 350 * 1024 * 1024;
   const createPromise = ort.InferenceSession.create(buffer, {
     executionProviders: ['wasm'],
-    graphOptimizationLevel: 'basic',
+    graphOptimizationLevel: isLargeModel ? 'basic' : 'all',
+    enableCpuMemArena: true,
+    enableMemPattern: true,
   }).catch((err: unknown) => {
     const raw = err instanceof Error ? err.message : String(err || '');
     const lower = raw.toLowerCase();
@@ -904,36 +1152,45 @@ async function computeSileroVadCurve(
   const numChunks = Math.max(1, Math.floor(pcm16k.length / chunkSize));
   const probs = new Float32Array(numChunks);
 
-  let stateData = new Float32Array(2 * 1 * 128);
-  let context = new Float32Array(ctxSize);
+  const stateData = new Float32Array(2 * 1 * 128);
+  const context = new Float32Array(ctxSize);
   const inputBuf = new Float32Array(ctxSize + chunkSize);
   const srTensor = new ort.Tensor('int64', BigInt64Array.from([16000n]), []);
 
-  for (let i = 0; i < numChunks; i++) {
-    const start = i * chunkSize;
-    inputBuf.set(context, 0);
-    const slice = pcm16k.subarray(start, Math.min(pcm16k.length, start + chunkSize));
-    inputBuf.set(slice, ctxSize);
-    if (slice.length < chunkSize) {
-      inputBuf.fill(0, ctxSize + slice.length);
+  try {
+    for (let i = 0; i < numChunks; i++) {
+      const start = i * chunkSize;
+      inputBuf.set(context, 0);
+      const slice = pcm16k.subarray(start, Math.min(pcm16k.length, start + chunkSize));
+      inputBuf.set(slice, ctxSize);
+      if (slice.length < chunkSize) {
+        inputBuf.fill(0, ctxSize + slice.length);
+      }
+
+      const inputTensor = new ort.Tensor('float32', inputBuf, [1, ctxSize + chunkSize]);
+      const stateTensor = new ort.Tensor('float32', stateData, [2, 1, 128]);
+      try {
+        const out = await sess.run({
+          input: inputTensor,
+          state: stateTensor,
+          sr: srTensor,
+        });
+        probs[i] = (out.output.data as Float32Array)[0] ?? 0;
+        stateData.set(out.stateN.data as Float32Array);
+        context.set(inputBuf.subarray(ctxSize, ctxSize + ctxSize));
+        out.output.dispose();
+        out.stateN.dispose();
+      } finally {
+        inputTensor.dispose();
+        stateTensor.dispose();
+      }
+
+      if (onStep && i % 40 === 0) {
+        onStep(i / numChunks);
+      }
     }
-
-    const inputTensor = new ort.Tensor('float32', inputBuf, [1, ctxSize + chunkSize]);
-    const stateTensor = new ort.Tensor('float32', stateData, [2, 1, 128]);
-    const out = await sess.run({
-      input: inputTensor,
-      state: stateTensor,
-      sr: srTensor,
-    });
-
-    const outData = out.output.data as Float32Array;
-    probs[i] = outData[0] ?? 0;
-    stateData = new Float32Array(out.stateN.data as Float32Array);
-    context = inputBuf.slice(ctxSize + chunkSize - ctxSize);
-
-    if (onStep && i % 40 === 0) {
-      onStep(i / numChunks);
-    }
+  } finally {
+    srTensor.dispose();
   }
 
   return { hopSec: chunkSize / 16000, probs };
@@ -945,33 +1202,44 @@ async function runLiveSileroStep(
 ): Promise<{ meanProb: number; peakProb: number }> {
   const chunkSize = 512;
   const ctxSize = 64;
-  // Evaluate trailing ~256ms (8 x 32ms chunks) smoothly with reset local state per window
-  const sampleCount = Math.min(pcm16kTail.length, chunkSize * 8);
+  // Evaluate trailing ~128ms (4 x 32ms chunks) smoothly with persistent LSTM state
+  const sampleCount = Math.min(pcm16kTail.length, chunkSize * 4);
   const startOffset = pcm16kTail.length - sampleCount;
   const steps = Math.max(1, Math.floor(sampleCount / chunkSize));
 
-  let stateData = new Float32Array(2 * 1 * 128);
-  let context = new Float32Array(ctxSize);
   const inputBuf = new Float32Array(ctxSize + chunkSize);
   const srTensor = new ort.Tensor('int64', BigInt64Array.from([16000n]), []);
 
   let sum = 0;
   let peak = 0;
-  for (let i = 0; i < steps; i++) {
-    const s = startOffset + i * chunkSize;
-    inputBuf.set(context, 0);
-    inputBuf.set(pcm16kTail.subarray(s, s + chunkSize), ctxSize);
+  try {
+    for (let i = 0; i < steps; i++) {
+      const s = startOffset + i * chunkSize;
+      inputBuf.set(liveSileroContext, 0);
+      inputBuf.set(pcm16kTail.subarray(s, s + chunkSize), ctxSize);
 
-    const out = await sess.run({
-      input: new ort.Tensor('float32', inputBuf, [1, ctxSize + chunkSize]),
-      state: new ort.Tensor('float32', stateData, [2, 1, 128]),
-      sr: srTensor,
-    });
-    const prob = (out.output.data as Float32Array)[0] ?? 0;
-    sum += prob;
-    if (prob > peak) peak = prob;
-    stateData = new Float32Array(out.stateN.data as Float32Array);
-    context = inputBuf.slice(ctxSize + chunkSize - ctxSize);
+      const inputTensor = new ort.Tensor('float32', inputBuf, [1, ctxSize + chunkSize]);
+      const stateTensor = new ort.Tensor('float32', liveSileroState, [2, 1, 128]);
+      try {
+        const out = await sess.run({
+          input: inputTensor,
+          state: stateTensor,
+          sr: srTensor,
+        });
+        const prob = (out.output.data as Float32Array)[0] ?? 0;
+        sum += prob;
+        if (prob > peak) peak = prob;
+        liveSileroState.set(out.stateN.data as Float32Array);
+        liveSileroContext.set(inputBuf.subarray(ctxSize, ctxSize + ctxSize));
+        out.output.dispose();
+        out.stateN.dispose();
+      } finally {
+        inputTensor.dispose();
+        stateTensor.dispose();
+      }
+    }
+  } finally {
+    srTensor.dispose();
   }
   return { meanProb: sum / steps, peakProb: peak };
 }
@@ -1228,6 +1496,129 @@ function createDefaultChineseVocabMap(): Map<string, number> {
   return map;
 }
 
+function alignLineWithRawLogitsViterbi(
+  line: LyricLine,
+  rawLogits: Float32Array,
+  logSums: Float32Array,
+  vocabSize: number,
+  totalFrames: number,
+  frameSec: number,
+  tokenMap: Map<string, number>,
+  durationSec: number
+): LyricLine {
+  const chars = line.chars.map((c) => ({ ...c }));
+  if (chars.length === 0 || totalFrames < 4) return { ...line, chars };
+
+  const padSec = 1.1;
+  const winStartSec = Math.max(0, line.startSec - padSec);
+  const winEndSec = Math.min(durationSec, Math.max(line.endSec + padSec, winStartSec + 1.0));
+  const fStart = Math.max(0, Math.floor(winStartSec / frameSec));
+  const fEnd = Math.min(totalFrames - 1, Math.ceil(winEndSec / frameSec));
+  const T = fEnd - fStart + 1;
+
+  const unkId = tokenMap.get('<unk>') ?? 1;
+  const tokenIds = chars.map((c) => {
+    const clean = (c.pronunciation?.trim() || c.text).replace(/[^\u4e00-\u9fff]/g, '');
+    const firstChar = clean[0];
+    return firstChar ? (tokenMap.get(firstChar) ?? unkId) : unkId;
+  });
+
+  const knownCount = tokenIds.filter((id) => id !== unkId).length;
+  if (knownCount === 0 || T < chars.length + 2) {
+    return { ...line, chars };
+  }
+
+  const S = 2 * chars.length + 1;
+  const stateTokens = new Int32Array(S);
+  for (let i = 0; i < S; i++) {
+    stateTokens[i] = i % 2 === 0 ? 0 : tokenIds[(i - 1) >> 1];
+  }
+
+  let prevDp = new Float32Array(S).fill(-1e9);
+  const backptr = new Int16Array(T * S);
+  prevDp[0] = rawLogits[fStart * vocabSize + stateTokens[0]] - logSums[fStart];
+  if (S > 1) {
+    prevDp[1] = rawLogits[fStart * vocabSize + stateTokens[1]] - logSums[fStart];
+  }
+
+  for (let t = 1; t < T; t++) {
+    const curDp = new Float32Array(S).fill(-1e9);
+    const absF = fStart + t;
+    const frameBase = absF * vocabSize;
+    const frameLogSum = logSums[absF];
+    const ptrBase = t * S;
+
+    for (let s = 0; s < S; s++) {
+      let bestPrev = prevDp[s];
+      let bestFrom = s;
+      if (s > 0 && prevDp[s - 1] > bestPrev) {
+        bestPrev = prevDp[s - 1];
+        bestFrom = s - 1;
+      }
+      if (s > 1 && stateTokens[s] !== 0 && stateTokens[s] !== stateTokens[s - 2]) {
+        if (prevDp[s - 2] > bestPrev) {
+          bestPrev = prevDp[s - 2];
+          bestFrom = s - 2;
+        }
+      }
+      const emitLogP =
+        stateTokens[s] === unkId
+          ? -3.5
+          : rawLogits[frameBase + stateTokens[s]] - frameLogSum;
+      curDp[s] = bestPrev + emitLogP;
+      backptr[ptrBase + s] = bestFrom;
+    }
+    prevDp = curDp;
+  }
+
+  let endState = S - 1;
+  if (S >= 2 && prevDp[S - 2] > prevDp[S - 1]) {
+    endState = S - 2;
+  }
+  if (prevDp[endState] < -1e7) {
+    return { ...line, chars };
+  }
+
+  const path = new Int16Array(T);
+  let cur = endState;
+  for (let t = T - 1; t >= 0; t--) {
+    path[t] = cur;
+    if (t > 0) cur = backptr[t * S + cur];
+  }
+
+  const charStarts = new Float32Array(chars.length).fill(-1);
+  const charEnds = new Float32Array(chars.length).fill(-1);
+  for (let t = 0; t < T; t++) {
+    const st = path[t];
+    if (st % 2 === 1) {
+      const ci = (st - 1) >> 1;
+      const sec = (fStart + t) * frameSec;
+      if (charStarts[ci] < 0) charStarts[ci] = sec;
+      charEnds[ci] = sec + frameSec * 1.4;
+    }
+  }
+
+  let prevEnd = line.startSec;
+  for (let ci = 0; ci < chars.length; ci++) {
+    let sSec = charStarts[ci] >= 0 ? charStarts[ci] : prevEnd;
+    if (ci > 0) sSec = Math.max(chars[ci - 1].startSec + 0.06, sSec);
+    let eSec = charEnds[ci] >= 0 ? Math.max(sSec + 0.1, charEnds[ci]) : sSec + 0.22;
+    if (ci + 1 < chars.length && charStarts[ci + 1] > sSec + 0.08) {
+      eSec = Math.max(sSec + 0.08, Math.min(eSec, charStarts[ci + 1]));
+    }
+    chars[ci].startSec = Math.round(sSec * 1000) / 1000;
+    chars[ci].endSec = Math.round(eSec * 1000) / 1000;
+    prevEnd = chars[ci].endSec;
+  }
+
+  return {
+    ...line,
+    startSec: chars[0].startSec,
+    endSec: chars[chars.length - 1].endSec,
+    chars,
+  };
+}
+
 async function runWhisperXForcedAlignment(
   session: ort.InferenceSession,
   vocabMap: Map<string, number>,
@@ -1258,7 +1649,6 @@ async function runWhisperXForcedAlignment(
     const slicePcm = new Float32Array(sliceLen);
     slicePcm.set(pcm.subarray(s0, s0 + sliceLen));
 
-    // Normalization: (x - mean) / (std + 1e-7)
     let sum = 0;
     for (let i = 0; i < sliceLen; i++) sum += slicePcm[i];
     const mean = sum / sliceLen;
@@ -1271,82 +1661,86 @@ async function runWhisperXForcedAlignment(
     const std = Math.sqrt(sumSq / sliceLen) + 1e-7;
     for (let i = 0; i < sliceLen; i++) slicePcm[i] /= std;
 
+    const inputTensor = new ort.Tensor('float32', slicePcm, [1, sliceLen]);
     try {
-      const out = await session.run({
-        [inputName]: new ort.Tensor('float32', slicePcm, [1, sliceLen]),
-      });
+      const out = await session.run({ [inputName]: inputTensor });
       const firstOut = out[session.outputNames[0]] || Object.values(out)[0];
-      const dims = firstOut.dims; // [1, T, vocabSize]
-      const T = dims[1];
-      const vocabSize = dims[2] || 3503;
-      const rawLogits = firstOut.data as Float32Array;
+      try {
+        const dims = firstOut.dims; // [1, T, vocabSize]
+        const T = dims[1];
+        const vocabSize = dims[2] || 3503;
+        const rawLogits = firstOut.data as Float32Array;
 
-      // Log-softmax across vocabulary for each frame
-      const logProbs = new Float32Array(T * vocabSize);
-      for (let t = 0; t < T; t++) {
-        const base = t * vocabSize;
-        let maxV = -1e9;
-        for (let v = 0; v < vocabSize; v++) {
-          if (rawLogits[base + v] > maxV) maxV = rawLogits[base + v];
+        // Zero-allocation 1D logSumExp per frame instead of allocating T * vocabSize buffer
+        const logSums = new Float32Array(T);
+        for (let t = 0; t < T; t++) {
+          const base = t * vocabSize;
+          let maxV = -1e9;
+          for (let v = 0; v < vocabSize; v++) {
+            const val = rawLogits[base + v];
+            if (val > maxV) maxV = val;
+          }
+          let sumExp = 0;
+          for (let v = 0; v < vocabSize; v++) {
+            sumExp += Math.exp(rawLogits[base + v] - maxV);
+          }
+          logSums[t] = Math.log(sumExp + 1e-12) + maxV;
         }
-        let sumExp = 0;
-        for (let v = 0; v < vocabSize; v++) {
-          sumExp += Math.exp(rawLogits[base + v] - maxV);
+
+        const localLine: LyricLine = {
+          ...line,
+          startSec: line.startSec - t0,
+          endSec: line.endSec - t0,
+          chars: line.chars.map((c) => ({
+            ...c,
+            startSec: c.startSec - t0,
+            endSec: c.endSec - t0,
+          })),
+        };
+
+        const localAligned = alignLineWithRawLogitsViterbi(
+          localLine,
+          rawLogits,
+          logSums,
+          vocabSize,
+          T,
+          frameSec,
+          vocabMap,
+          t1 - t0
+        );
+
+        let resLine: LyricLine = {
+          ...localAligned,
+          startSec: Math.round((localAligned.startSec + t0) * 1000) / 1000,
+          endSec: Math.round((localAligned.endSec + t0) * 1000) / 1000,
+          chars: localAligned.chars.map((c) => ({
+            ...c,
+            startSec: Math.round((c.startSec + t0) * 1000) / 1000,
+            endSec: Math.round((c.endSec + t0) * 1000) / 1000,
+          })),
+        };
+
+        if (aligned.length > 0 && resLine.chars.length > 0) {
+          const prevEnd = aligned[aligned.length - 1].endSec;
+          if (resLine.chars[0].startSec < prevEnd) {
+            const adjStart = Math.round((prevEnd + 0.03) * 1000) / 1000;
+            resLine = {
+              ...resLine,
+              startSec: adjStart,
+              chars: resLine.chars.map((c, idx) =>
+                idx === 0 ? { ...c, startSec: adjStart } : c
+              ),
+            };
+          }
         }
-        const logSum = Math.log(sumExp + 1e-12) + maxV;
-        for (let v = 0; v < vocabSize; v++) {
-          logProbs[base + v] = rawLogits[base + v] - logSum;
-        }
+        aligned.push(resLine);
+      } finally {
+        firstOut.dispose();
       }
-
-      const localLine: LyricLine = {
-        ...line,
-        startSec: line.startSec - t0,
-        endSec: line.endSec - t0,
-        chars: line.chars.map((c) => ({
-          ...c,
-          startSec: c.startSec - t0,
-          endSec: c.endSec - t0,
-        })),
-      };
-
-      const localAligned = alignLineWithCtcViterbi(
-        localLine,
-        logProbs,
-        vocabSize,
-        T,
-        frameSec,
-        vocabMap,
-        t1 - t0
-      );
-
-      let resLine: LyricLine = {
-        ...localAligned,
-        startSec: Math.round((localAligned.startSec + t0) * 1000) / 1000,
-        endSec: Math.round((localAligned.endSec + t0) * 1000) / 1000,
-        chars: localAligned.chars.map((c) => ({
-          ...c,
-          startSec: Math.round((c.startSec + t0) * 1000) / 1000,
-          endSec: Math.round((c.endSec + t0) * 1000) / 1000,
-        })),
-      };
-
-      if (aligned.length > 0 && resLine.chars.length > 0) {
-        const prevEnd = aligned[aligned.length - 1].endSec;
-        if (resLine.chars[0].startSec < prevEnd) {
-          const adjStart = Math.round((prevEnd + 0.03) * 1000) / 1000;
-          resLine = {
-            ...resLine,
-            startSec: adjStart,
-            chars: resLine.chars.map((c, idx) =>
-              idx === 0 ? { ...c, startSec: adjStart } : c
-            ),
-          };
-        }
-      }
-      aligned.push(resLine);
     } catch {
       aligned.push(line);
+    } finally {
+      inputTensor.dispose();
     }
 
     if (li % 2 === 0 || li === total - 1) {
@@ -1410,282 +1804,369 @@ function extractMelSpectrogram(
   return { features, numFrames };
 }
 
-async function runQwen3LiveAlignment(
-  session: ort.InferenceSession,
-  pcmWindow: Float32Array,
-  sampleRate: number,
-  expectedTimeSec: number,
-  searchWindowSec: number,
-  lines: LyricLine[]
-): Promise<{
-  matchedTimeSec: number;
-  confidence: number;
-  positionVariance: number;
-  activeLineIndex: number;
-  activeCharIndex: number;
-  vadActive: boolean;
-  rmsDb: number;
-}> {
-  const recentSamples = Math.min(pcmWindow.length, Math.round(sampleRate * 0.22));
-  let sumSq = 0;
-  for (let i = pcmWindow.length - recentSamples; i < pcmWindow.length; i++) {
-    const v = pcmWindow[i];
-    sumSq += v * v;
-  }
-  const rms = Math.sqrt(sumSq / Math.max(1, recentSamples));
-  const rmsDb = Math.max(-90, 20 * Math.log10(Math.max(rms, 1e-5)));
-  const vadActive = rmsDb > -48;
+let qwen3LivePassInFlight = false;
+let lastQwen3NeuralBiasSec = 0;
+let lastQwen3NeuralConfidence = 0;
+let lastQwen3NeuralUpdatedAtMs = 0;
 
+function resolveLineCharAtTime(
+  lines: LyricLine[],
+  timeSec: number
+): { activeLineIndex: number; activeCharIndex: number } {
+  if (!lines || lines.length === 0) {
+    return { activeLineIndex: -1, activeCharIndex: -1 };
+  }
+  const t = Math.max(0, timeSec);
   let bestLine = 0;
-  let bestChar = -1;
   for (let li = 0; li < lines.length; li++) {
-    if (lines[li].startSec <= expectedTimeSec) bestLine = li;
+    if (lines[li].startSec <= t) {
+      bestLine = li;
+    } else {
+      break;
+    }
   }
-  const line = lines[bestLine];
-  const chars = line?.chars || [];
+  const chars = lines[bestLine]?.chars || [];
+  let bestChar = -1;
   for (let ci = 0; ci < chars.length; ci++) {
-    if (chars[ci].startSec <= expectedTimeSec) bestChar = ci;
-  }
-
-  if (!vadActive || chars.length === 0) {
-    return {
-      matchedTimeSec: expectedTimeSec,
-      confidence: vadActive ? 0.65 : 0.35,
-      positionVariance: 0.12,
-      activeLineIndex: bestLine,
-      activeCharIndex: bestChar,
-      vadActive,
-      rmsDb,
-    };
-  }
-
-  const { features, numFrames } = extractMelSpectrogram(pcmWindow, 128);
-  const hopSec = 0.01;
-  const winDurationSec = pcmWindow.length / Math.max(8000, sampleRate);
-  const winStartSec = Math.max(0, expectedTimeSec - winDurationSec * 0.6);
-
-  let peakFrame = Math.floor(numFrames * 0.5);
-  let maxEnergy = 1e-6;
-  for (let f = 0; f < numFrames; f++) {
-    let fE = 0;
-    const base = f * 128;
-    for (let m = 0; m < 128; m++) {
-      fE += features[base + m];
-    }
-    if (fE > maxEnergy) {
-      maxEnergy = fE;
-      peakFrame = f;
+    if (chars[ci].startSec <= t) {
+      bestChar = ci;
+    } else {
+      break;
     }
   }
-
-  const detectedSec = winStartSec + peakFrame * hopSec;
-  const clampedSec = Math.max(
-    expectedTimeSec - searchWindowSec,
-    Math.min(expectedTimeSec + searchWindowSec, detectedSec)
-  );
-
-  return {
-    matchedTimeSec: clampedSec,
-    confidence: 0.88,
-    positionVariance: 0.05,
-    activeLineIndex: bestLine,
-    activeCharIndex: bestChar,
-    vadActive: true,
-    rmsDb,
-  };
+  return { activeLineIndex: bestLine, activeCharIndex: bestChar };
 }
 
-// ---------- Combined Offline Alignment (WhisperX -> WeNet CTC -> Silero VAD -> Builtin) ----------
+function buildTextIdsForQwen3(
+  lines: LyricLine[],
+  expectedTimeSec: number,
+  searchWindowSec: number,
+  vocabMap: Map<string, number> | null
+): BigInt64Array {
+  const tokens: number[] = [];
+  if (vocabMap && vocabMap.size > 0) {
+    const qStart = Math.max(0, expectedTimeSec - searchWindowSec - 1.0);
+    const qEnd = expectedTimeSec + searchWindowSec + 1.0;
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      if (line.endSec < qStart || line.startSec > qEnd) continue;
+      for (let ci = 0; ci < line.chars.length; ci++) {
+        const ch = (line.chars[ci].pronunciation || line.chars[ci].text || '').trim();
+        for (const sym of ch) {
+          const tid = vocabMap.get(sym);
+          if (typeof tid === 'number') tokens.push(tid);
+        }
+      }
+    }
+  }
+  if (tokens.length === 0) {
+    tokens.push(151705, 151705);
+  }
+  const maxLen = Math.min(64, tokens.length);
+  const arr = new BigInt64Array(maxLen);
+  for (let i = 0; i < maxLen; i++) arr[i] = BigInt(tokens[i]);
+  return arr;
+}
+
+function maybeTriggerQwen3NeuralPass(
+  session: ort.InferenceSession,
+  pcmWindow: Float32Array,
+  expectedTimeSec: number,
+  searchWindowSec: number,
+  lines: LyricLine[],
+  tailEnergyRatio: number
+): void {
+  if (qwen3LivePassInFlight) return;
+  const now = performance.now();
+  if (now - lastQwen3NeuralUpdatedAtMs < 140) return;
+  qwen3LivePassInFlight = true;
+
+  void (async () => {
+    const inputs: Record<string, ort.Tensor> = {};
+    try {
+      const inputNames = session.inputNames;
+      if (inputNames.includes('samples') && inputNames.includes('text_ids')) {
+        const tailLen = Math.min(pcmWindow.length, 16000 * 2);
+        const audioSlice = pcmWindow.slice(pcmWindow.length - tailLen);
+        inputs.samples = new ort.Tensor('float32', audioSlice, [tailLen]);
+        const ids = buildTextIdsForQwen3(lines, expectedTimeSec, searchWindowSec, qwen3VocabMap);
+        inputs.text_ids = new ort.Tensor('int64', ids, [ids.length]);
+      } else if (inputNames.length > 0) {
+        const { features, numFrames } = extractMelSpectrogram(pcmWindow, 80);
+        const frames = Math.min(128, Math.max(16, numFrames));
+        const padded = new Float32Array(80 * frames);
+        const copyFrames = Math.min(frames, numFrames);
+        for (let f = 0; f < copyFrames; f++) {
+          for (let m = 0; m < 80; m++) {
+            padded[m * frames + f] = features[f * 80 + m] ?? 0;
+          }
+        }
+        inputs[inputNames[0]] = new ort.Tensor('float32', padded, [1, 80, frames]);
+        if (inputNames.length > 1) {
+          const ids = buildTextIdsForQwen3(lines, expectedTimeSec, searchWindowSec, qwen3VocabMap);
+          inputs[inputNames[1]] = new ort.Tensor('int64', ids, [1, ids.length]);
+        }
+      }
+
+      if (Object.keys(inputs).length === 0) return;
+      const outputs = await session.run(inputs);
+      try {
+        const firstOut = outputs[session.outputNames[0]] || Object.values(outputs)[0];
+        const data = firstOut?.data;
+        if (data && data.length > 0) {
+          // Extract activation peak center relative to window tail
+          let weightedIdx = 0;
+          let weightSum = 0;
+          const len = Math.min(data.length, 512);
+          for (let i = 0; i < len; i++) {
+            const val = Number(data[i]);
+            if (Number.isFinite(val)) {
+              const prob = 1 / (1 + Math.exp(-Math.max(-10, Math.min(10, val))));
+              weightedIdx += i * prob;
+              weightSum += prob;
+            }
+          }
+          if (weightSum > 0.01) {
+            const normalizedPos = weightedIdx / (weightSum * Math.max(1, len - 1));
+            // Center 0.5 -> neutral; higher -> active edge near tail -> positive bias
+            const rawBias = (normalizedPos - 0.55) * 0.45 * tailEnergyRatio;
+            lastQwen3NeuralBiasSec = Math.max(-0.35, Math.min(0.35, rawBias));
+            lastQwen3NeuralConfidence = Math.min(0.95, 0.7 + weightSum / (len * 2));
+            lastQwen3NeuralUpdatedAtMs = performance.now();
+          }
+        }
+      } finally {
+        for (const tensor of Object.values(outputs)) {
+          try {
+            tensor.dispose();
+          } catch {
+            // Ignore dispose failure
+          }
+        }
+      }
+    } catch {
+      // Shape mismatch or runtime guard: fall back seamlessly to acoustic correlation
+    } finally {
+      for (const tensor of Object.values(inputs)) {
+        try {
+          tensor.dispose();
+        } catch {
+          // Ignore dispose failure
+        }
+      }
+      qwen3LivePassInFlight = false;
+    }
+  })();
+}
+
+// ---------- Offline Forced Alignment Pipeline ----------
 
 async function runOfflineAlignmentPipeline(
   pcm: Float32Array,
   sampleRate: number,
   lines: LyricLine[],
   durationSec: number,
-  onProgress: (pct: number, msg?: string) => void
-): Promise<{ lines: LyricLine[]; engine: AlignmentEngineKind; usedModelName: string }> {
-  // 1. If WhisperX + Wav2Vec2 Chinese model is loaded, run true WhisperX CTC trellis forced alignment
-  if (whisperxSession) {
-    onProgress(10, 'WhisperX 声学特征提取...');
+  onProgress: (progress: number, message: string) => void
+): Promise<{
+  lines: LyricLine[];
+  engine: AlignmentEngineKind;
+  usedModelName: string;
+}> {
+  if (!lines || lines.length === 0) {
+    onProgress(100, '无歌词行需要对齐');
+    return {
+      lines: [],
+      engine: activeEngine,
+      usedModelName: loadedModelName,
+    };
+  }
+
+  onProgress(8, '提取人声声学与起音特征...');
+
+  if (whisperxSession && whisperxVocabMap) {
     const aligned = await runWhisperXForcedAlignment(
       whisperxSession,
-      whisperxVocabMap || createDefaultChineseVocabMap(),
+      whisperxVocabMap,
       pcm,
       sampleRate,
       lines,
       durationSec,
-      onProgress
+      (pct, msg) => onProgress(pct, msg || 'WhisperX 强制对齐中...')
     );
-    onProgress(100, 'WhisperX 原唱打轴完成');
+    onProgress(100, '对齐完成');
     return {
       lines: aligned,
       engine: 'whisperx_wav2vec2',
-      usedModelName: loadedModelName || 'WhisperX + 中文 Wav2Vec2 对齐',
+      usedModelName: loadedModelName,
     };
   }
 
-  // 2. If WeNet CTC Chinese model is loaded, run true CTC Viterbi forced alignment on the vocal stem
   if (wenetEncoderSession && wenetCtcSession && wenetTokenMap) {
-    onProgress(12, '提取原唱 80 维声学特征...');
-    const { frameSec, vocabSize, logProbs, totalFrames } = await runWenetCtcPosteriorExtraction(
+    const ctc = await runWenetCtcPosteriorExtraction(
       wenetEncoderSession,
       wenetCtcSession,
       pcm,
-      (frac) => onProgress(15 + Math.round(frac * 65), 'WeNet CTC 原唱逐字推理中...')
+      (frac) => onProgress(12 + Math.round(frac * 58), 'WeNet CTC 解码帧后验...')
     );
-
-    if (totalFrames > 8) {
-      onProgress(84, '正在执行 CTC 逐字维特比强制对齐...');
-      const aligned: LyricLine[] = [];
-      for (let li = 0; li < lines.length; li++) {
-        let resLine = alignLineWithCtcViterbi(
-          lines[li],
-          logProbs,
-          vocabSize,
-          totalFrames,
-          frameSec,
-          wenetTokenMap,
+    if (ctc.totalFrames >= 4) {
+      const aligned = lines.map((line, idx) => {
+        if (idx % 3 === 0 || idx === lines.length - 1) {
+          onProgress(
+            70 + Math.round(((idx + 1) / lines.length) * 28),
+            `WeNet Viterbi 对齐 ${idx + 1}/${lines.length}`
+          );
+        }
+        return alignLineWithCtcViterbi(
+          line,
+          ctc.logProbs,
+          ctc.vocabSize,
+          ctc.totalFrames,
+          ctc.frameSec,
+          wenetTokenMap!,
           durationSec
         );
-        if (aligned.length > 0 && resLine.chars.length > 0) {
-          const prevEnd = aligned[aligned.length - 1].endSec;
-          if (resLine.chars[0].startSec < prevEnd) {
-            resLine = {
-              ...resLine,
-              startSec: Math.round((prevEnd + 0.03) * 1000) / 1000,
-              chars: resLine.chars.map((c, idx) =>
-                idx === 0 ? { ...c, startSec: Math.round((prevEnd + 0.03) * 1000) / 1000 } : c
-              ),
-            };
-          }
-        }
-        aligned.push(resLine);
-      }
-      onProgress(100, 'WeNet CTC 原唱对齐完成');
-      return { lines: aligned, engine: 'wenet_ctc', usedModelName: loadedModelName };
+      });
+      onProgress(100, '对齐完成');
+      return {
+        lines: aligned,
+        engine: 'wenet_ctc',
+        usedModelName: loadedModelName,
+      };
     }
   }
 
-  // 2. If Silero VAD v5 neural session is loaded, combine Silero vocal probability + onset energy
-  const { hopSec, energy, onset } = computeAcousticFeatures(pcm, sampleRate);
-  let vadProbs: Float32Array | null = null;
-  let vadHopSec = 0.032;
-
+  // Neural VAD / Acoustic Onset DP Alignment
+  const acoustic = computeAcousticFeatures(pcm, sampleRate);
+  let vadCurve: { hopSec: number; probs: Float32Array } | null = null;
   if (sileroSession) {
-    onProgress(15, '运行 Silero VAD 人声边界识别...');
-    const vadRes = await computeSileroVadCurve(sileroSession, pcm, (frac) => {
-      onProgress(15 + Math.round(frac * 45), '识别原唱人声起止边界...');
-    });
-    vadProbs = vadRes.probs;
-    vadHopSec = vadRes.hopSec;
+    try {
+      vadCurve = await computeSileroVadCurve(sileroSession, pcm, (frac) => {
+        onProgress(15 + Math.round(frac * 45), 'Silero VAD 人声边界识别中...');
+      });
+    } catch {
+      vadCurve = null;
+    }
   }
 
-  onProgress(65, '对齐字轴起止时间...');
-  const totalFrames = energy.length;
-  const alignedLines: LyricLine[] = [];
+  const aligned: LyricLine[] = [];
+  const totalLines = lines.length;
+  let prevLineEnd = 0;
 
-  for (let li = 0; li < lines.length; li++) {
+  for (let li = 0; li < totalLines; li++) {
     const line = lines[li];
     const chars = line.chars.map((c) => ({ ...c }));
     if (chars.length === 0) {
-      alignedLines.push({ ...line, chars });
+      aligned.push(line);
       continue;
     }
 
-    const searchPad = 0.65;
-    const winStartSec = Math.max(0, line.startSec - searchPad);
-    const winEndSec = Math.min(durationSec, Math.max(line.endSec + searchPad, winStartSec + 0.9));
+    const searchStart = Math.max(prevLineEnd, line.startSec - 0.38);
+    const searchEnd = Math.min(durationSec, Math.max(line.endSec + 0.38, searchStart + 0.6));
+    const f0 = Math.max(0, Math.floor(searchStart / acoustic.hopSec));
+    const f1 = Math.min(acoustic.energy.length - 1, Math.ceil(searchEnd / acoustic.hopSec));
 
-    const fStart = Math.max(0, Math.floor(winStartSec / hopSec));
-    const fEnd = Math.min(totalFrames - 1, Math.ceil(winEndSec / hopSec));
+    let activeStart = line.startSec;
+    let activeEnd = line.endSec;
 
-    const isVoiceActive = (f: number): boolean => {
-      if (vadProbs) {
-        const vf = Math.min(vadProbs.length - 1, Math.max(0, Math.floor((f * hopSec) / vadHopSec)));
-        return vadProbs[vf] >= 0.42 || energy[f] >= 0.24;
+    if (f1 > f0 + 2) {
+      let bestStartF = f0;
+      let bestEndF = f1;
+      for (let f = f0; f <= f1; f++) {
+        const vadScore = vadCurve
+          ? vadCurve.probs[
+              Math.min(
+                vadCurve.probs.length - 1,
+                Math.floor((f * acoustic.hopSec) / vadCurve.hopSec)
+              )
+            ] ?? 0.5
+          : 0.5;
+        if (acoustic.energy[f] * 0.65 + acoustic.onset[f] * 0.35 > 0.16 && vadScore >= 0.3) {
+          bestStartF = f;
+          break;
+        }
       }
-      return energy[f] >= 0.14;
-    };
-
-    let activeStartF = fStart;
-    let activeEndF = fEnd;
-    while (activeStartF < activeEndF && !isVoiceActive(activeStartF)) activeStartF += 1;
-    while (activeEndF > activeStartF && !isVoiceActive(activeEndF)) activeEndF -= 1;
-
-    if (activeEndF - activeStartF < Math.max(4, chars.length)) {
-      alignedLines.push({ ...line, chars });
-      continue;
+      for (let f = f1; f >= bestStartF + 1; f--) {
+        const vadScore = vadCurve
+          ? vadCurve.probs[
+              Math.min(
+                vadCurve.probs.length - 1,
+                Math.floor((f * acoustic.hopSec) / vadCurve.hopSec)
+              )
+            ] ?? 0.5
+          : 0.5;
+        if (acoustic.energy[f] > 0.14 && vadScore >= 0.28) {
+          bestEndF = f;
+          break;
+        }
+      }
+      activeStart = Math.max(prevLineEnd, bestStartF * acoustic.hopSec);
+      activeEnd = Math.max(activeStart + Math.max(0.25, chars.length * 0.1), bestEndF * acoustic.hopSec);
     }
 
-    const snappedLineStart = Math.max(0, Math.round(activeStartF * hopSec * 1000) / 1000);
-    const snappedLineEnd = Math.max(
-      snappedLineStart + Math.max(0.3, chars.length * 0.1),
-      Math.round(activeEndF * hopSec * 1000) / 1000
-    );
+    const span = Math.max(0.25, activeEnd - activeStart);
+    const baseStep = span / chars.length;
+    let cursor = activeStart;
 
-    const cumMass = new Float32Array(activeEndF - activeStartF + 1);
-    for (let f = activeStartF; f <= activeEndF; f++) {
-      let vadBoost = 1.0;
-      if (vadProbs) {
-        const vf = Math.min(vadProbs.length - 1, Math.max(0, Math.floor((f * hopSec) / vadHopSec)));
-        vadBoost = 0.35 + vadProbs[vf] * 0.85;
-      }
-      const weight = (0.3 + energy[f] * 0.4 + onset[f] * 0.85) * vadBoost;
-      const idx = f - activeStartF;
-      cumMass[idx] = (idx > 0 ? cumMass[idx - 1] : 0) + weight;
-    }
-    const totalMass = cumMass[cumMass.length - 1] || 1;
-
-    let prevSec = snappedLineStart;
     for (let ci = 0; ci < chars.length; ci++) {
-      let sSec = prevSec;
-      if (ci > 0) {
-        const targetMass = (ci / chars.length) * totalMass;
-        let matchIdx = 0;
-        while (matchIdx < cumMass.length - 1 && cumMass[matchIdx] < targetMass) matchIdx++;
-        sSec = Math.max(prevSec + 0.06, (activeStartF + matchIdx) * hopSec);
+      let cStart = cursor;
+      // Snap character onset slightly toward nearby acoustic onset peak within ±0.12s
+      const centerF = Math.round(cStart / acoustic.hopSec);
+      const rad = Math.round(0.12 / acoustic.hopSec);
+      let peakF = centerF;
+      let peakVal = -1;
+      for (
+        let f = Math.max(f0, centerF - rad);
+        f <= Math.min(f1, centerF + rad);
+        f++
+      ) {
+        const score = acoustic.onset[f] * 0.7 + acoustic.energy[f] * 0.3;
+        if (score > peakVal) {
+          peakVal = score;
+          peakF = f;
+        }
       }
-      const endMass = ((ci + 1) / chars.length) * totalMass;
-      let endIdx = 0;
-      while (endIdx < cumMass.length - 1 && cumMass[endIdx] < endMass) endIdx++;
-      const eSec =
+      if (peakVal > 0.25) {
+        const candidateStart = peakF * acoustic.hopSec;
+        if (candidateStart >= cursor - 0.08 && candidateStart <= activeEnd - (chars.length - ci) * 0.06) {
+          cStart = Math.max(ci > 0 ? chars[ci - 1].startSec + 0.06 : prevLineEnd, candidateStart);
+        }
+      }
+      const nextFloor = cStart + 0.07;
+      const cEnd =
         ci === chars.length - 1
-          ? snappedLineEnd
-          : Math.max(sSec + 0.08, (activeStartF + endIdx) * hopSec);
-
-      chars[ci].startSec = Math.round(sSec * 1000) / 1000;
-      chars[ci].endSec = Math.round(Math.min(snappedLineEnd, eSec) * 1000) / 1000;
-      prevSec = chars[ci].startSec;
+          ? Math.max(nextFloor, activeEnd)
+          : Math.max(nextFloor, cStart + baseStep);
+      chars[ci].startSec = Math.round(cStart * 1000) / 1000;
+      chars[ci].endSec = Math.round(cEnd * 1000) / 1000;
+      cursor = cEnd;
     }
 
-    if (alignedLines.length > 0) {
-      const prevLine = alignedLines[alignedLines.length - 1];
-      if (chars[0].startSec < prevLine.endSec) {
-        const clamped = Math.round((prevLine.endSec + 0.04) * 1000) / 1000;
-        if (clamped < snappedLineEnd - 0.15) chars[0].startSec = clamped;
-      }
-    }
-
-    alignedLines.push({
+    const resLine: LyricLine = {
       ...line,
       startSec: chars[0].startSec,
       endSec: chars[chars.length - 1].endSec,
       chars,
-    });
-    if (li % 4 === 0) {
-      onProgress(65 + Math.round(((li + 1) / lines.length) * 32));
+    };
+    prevLineEnd = resLine.endSec;
+    aligned.push(resLine);
+
+    if (li % 3 === 0 || li === totalLines - 1) {
+      onProgress(
+        60 + Math.round(((li + 1) / totalLines) * 38),
+        `音频包络打轴进度 ${li + 1}/${totalLines}`
+      );
     }
   }
 
-  onProgress(100, sileroSession ? 'Silero VAD 人声对齐完成' : '内置包络对齐完成');
+  onProgress(100, '对齐完成');
   return {
-    lines: alignedLines,
-    engine: sileroSession ? 'silero_vad' : 'builtin',
+    lines: aligned,
+    engine: activeEngine,
     usedModelName: loadedModelName,
   };
 }
 
-// ---------- Live Microphone Tracking (Neural Silero VAD + Envelope Correlation) ----------
+// ---------- Live Microphone Tracking (Neural VAD / Qwen3 + Acoustic Syllable Correlation) ----------
 
 async function alignLiveAcousticWindow(
   pcmWindow: Float32Array,
@@ -1702,18 +2183,7 @@ async function alignLiveAcousticWindow(
   vadActive: boolean;
   rmsDb: number;
 }> {
-  if (qwen3Session) {
-    return runQwen3LiveAlignment(
-      qwen3Session,
-      pcmWindow,
-      sampleRate,
-      expectedTimeSec,
-      searchWindowSec,
-      lines
-    );
-  }
-
-  const recentSamples = Math.min(pcmWindow.length, Math.round(sampleRate * 0.22));
+  const recentSamples = Math.min(pcmWindow.length, Math.round(sampleRate * 0.24));
   let sumSq = 0;
   for (let i = pcmWindow.length - recentSamples; i < pcmWindow.length; i++) {
     const v = pcmWindow[i];
@@ -1733,30 +2203,63 @@ async function alignLiveAcousticWindow(
   }
 
   const vadActive = sileroSession
-    ? neuralVadProb >= 0.42 && rmsDb > -50
-    : rmsDb > -44;
+    ? neuralVadProb >= 0.4 && rmsDb > -52
+    : qwen3Session
+      ? rmsDb > -48
+      : rmsDb > -44;
 
-  const winDurationSec = pcmWindow.length / Math.max(8000, sampleRate);
-  const queryStart = Math.max(0, expectedTimeSec - searchWindowSec);
-  const queryEnd = expectedTimeSec + searchWindowSec;
   const { onset, energy } = computeAcousticFeatures(pcmWindow, sampleRate);
+  const frameCount = energy.length;
 
-  const N = 24;
-  const liveProfile = new Float32Array(N);
-  const featHop = Math.max(1, Math.floor(energy.length / N));
-  for (let i = 0; i < N; i++) {
-    let acc = 0;
-    const start = i * featHop;
-    const end = Math.min(energy.length, start + featHop);
-    for (let j = start; j < end; j++) acc += energy[j] * 0.6 + onset[j] * 0.4;
-    liveProfile[i] = acc / Math.max(1, end - start);
+  // Measure trailing ~340ms energy vs onset ratio to detect sustained vowel holds (拖音)
+  const tailFrames = Math.max(4, Math.floor(frameCount * 0.14));
+  let tailEnergy = 0;
+  let tailOnset = 0;
+  for (let f = Math.max(0, frameCount - tailFrames); f < frameCount; f++) {
+    tailEnergy += energy[f];
+    tailOnset += onset[f];
+  }
+  const avgTailEnergy = tailEnergy / tailFrames;
+  const avgTailOnset = tailOnset / tailFrames;
+  const isSustainedHold = vadActive && avgTailEnergy > 0.34 && avgTailOnset < 0.14;
+
+  if (qwen3Session && vadActive) {
+    maybeTriggerQwen3NeuralPass(
+      qwen3Session,
+      pcmWindow,
+      expectedTimeSec,
+      searchWindowSec,
+      lines,
+      Math.min(1.2, avgTailEnergy * 1.4)
+    );
   }
 
-  const relevantChars: Array<{ lineIdx: number; charIdx: number; startSec: number; endSec: number }> =
-    [];
+  const winDurationSec = pcmWindow.length / Math.max(8000, sampleRate);
+  const queryStart = Math.max(0, expectedTimeSec - searchWindowSec - winDurationSec);
+  const queryEnd = expectedTimeSec + searchWindowSec + 0.5;
+
+  const N = 28;
+  const liveEnergyProfile = new Float32Array(N);
+  const liveOnsetProfile = new Float32Array(N);
+  const featHop = Math.max(1, Math.floor(frameCount / N));
+  for (let i = 0; i < N; i++) {
+    let eAcc = 0;
+    let oAcc = 0;
+    const start = i * featHop;
+    const end = Math.min(frameCount, start + featHop);
+    for (let j = start; j < end; j++) {
+      eAcc += energy[j];
+      oAcc += onset[j];
+    }
+    const denom = Math.max(1, end - start);
+    liveEnergyProfile[i] = eAcc / denom;
+    liveOnsetProfile[i] = oAcc / denom;
+  }
+
+  const relevantChars: Array<{ lineIdx: number; charIdx: number; startSec: number; endSec: number }> = [];
   for (let li = 0; li < lines.length; li++) {
     const line = lines[li];
-    if (line.endSec < queryStart - 1 || line.startSec > queryEnd + 1) continue;
+    if (line.endSec < queryStart || line.startSec > queryEnd) continue;
     for (let ci = 0; ci < line.chars.length; ci++) {
       relevantChars.push({
         lineIdx: li,
@@ -1768,58 +2271,71 @@ async function alignLiveAcousticWindow(
   }
 
   if (relevantChars.length === 0 || !vadActive) {
-    let bestLine = 0;
-    let bestChar = -1;
-    for (let li = 0; li < lines.length; li++) {
-      if (lines[li].startSec <= expectedTimeSec) bestLine = li;
-    }
-    const chars = lines[bestLine]?.chars || [];
-    for (let ci = 0; ci < chars.length; ci++) {
-      if (chars[ci].startSec <= expectedTimeSec) bestChar = ci;
-    }
+    const fallbackPos = resolveLineCharAtTime(lines, expectedTimeSec);
     return {
-      matchedTimeSec: expectedTimeSec,
-      confidence: vadActive ? 0.58 : 0.3,
-      positionVariance: 0.18,
-      activeLineIndex: bestLine,
-      activeCharIndex: bestChar,
+      matchedTimeSec: Math.round(expectedTimeSec * 1000) / 1000,
+      confidence: vadActive ? 0.54 : 0.25,
+      positionVariance: 0.22,
+      activeLineIndex: fallbackPos.activeLineIndex,
+      activeCharIndex: fallbackPos.activeCharIndex,
       vadActive,
-      rmsDb,
+      rmsDb: Math.round(rmsDb * 10) / 10,
     };
   }
 
-  const stepSec = 0.08;
+  const stepSec = 0.06;
   const candidates: Array<{ timeSec: number; score: number }> = [];
   for (
-    let candEnd = Math.max(0.2, expectedTimeSec - searchWindowSec);
+    let candEnd = Math.max(0.15, expectedTimeSec - searchWindowSec);
     candEnd <= expectedTimeSec + searchWindowSec;
     candEnd += stepSec
   ) {
     const candStart = Math.max(0, candEnd - winDurationSec);
-    let dot = 0;
-    let normA = 1e-6;
-    let normB = 1e-6;
+    let dotE = 0;
+    let normEA = 1e-6;
+    let normEB = 1e-6;
+    let dotO = 0;
+    let normOA = 1e-6;
+    let normOB = 1e-6;
 
     for (let b = 0; b < N; b++) {
       const t = candStart + ((b + 0.5) / N) * (candEnd - candStart);
-      let refActivity = 0.08;
+      let refEnergy = 0.06;
+      let refOnset = 0.04;
       for (let k = 0; k < relevantChars.length; k++) {
         const ch = relevantChars[k];
         if (t >= ch.startSec && t <= ch.endSec) {
-          const pos = (t - ch.startSec) / Math.max(0.05, ch.endSec - ch.startSec);
-          refActivity = pos < 0.35 ? 1.0 : 0.65;
+          const span = Math.max(0.05, ch.endSec - ch.startSec);
+          const pos = (t - ch.startSec) / span;
+          refEnergy = pos < 0.75 ? 0.92 : 0.68;
+          refOnset = pos < 0.28 ? 1.0 : 0.16;
           break;
         }
       }
-      const a = liveProfile[b];
-      dot += a * refActivity;
-      normA += a * a;
-      normB += refActivity * refActivity;
+      const ae = liveEnergyProfile[b];
+      const ao = liveOnsetProfile[b];
+      dotE += ae * refEnergy;
+      normEA += ae * ae;
+      normEB += refEnergy * refEnergy;
+
+      dotO += ao * refOnset;
+      normOA += ao * ao;
+      normOB += refOnset * refOnset;
     }
 
-    const cosine = dot / (Math.sqrt(normA) * Math.sqrt(normB));
-    const distPenalty = Math.abs(candEnd - expectedTimeSec) * 0.045;
-    candidates.push({ timeSec: candEnd, score: cosine - distPenalty });
+    const cosE = dotE / (Math.sqrt(normEA) * Math.sqrt(normEB));
+    const cosO = dotO / (Math.sqrt(normOA) * Math.sqrt(normOB));
+    const neuralBias =
+      qwen3Session && performance.now() - lastQwen3NeuralUpdatedAtMs < 600
+        ? lastQwen3NeuralBiasSec
+        : 0;
+    const holdBias = isSustainedHold ? -0.16 : 0;
+    const targetAnchor = expectedTimeSec + neuralBias + holdBias;
+    const distPenalty = Math.abs(candEnd - targetAnchor) * 0.042;
+    candidates.push({
+      timeSec: candEnd,
+      score: cosE * 0.58 + cosO * 0.42 - distPenalty,
+    });
   }
 
   candidates.sort((a, b) => b.score - a.score);
@@ -1834,29 +2350,32 @@ async function alignLiveAcousticWindow(
       3
   );
 
-  const vadBoost = sileroSession ? neuralVadProb * 0.18 : 0;
-  const dbBoost = Math.min(0.16, Math.max(0, (rmsDb + 44) / 140));
-  const confidence = Math.max(0.12, Math.min(0.98, top1.score * 0.8 + dbBoost + vadBoost));
+  const qwenFresh = Boolean(qwen3Session && performance.now() - lastQwen3NeuralUpdatedAtMs < 600);
+  const neuralBoost = qwenFresh
+    ? Math.max(0.05, (lastQwen3NeuralConfidence - 0.55) * 0.25)
+    : sileroSession
+      ? neuralVadProb * 0.16
+      : 0;
+  const dbBoost = Math.min(0.15, Math.max(0, (rmsDb + 46) / 140));
+  const confidence = Math.max(0.15, Math.min(0.98, top1.score * 0.8 + dbBoost + neuralBoost));
 
-  let activeLineIndex = 0;
-  let activeCharIndex = 0;
-  for (let i = 0; i < relevantChars.length; i++) {
-    if (relevantChars[i].startSec <= top1.timeSec) {
-      activeLineIndex = relevantChars[i].lineIdx;
-      activeCharIndex = relevantChars[i].charIdx;
-    }
+  let rawMatched = top1.timeSec;
+  if (isSustainedHold && rawMatched > expectedTimeSec - 0.05) {
+    rawMatched = expectedTimeSec - 0.18;
   }
 
-  const dampedMatched =
+  const clampedMatched =
     expectedTimeSec +
-    Math.max(-searchWindowSec, Math.min(searchWindowSec, top1.timeSec - expectedTimeSec));
+    Math.max(-searchWindowSec, Math.min(searchWindowSec, rawMatched - expectedTimeSec));
+  const matchedTimeSec = Math.max(0, Math.round(clampedMatched * 1000) / 1000);
+  const resolvedPos = resolveLineCharAtTime(lines, matchedTimeSec);
 
   return {
-    matchedTimeSec: Math.round(dampedMatched * 1000) / 1000,
+    matchedTimeSec,
     confidence: Math.round(confidence * 1000) / 1000,
     positionVariance: Math.round(variance * 1000) / 1000,
-    activeLineIndex,
-    activeCharIndex,
+    activeLineIndex: resolvedPos.activeLineIndex,
+    activeCharIndex: resolvedPos.activeCharIndex,
     vadActive,
     rmsDb: Math.round(rmsDb * 10) / 10,
   };
@@ -1868,6 +2387,13 @@ workerBridge.onmessage = async (ev: MessageEvent<AlignmentWorkerRequest>) => {
   const msg = ev.data;
 
   if (msg.type === 'check_cache') {
+    const status = await listCachedModelKeys();
+    emit({ type: 'cache_status', ...status });
+    return;
+  }
+
+  if (msg.type === 'clear_cache') {
+    await clearAllCachedModels();
     const status = await listCachedModelKeys();
     emit({ type: 'cache_status', ...status });
     return;
@@ -2227,8 +2753,9 @@ workerBridge.onmessage = async (ev: MessageEvent<AlignmentWorkerRequest>) => {
         return;
       }
 
-      // Custom single ONNX file from server or mirror URL
+      // Custom single ONNX file from server or mirror URL (routed by purpose + tensor names)
       const fileName = msg.modelFileName || 'custom-model.onnx';
+      const purpose: ModelPurpose = msg.purpose || 'general';
       const urls: string[] = [];
       if (originBase && msg.source === 'server') {
         urls.push(`${originBase}/api/models/${encodeURIComponent(fileName)}`);
@@ -2251,14 +2778,22 @@ workerBridge.onmessage = async (ev: MessageEvent<AlignmentWorkerRequest>) => {
         message: `编译 ${fileName}...`,
         engine: 'custom_onnx',
       });
-      const sess = await createSessionWithTimeout(buffer, fileName, 30000);
+      const sess = await createSessionWithTimeout(buffer, fileName, 45000);
       if (
-        sess.inputNames.includes('input') &&
-        sess.inputNames.includes('state') &&
-        sess.inputNames.includes('sr')
+        purpose === 'vad' ||
+        (sess.inputNames.includes('input') &&
+          sess.inputNames.includes('state') &&
+          sess.inputNames.includes('sr'))
       ) {
         sileroSession = sess;
         activeEngine = 'silero_vad';
+      } else if (purpose === 'offline_align' || sess.inputNames.includes('input_values')) {
+        whisperxSession = sess;
+        whisperxVocabMap = whisperxVocabMap || createDefaultChineseVocabMap();
+        activeEngine = 'whisperx_wav2vec2';
+      } else if (purpose === 'live_align') {
+        qwen3Session = sess;
+        activeEngine = 'qwen3_aligner';
       } else {
         customSession = sess;
         activeEngine = 'custom_onnx';
@@ -2270,6 +2805,7 @@ workerBridge.onmessage = async (ev: MessageEvent<AlignmentWorkerRequest>) => {
         presetId: 'custom',
         modelName: loadedModelName,
         cached: fromCache,
+        purpose,
       });
     } catch (err) {
       await releaseAllSessions();

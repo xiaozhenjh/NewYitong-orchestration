@@ -13,6 +13,11 @@ import {
 } from '../types/program';
 import { getMediaRecord, saveMediaBlob, setMediaServerBaseUrl } from './mediaStore';
 import { getOrCreateClientId, normalizeServerUrl, toWebSocketUrl } from './startupConfig';
+import {
+  BluetoothLinkState,
+  BluetoothPacket,
+  bluetoothTransport,
+} from './bluetoothTransport';
 import type { UpdateProgress } from './systemService';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
@@ -71,11 +76,19 @@ export async function testServerConnection(serverUrl: string): Promise<{
   rttMs: number;
   directorsCount: number;
   screensCount: number;
+  remotesCount: number;
   error?: string;
 }> {
   const base = normalizeServerUrl(serverUrl);
   if (!base) {
-    return { ok: false, rttMs: 0, directorsCount: 0, screensCount: 0, error: '请输入服务器地址' };
+    return {
+      ok: false,
+      rttMs: 0,
+      directorsCount: 0,
+      screensCount: 0,
+      remotesCount: 0,
+      error: '请输入服务器地址',
+    };
   }
   const start = performance.now();
   try {
@@ -89,6 +102,7 @@ export async function testServerConnection(serverUrl: string): Promise<{
         rttMs: 0,
         directorsCount: 0,
         screensCount: 0,
+        remotesCount: 0,
         error: `HTTP ${resp.status}`,
       };
     }
@@ -96,6 +110,7 @@ export async function testServerConnection(serverUrl: string): Promise<{
       ok?: boolean;
       directorsCount?: number;
       screensCount?: number;
+      remotesCount?: number;
     };
     const rttMs = Math.max(1, Math.round(performance.now() - start));
     return {
@@ -103,6 +118,7 @@ export async function testServerConnection(serverUrl: string): Promise<{
       rttMs,
       directorsCount: data?.directorsCount || 0,
       screensCount: data?.screensCount || 0,
+      remotesCount: data?.remotesCount || 0,
     };
   } catch (err) {
     return {
@@ -110,6 +126,7 @@ export async function testServerConnection(serverUrl: string): Promise<{
       rttMs: 0,
       directorsCount: 0,
       screensCount: 0,
+      remotesCount: 0,
       error: err instanceof Error ? err.message : '连接超时或不可达',
     };
   }
@@ -172,9 +189,120 @@ export class XinyitongSyncClient {
   private lyricTickListeners = new Set<(snapshot: LyricSyncSnapshot) => void>();
   private lyricCommandListeners = new Set<(command: LyricControlCommand) => void>();
   private lyricSongsListeners = new Set<(songs: LyricSong[]) => void>();
+  private btStateListeners = new Set<(state: BluetoothLinkState) => void>();
+  private seenBtMsgIds = new Set<string>();
+  private btSeq = 0;
+  private btPingTimer: number | null = null;
+  private latestProjectsSnapshot: Project[] = [];
+  private latestLyricsSnapshot: LyricSong[] = [];
+  private latestStandbySnapshot: StandbyConfig | null = null;
+  private latestLiveSnapshot: LiveControlState | null = null;
+  private p2pChangeListeners = new Set<() => void>();
+
+  constructor() {
+    bluetoothTransport.subscribeState((state) => {
+      for (const listener of this.btStateListeners) {
+        listener(state);
+      }
+      if (state.status === 'connected') {
+        this.sendBtPacket('bt:hello', {
+          clientId: this.clientId,
+          mode: this.mode,
+          label:
+            this.mode === 'screen'
+              ? '大屏幕端'
+              : this.mode === 'remote'
+                ? '遥控器'
+                : '导播台',
+        });
+        this.startBtPingLoop();
+      } else {
+        this.stopBtPingLoop();
+      }
+    });
+
+    bluetoothTransport.subscribePackets((packet) => {
+      this.handleBluetoothPacket(packet);
+    });
+  }
 
   setCallbacks(cb: SyncCallbacks): void {
     this.callbacks = cb;
+  }
+
+  subscribeBluetoothState(listener: (state: BluetoothLinkState) => void): () => void {
+    this.btStateListeners.add(listener);
+    listener(bluetoothTransport.getState());
+    return () => {
+      this.btStateListeners.delete(listener);
+    };
+  }
+
+  getBluetoothState(): BluetoothLinkState {
+    return bluetoothTransport.getState();
+  }
+
+  async connectBluetoothBle(): Promise<boolean> {
+    return bluetoothTransport.connectBle();
+  }
+
+  async connectBluetoothSpp(): Promise<boolean> {
+    return bluetoothTransport.connectSpp();
+  }
+
+  async disconnectBluetooth(): Promise<void> {
+    await bluetoothTransport.disconnect();
+  }
+
+  getP2pPeerStatus(peerId: string): 'connected' | 'connecting' | 'idle' {
+    if (!peerId || peerId === this.clientId) return 'connected';
+    const session = this.rtcSessions.get(peerId);
+    if (!session) return 'idle';
+    if (session.dc?.readyState === 'open') return 'connected';
+    if (
+      session.pc.connectionState === 'connecting' ||
+      session.pc.iceConnectionState === 'checking' ||
+      session.dc?.readyState === 'connecting'
+    ) {
+      return 'connecting';
+    }
+    return 'idle';
+  }
+
+  async connectP2pPeer(peerId: string): Promise<boolean> {
+    if (typeof RTCPeerConnection === 'undefined') return false;
+    if (!peerId || peerId === this.clientId) return false;
+    const existing = this.rtcSessions.get(peerId);
+    if (existing) {
+      try {
+        existing.dc?.close();
+        existing.pc.close();
+      } catch {
+        // Ignore
+      }
+      this.rtcSessions.delete(peerId);
+    }
+    await this.createOfferForPeer(peerId);
+    this.notifyP2pChange();
+    return true;
+  }
+
+  subscribeP2pChange(listener: () => void): () => void {
+    this.p2pChangeListeners.add(listener);
+    return () => {
+      this.p2pChangeListeners.delete(listener);
+    };
+  }
+
+  private notifyP2pChange(): void {
+    this.callbacks.onStatusChange?.(this.status, this.rttMs, this.isP2pReady());
+    for (const listener of this.p2pChangeListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore
+      }
+    }
   }
 
   subscribeUpdateProgress(listener: (progress: UpdateProgress) => void): () => void {
@@ -232,11 +360,16 @@ export class XinyitongSyncClient {
     return this.serverUrl;
   }
 
-  isP2pReady(): boolean {
+  getRtcPeerCount(): number {
+    let count = 0;
     for (const s of this.rtcSessions.values()) {
-      if (s.dc && s.dc.readyState === 'open') return true;
+      if (s.dc && s.dc.readyState === 'open') count += 1;
     }
-    return false;
+    return count;
+  }
+
+  isP2pReady(): boolean {
+    return this.getRtcPeerCount() > 0;
   }
 
   connect(serverUrl: string, mode: AppMode): void {
@@ -271,6 +404,18 @@ export class XinyitongSyncClient {
         type: 'hello',
         clientId: this.clientId,
         mode: this.mode,
+      });
+    }
+    if (bluetoothTransport.isConnected()) {
+      this.sendBtPacket('bt:hello', {
+        clientId: this.clientId,
+        mode: this.mode,
+        label:
+          this.mode === 'screen'
+            ? '大屏幕端'
+            : this.mode === 'remote'
+              ? '遥控器'
+              : '导播台',
       });
     }
   }
@@ -410,8 +555,14 @@ export class XinyitongSyncClient {
       const peers = Array.isArray(msg.peers) ? (msg.peers as PeerInfo[]) : [];
       const lyrics = Array.isArray(msg.lyrics) ? (msg.lyrics as LyricSong[]) : [];
       const lyricSync = (msg.lyricSync as LyricSyncSnapshot) || null;
+      const projects = Array.isArray(msg.projects) ? (msg.projects as Project[]) : [];
+      if (projects.length > 0) this.latestProjectsSnapshot = projects;
+      if (lyrics.length > 0) this.latestLyricsSnapshot = lyrics;
+      if (msg.standbyConfig) this.latestStandbySnapshot = msg.standbyConfig as StandbyConfig;
+      if (msg.liveState) this.latestLiveSnapshot = msg.liveState as LiveControlState;
+
       this.callbacks.onInitState?.({
-        projects: Array.isArray(msg.projects) ? (msg.projects as Project[]) : [],
+        projects,
         assets: Array.isArray(msg.assets) ? (msg.assets as MediaAsset[]) : [],
         inputs: Array.isArray(msg.inputs) ? (msg.inputs as InputSource[]) : [],
         lyrics,
@@ -428,6 +579,9 @@ export class XinyitongSyncClient {
         this.emitLyricTick(lyricSync);
       }
       this.reconcileRtcPeers(peers);
+      if (bluetoothTransport.isConnected()) {
+        this.sendBtStateSync();
+      }
       return;
     }
 
@@ -439,7 +593,12 @@ export class XinyitongSyncClient {
     }
 
     if (type === 'sync:projects' && Array.isArray(msg.projects)) {
-      this.callbacks.onProjectsSync?.(msg.projects as Project[]);
+      const projects = msg.projects as Project[];
+      this.latestProjectsSnapshot = projects;
+      this.callbacks.onProjectsSync?.(projects);
+      if (bluetoothTransport.isConnected()) {
+        this.sendBtStateSync();
+      }
       return;
     }
 
@@ -455,6 +614,7 @@ export class XinyitongSyncClient {
 
     if (type === 'sync:lyrics' && Array.isArray(msg.lyrics)) {
       const songs = msg.lyrics as LyricSong[];
+      this.latestLyricsSnapshot = songs;
       this.callbacks.onLyricsSync?.(songs);
       for (const listener of this.lyricSongsListeners) listener(songs);
       return;
@@ -462,26 +622,46 @@ export class XinyitongSyncClient {
 
     if (type === 'lyric:tick' && msg.snapshot) {
       this.emitLyricTick(msg.snapshot as LyricSyncSnapshot);
+      if (bluetoothTransport.isConnected()) {
+        this.sendBtPacket('lyric:tick', { snapshot: msg.snapshot });
+      }
       return;
     }
 
     if (type === 'lyric:command' && msg.command) {
       this.emitLyricCommand(msg.command as LyricControlCommand);
+      if (bluetoothTransport.isConnected()) {
+        this.sendBtPacket('lyric:command', { command: msg.command });
+      }
       return;
     }
 
     if (type === 'sync:standby' && msg.standbyConfig) {
-      this.callbacks.onStandbySync?.(msg.standbyConfig as StandbyConfig);
+      const standbyConfig = msg.standbyConfig as StandbyConfig;
+      this.latestStandbySnapshot = standbyConfig;
+      this.callbacks.onStandbySync?.(standbyConfig);
+      if (bluetoothTransport.isConnected()) {
+        this.sendBtPacket('standby:update', { standbyConfig });
+      }
       return;
     }
 
     if (type === 'sync:live' && msg.liveState) {
-      this.callbacks.onLiveSync?.(msg.liveState as LiveControlState);
+      const liveState = msg.liveState as LiveControlState;
+      this.latestLiveSnapshot = liveState;
+      this.callbacks.onLiveSync?.(liveState);
+      if (bluetoothTransport.isConnected()) {
+        this.sendBtPacket('live:command', { liveState });
+      }
       return;
     }
 
     if (type === 'screen:telemetry' && msg.report) {
-      this.callbacks.onScreenTelemetry?.(msg.report as ScreenRuntimeReport);
+      const report = msg.report as ScreenRuntimeReport;
+      this.callbacks.onScreenTelemetry?.(report);
+      if (bluetoothTransport.isConnected()) {
+        this.sendBtPacket('screen:telemetry', { report });
+      }
       return;
     }
 
@@ -541,17 +721,32 @@ export class XinyitongSyncClient {
     this.callbacks.onStatusChange?.(this.status, this.rttMs, false);
   }
 
+  private getModeRank(mode: AppMode): number {
+    if (mode === 'director') return 2;
+    if (mode === 'remote') return 1;
+    return 0;
+  }
+
+  private shouldInitiateRtc(peer: PeerInfo): boolean {
+    const selfRank = this.getModeRank(this.mode);
+    const peerRank = this.getModeRank(peer.mode);
+    if (selfRank !== peerRank) return selfRank > peerRank;
+    return this.clientId < peer.clientId;
+  }
+
   private reconcileRtcPeers(peers: PeerInfo[]): void {
     if (typeof RTCPeerConnection === 'undefined') return;
-    if (this.mode !== 'director') return;
 
-    const screenIds = new Set(
-      peers.filter((p) => p.mode === 'screen' && p.clientId !== this.clientId).map((p) => p.clientId)
+    const validPeers = peers.filter(
+      (p) =>
+        p.clientId !== this.clientId &&
+        !(this.mode === 'screen' && p.mode === 'screen')
     );
+    const validIds = new Set(validPeers.map((p) => p.clientId));
 
     // Close stale sessions
     for (const [peerId, session] of this.rtcSessions.entries()) {
-      if (!screenIds.has(peerId)) {
+      if (!validIds.has(peerId)) {
         try {
           session.dc?.close();
           session.pc.close();
@@ -562,12 +757,13 @@ export class XinyitongSyncClient {
       }
     }
 
-    // Initiate direct P2P DataChannel to new screen peers
-    for (const peerId of screenIds) {
-      if (!this.rtcSessions.has(peerId)) {
-        void this.createOfferForPeer(peerId);
+    // Initiate direct P2P DataChannel deterministically (no offer glare)
+    for (const peer of validPeers) {
+      if (!this.rtcSessions.has(peer.clientId) && this.shouldInitiateRtc(peer)) {
+        void this.createOfferForPeer(peer.clientId);
       }
     }
+    this.callbacks.onStatusChange?.(this.status, this.rttMs, this.isP2pReady());
   }
 
   private setupDataChannel(session: PeerRtcSession, dc: RTCDataChannel): void {
@@ -575,11 +771,11 @@ export class XinyitongSyncClient {
     session.dc = dc;
 
     dc.onopen = () => {
-      this.callbacks.onStatusChange?.(this.status, this.rttMs, this.isP2pReady());
+      this.notifyP2pChange();
     };
 
     dc.onclose = () => {
-      this.callbacks.onStatusChange?.(this.status, this.rttMs, this.isP2pReady());
+      this.notifyP2pChange();
     };
 
     dc.onmessage = async (event) => {
@@ -601,6 +797,8 @@ export class XinyitongSyncClient {
       const kind = String(msg.kind || '');
       if (kind === 'live:command' && msg.liveState) {
         this.callbacks.onLiveSync?.(msg.liveState as LiveControlState);
+      } else if (kind === 'screen:telemetry' && msg.report) {
+        this.callbacks.onScreenTelemetry?.(msg.report as ScreenRuntimeReport);
       } else if (kind === 'standby:update' && msg.standbyConfig) {
         this.callbacks.onStandbySync?.(msg.standbyConfig as StandbyConfig);
       } else if (kind === 'lyric:tick' && msg.snapshot) {
@@ -632,6 +830,17 @@ export class XinyitongSyncClient {
 
       const dc = pc.createDataChannel('xinyitong-fast', { ordered: true });
       this.setupDataChannel(session, dc);
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          if (this.rtcSessions.get(peerId) === session) {
+            this.rtcSessions.delete(peerId);
+            this.notifyP2pChange();
+          }
+        } else {
+          this.notifyP2pChange();
+        }
+      };
 
       pc.onicecandidate = (e) => {
         if (e.candidate) {
@@ -679,6 +888,17 @@ export class XinyitongSyncClient {
           if (session) this.setupDataChannel(session, ev.channel);
         };
 
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            if (this.rtcSessions.get(fromClientId) === session) {
+              this.rtcSessions.delete(fromClientId);
+              this.notifyP2pChange();
+            }
+          } else {
+            this.notifyP2pChange();
+          }
+        };
+
         pc.onicecandidate = (e) => {
           if (e.candidate) {
             this.sendWs({
@@ -712,10 +932,179 @@ export class XinyitongSyncClient {
     }
   }
 
+  // --- Bluetooth P2P & Gateway Transport ---
+
+  private recordSeenBtMsg(msgId: string): boolean {
+    if (!msgId) return false;
+    if (this.seenBtMsgIds.has(msgId)) return true;
+    this.seenBtMsgIds.add(msgId);
+    if (this.seenBtMsgIds.size > 300) {
+      const first = this.seenBtMsgIds.values().next().value;
+      if (first) this.seenBtMsgIds.delete(first);
+    }
+    return false;
+  }
+
+  private sendBtPacket(type: string, payload?: unknown): void {
+    if (!bluetoothTransport.isConnected()) return;
+    this.btSeq += 1;
+    const msgId = `${this.clientId}_${this.btSeq}_${Date.now().toString(36)}`;
+    this.recordSeenBtMsg(msgId);
+    bluetoothTransport.sendPacket({
+      v: 1,
+      msgId,
+      originId: this.clientId,
+      type,
+      payload,
+    });
+  }
+
+  private startBtPingLoop(): void {
+    this.stopBtPingLoop();
+    this.sendBtPacket('bt:ping', { ts: performance.now() });
+    this.btPingTimer = window.setInterval(() => {
+      this.sendBtPacket('bt:ping', { ts: performance.now() });
+    }, 5000);
+  }
+
+  private stopBtPingLoop(): void {
+    if (this.btPingTimer !== null) {
+      window.clearInterval(this.btPingTimer);
+      this.btPingTimer = null;
+    }
+  }
+
+  private compactProjectsForBluetooth(projects: Project[]): Project[] {
+    return projects.slice(0, 12).map((p) => ({
+      ...p,
+      items: p.items.slice(0, 120).map((it) => ({
+        ...it,
+        thumbnailDataUrl: undefined,
+        htmlContent: undefined,
+      })),
+    }));
+  }
+
+  private sendBtStateSync(): void {
+    if (!bluetoothTransport.isConnected()) return;
+    this.sendBtPacket('bt:state_sync', {
+      liveState: this.latestLiveSnapshot,
+      standbyConfig: this.latestStandbySnapshot,
+      lyrics:
+        this.latestLyricsSnapshot.length > 0
+          ? this.latestLyricsSnapshot.slice(0, 24)
+          : undefined,
+      projects:
+        this.latestProjectsSnapshot.length > 0
+          ? this.compactProjectsForBluetooth(this.latestProjectsSnapshot)
+          : undefined,
+    });
+  }
+
+  private handleBluetoothPacket(packet: BluetoothPacket): void {
+    if (packet.originId === this.clientId) return;
+    if (this.recordSeenBtMsg(packet.msgId)) return;
+
+    const payload = (packet.payload || {}) as Record<string, unknown>;
+
+    if (packet.type === 'bt:ping' && typeof payload.ts === 'number') {
+      this.sendBtPacket('bt:pong', { ts: payload.ts });
+      return;
+    }
+
+    if (packet.type === 'bt:pong' && typeof payload.ts === 'number') {
+      const rtt = Math.max(1, Math.round(performance.now() - payload.ts));
+      bluetoothTransport.setRttMs(rtt);
+      return;
+    }
+
+    if (packet.type === 'bt:hello') {
+      if (this.mode === 'director' || this.mode === 'screen' || this.latestProjectsSnapshot.length > 0) {
+        this.sendBtStateSync();
+      }
+      return;
+    }
+
+    if (packet.type === 'bt:state_sync') {
+      if (Array.isArray(payload.lyrics) && payload.lyrics.length > 0) {
+        const incomingLyrics = payload.lyrics as LyricSong[];
+        this.latestLyricsSnapshot = incomingLyrics;
+        this.callbacks.onLyricsSync?.(incomingLyrics);
+        for (const listener of this.lyricSongsListeners) listener(incomingLyrics);
+      }
+      if (Array.isArray(payload.projects) && payload.projects.length > 0) {
+        const incomingProjects = payload.projects as Project[];
+        this.latestProjectsSnapshot = incomingProjects;
+        this.callbacks.onProjectsSync?.(incomingProjects);
+      }
+      if (payload.standbyConfig) {
+        const standby = payload.standbyConfig as StandbyConfig;
+        this.latestStandbySnapshot = standby;
+        this.callbacks.onStandbySync?.(standby);
+      }
+      if (payload.liveState) {
+        const live = payload.liveState as LiveControlState;
+        this.latestLiveSnapshot = live;
+        this.callbacks.onLiveSync?.(live);
+      }
+      return;
+    }
+
+    if (packet.type === 'live:command') {
+      const patch = (payload.patch || null) as Partial<LiveControlState> | null;
+      const liveState = (payload.liveState || null) as LiveControlState | null;
+      if (liveState) {
+        this.latestLiveSnapshot = liveState;
+        this.callbacks.onLiveSync?.(liveState);
+      }
+      // Bridge Bluetooth command onto WebRTC / WS mesh if this node is online
+      if (patch && (this.status === 'connected' || this.isP2pReady())) {
+        this.sendLiveCommand(patch, liveState || undefined, { skipBluetooth: true });
+      }
+      return;
+    }
+
+    if (packet.type === 'screen:telemetry' && payload.report) {
+      const report = payload.report as ScreenRuntimeReport;
+      this.callbacks.onScreenTelemetry?.(report);
+      if (this.status === 'connected' || this.isP2pReady()) {
+        this.sendScreenReport(report, { skipBluetooth: true });
+      }
+      return;
+    }
+
+    if (packet.type === 'standby:update' && payload.standbyConfig) {
+      const cfg = payload.standbyConfig as StandbyConfig;
+      this.latestStandbySnapshot = cfg;
+      this.callbacks.onStandbySync?.(cfg);
+      if (this.status === 'connected' || this.isP2pReady()) {
+        this.pushStandbyConfig(cfg, { skipBluetooth: true });
+      }
+      return;
+    }
+
+    if (packet.type === 'lyric:tick' && payload.snapshot) {
+      this.emitLyricTick(payload.snapshot as LyricSyncSnapshot);
+      return;
+    }
+
+    if (packet.type === 'lyric:command' && payload.command) {
+      const cmd = payload.command as LyricControlCommand;
+      this.emitLyricCommand(cmd);
+      if (this.status === 'connected' || this.isP2pReady()) {
+        this.sendLyricCommand(cmd, { skipBluetooth: true });
+      }
+    }
+  }
+
   // --- Public Sync & Control Methods ---
 
   pushProjects(projects: Project[]): void {
+    this.latestProjectsSnapshot = projects;
     this.sendWs({ type: 'projects:sync', projects });
+    if (bluetoothTransport.isConnected()) {
+      this.sendBtStateSync();
+    }
   }
 
   pushAssets(assets: MediaAsset[]): void {
@@ -727,7 +1116,11 @@ export class XinyitongSyncClient {
   }
 
   pushLyrics(lyrics: LyricSong[]): void {
+    this.latestLyricsSnapshot = lyrics;
     this.sendWs({ type: 'lyrics:sync', lyrics });
+    if (bluetoothTransport.isConnected()) {
+      this.sendBtStateSync();
+    }
   }
 
   sendLyricTick(snapshot: LyricSyncSnapshot): void {
@@ -746,9 +1139,12 @@ export class XinyitongSyncClient {
     if (!sentP2p) {
       this.sendWs({ type: 'lyric:tick', snapshot });
     }
+    if (bluetoothTransport.isConnected()) {
+      this.sendBtPacket('lyric:tick', { snapshot });
+    }
   }
 
-  sendLyricCommand(command: LyricControlCommand): void {
+  sendLyricCommand(command: LyricControlCommand, opts?: { skipBluetooth?: boolean }): void {
     const json = JSON.stringify({ kind: 'lyric:command', command });
     for (const s of this.rtcSessions.values()) {
       if (s.dc?.readyState === 'open') {
@@ -760,10 +1156,14 @@ export class XinyitongSyncClient {
       }
     }
     this.sendWs({ type: 'lyric:command', command });
+    if (!opts?.skipBluetooth && bluetoothTransport.isConnected()) {
+      this.sendBtPacket('lyric:command', { command });
+    }
     this.emitLyricCommand(command);
   }
 
-  pushStandbyConfig(standbyConfig: StandbyConfig): void {
+  pushStandbyConfig(standbyConfig: StandbyConfig, opts?: { skipBluetooth?: boolean }): void {
+    this.latestStandbySnapshot = standbyConfig;
     const json = JSON.stringify({ kind: 'standby:update', standbyConfig });
     for (const s of this.rtcSessions.values()) {
       if (s.dc?.readyState === 'open') {
@@ -775,10 +1175,18 @@ export class XinyitongSyncClient {
       }
     }
     this.sendWs({ type: 'standby:update', standbyConfig });
+    if (!opts?.skipBluetooth && bluetoothTransport.isConnected()) {
+      this.sendBtPacket('standby:update', { standbyConfig });
+    }
   }
 
-  sendLiveCommand(patch: Partial<LiveControlState>, optimisticFull?: LiveControlState): void {
+  sendLiveCommand(
+    patch: Partial<LiveControlState>,
+    optimisticFull?: LiveControlState,
+    opts?: { skipBluetooth?: boolean }
+  ): void {
     if (optimisticFull) {
+      this.latestLiveSnapshot = optimisticFull;
       const json = JSON.stringify({ kind: 'live:command', liveState: optimisticFull });
       for (const s of this.rtcSessions.values()) {
         if (s.dc?.readyState === 'open') {
@@ -791,10 +1199,29 @@ export class XinyitongSyncClient {
       }
     }
     this.sendWs({ type: 'live:command', patch });
+    if (!opts?.skipBluetooth && bluetoothTransport.isConnected()) {
+      this.sendBtPacket('live:command', {
+        patch,
+        liveState: optimisticFull || this.latestLiveSnapshot,
+      });
+    }
   }
 
-  sendScreenReport(report: ScreenRuntimeReport): void {
+  sendScreenReport(report: ScreenRuntimeReport, opts?: { skipBluetooth?: boolean }): void {
+    const json = JSON.stringify({ kind: 'screen:telemetry', report });
+    for (const s of this.rtcSessions.values()) {
+      if (s.dc?.readyState === 'open') {
+        try {
+          s.dc.send(json);
+        } catch {
+          // Ignore P2P transient error
+        }
+      }
+    }
     this.sendWs({ type: 'screen:report', report });
+    if (!opts?.skipBluetooth && bluetoothTransport.isConnected()) {
+      this.sendBtPacket('screen:telemetry', { report });
+    }
   }
 
   async syncRawMediaToServerAndPeers(

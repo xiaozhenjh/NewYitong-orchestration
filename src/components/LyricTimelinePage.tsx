@@ -43,13 +43,10 @@ import {
   StateMachineTelemetry,
   sharedLyricFollowEngine,
 } from '../services/lyricFollowEngine';
-import {
-  DOMESTIC_MODEL_PRESETS,
-  ModelPresetId,
-} from '../workers/alignment.worker';
+import type { ModelPresetId } from '../workers/alignment.worker';
+import type { ModelManagerTab } from './ModelManagerModal';
 import {
   DiscoveredMediaDevice,
-  addInputSource,
   enumerateVideoAndAudioDevices,
   subscribeInputSources,
 } from '../services/inputSourceStore';
@@ -61,8 +58,8 @@ import {
   inferMediaMime,
   saveMediaBlob,
 } from '../services/mediaStore';
-import { normalizeServerUrl } from '../services/startupConfig';
-import { syncClient, uploadMediaToServer } from '../services/syncClient';
+import { formatSpeed } from '../services/modelManagerService';
+import { uploadMediaToServer } from '../services/syncClient';
 
 interface LyricTimelinePageProps {
   mediaAssets: MediaAsset[];
@@ -71,23 +68,11 @@ interface LyricTimelinePageProps {
   hasSelectedProgram: boolean;
   onPlaceLyricLayer: (song: LyricSong) => void;
   onShowToast: (msg: string) => void;
+  onOpenModelManager?: (initialTab?: ModelManagerTab) => void;
+  onRegisterAssets?: (assets: MediaAsset[]) => void;
 }
 
 type MobileTab = 'library' | 'editor' | 'follow';
-
-interface ServerPresetStatus {
-  id: 'qwen3-aligner-q4' | 'whisperx-wav2vec2-zh' | 'silero-vad-v5' | 'wenet-ctc-zh';
-  label: string;
-  approxTotalBytes: number;
-  downloaded: boolean;
-  status: 'not_downloaded' | 'downloading' | 'downloaded' | 'error';
-  progress: number;
-  downloadedBytes: number;
-  totalBytes: number;
-  currentFile?: string;
-  error?: string;
-  files: Array<{ fileName: string; exists: boolean; sizeBytes: number }>;
-}
 
 const STYLE_PRESET_OPTIONS: Array<{ id: LyricStylePreset; label: string }> = [
   { id: 'dual_line', label: '双行提词' },
@@ -105,6 +90,8 @@ export function LyricTimelinePage({
   hasSelectedProgram,
   onPlaceLyricLayer,
   onShowToast,
+  onOpenModelManager,
+  onRegisterAssets,
 }: LyricTimelinePageProps) {
   const [songs, setSongs] = useState<LyricSong[]>([]);
   const [inputSources, setInputSources] = useState<InputSource[]>([]);
@@ -138,7 +125,7 @@ export function LyricTimelinePage({
     engine: 'builtin',
   });
 
-  // Audio Devices & Specialized Domestic Models
+  // Audio Devices & Active Model Status
   const [mics, setMics] = useState<DiscoveredMediaDevice[]>([]);
   const [selectedMicId, setSelectedMicId] = useState('');
   const [offlineStatus, setOfflineStatus] = useState<{ progress: number; message?: string } | null>(
@@ -147,26 +134,11 @@ export function LyricTimelinePage({
   const [modelStatus, setModelStatus] = useState<ModelRuntimeStatus>(() =>
     sharedLyricFollowEngine.getModelStatus()
   );
-  const [autoLoadModel, setAutoLoadModel] = useState<boolean>(
-    () => sharedLyricFollowEngine.getModelPreferences().autoLoad
-  );
-  const [preferredPreset, setPreferredPreset] = useState<ModelPresetId>(
+  const [preferredPreset] = useState<ModelPresetId>(
     () => sharedLyricFollowEngine.getModelPreferences().presetId
   );
-  const [cachedFiles, setCachedFiles] = useState<string[]>(() =>
-    sharedLyricFollowEngine.getCachedModelFiles()
-  );
-  const [serverPresets, setServerPresets] = useState<ServerPresetStatus[]>([]);
-  const [ortWasmReady, setOrtWasmReady] = useState<boolean>(true);
-  const [serverModels, setServerModels] = useState<Array<{ fileName: string; sizeBytes: number }>>(
-    []
-  );
-  const [pullingCustom, setPullingCustom] = useState(false);
-  const [customMirrorUrl, setCustomMirrorUrl] = useState('');
-  const [advancedModelOpen, setAdvancedModelOpen] = useState(false);
 
   const lrcFileInputRef = useRef<HTMLInputElement>(null);
-  const modelFileInputRef = useRef<HTMLInputElement>(null);
   const accFileInputRef = useRef<HTMLInputElement>(null);
   const vocalFileInputRef = useRef<HTMLInputElement>(null);
   const audioElRef = useRef<HTMLAudioElement>(null);
@@ -177,24 +149,24 @@ export function LyricTimelinePage({
   const draftSongRef = useRef<LyricSong | null>(null);
   draftSongRef.current = draftSong;
 
-  // Combine video assets + global audio/video input sources for track binding
+  // Combine media assets (audio/video) + global input sources for track binding
   const availableTracks = useMemo(() => {
     const map = new Map<string, { mediaId: string; name: string; duration?: number }>();
-    for (const s of inputSources) {
-      if ((s.type === 'audio' || s.type === 'video') && s.mediaId) {
-        map.set(s.mediaId, {
-          mediaId: s.mediaId,
-          name: s.name || s.fileName || s.mediaId,
-          duration: s.duration,
-        });
-      }
-    }
     for (const a of mediaAssets) {
-      if (a.type === 'video' && a.mediaId && !map.has(a.mediaId)) {
+      if ((a.type === 'video' || a.type === 'audio') && a.mediaId) {
         map.set(a.mediaId, {
           mediaId: a.mediaId,
           name: a.name || a.fileName,
           duration: a.duration,
+        });
+      }
+    }
+    for (const s of inputSources) {
+      if ((s.type === 'audio' || s.type === 'video') && s.mediaId && !map.has(s.mediaId)) {
+        map.set(s.mediaId, {
+          mediaId: s.mediaId,
+          name: s.name || s.fileName || s.mediaId,
+          duration: s.duration,
         });
       }
     }
@@ -227,14 +199,9 @@ export function LyricTimelinePage({
   useEffect(() => {
     const unsubTel = sharedLyricFollowEngine.subscribeTelemetry((t) => setTelemetry(t));
     const unsubModel = sharedLyricFollowEngine.subscribeModelStatus((ev) => setModelStatus(ev));
-    const unsubCache = sharedLyricFollowEngine.subscribeCacheStatus((info) => {
-      setCachedFiles(info.cachedFiles);
-    });
-    sharedLyricFollowEngine.checkBrowserCache();
     return () => {
       unsubTel();
       unsubModel();
-      unsubCache();
     };
   }, []);
 
@@ -265,57 +232,8 @@ export function LyricTimelinePage({
     }
   }, [auditionUrl]);
 
-  const refreshServerModels = async () => {
-    const base = normalizeServerUrl(serverUrl);
-    if (!base) return;
-    try {
-      const resp = await fetch(`${base}/api/models/status`);
-      if (!resp.ok) return;
-      const data = (await resp.json()) as {
-        ok?: boolean;
-        ortWasmReady?: boolean;
-        presets?: ServerPresetStatus[];
-        models?: Array<{ fileName: string; sizeBytes: number }>;
-      };
-      if (data?.ok) {
-        if (typeof data.ortWasmReady === 'boolean') setOrtWasmReady(data.ortWasmReady);
-        if (Array.isArray(data.presets)) setServerPresets(data.presets);
-        if (Array.isArray(data.models)) setServerModels(data.models);
-      }
-    } catch {
-      // Ignore offline
-    }
-  };
-
   useEffect(() => {
-    void refreshServerModels();
     sharedLyricFollowEngine.autoBootstrapModel(serverUrl);
-  }, [serverUrl]);
-
-  // Listen to WebSocket live pull progress and refresh server model readiness
-  useEffect(() => {
-    const unsub = syncClient.subscribeModelPullProgress((mp) => {
-      setServerPresets((prev) =>
-        prev.map((p) =>
-          p.id === mp.presetId
-            ? {
-                ...p,
-                status: mp.status,
-                progress: mp.progress,
-                downloadedBytes: mp.downloadedBytes,
-                totalBytes: mp.totalBytes,
-                downloaded: mp.status === 'downloaded',
-                currentFile: mp.currentFile,
-                error: mp.error,
-              }
-            : p
-        )
-      );
-      if (mp.status === 'downloaded' || mp.status === 'error') {
-        void refreshServerModels();
-      }
-    });
-    return unsub;
   }, [serverUrl]);
 
   // Keyboard shortcuts: Space (tap-sync), '[' / ']' (-50ms / +50ms)
@@ -439,16 +357,21 @@ export function LyricTimelinePage({
       const baseName = file.name.replace(/\.[^.]+$/, '') || file.name;
       const prefix = role === 'vocal' ? '[原唱] ' : '[伴奏] ';
 
-      addInputSource({
-        name: `${prefix}${baseName}`,
-        type: isVideo ? 'video' : 'audio',
-        mediaId,
-        fileName: file.name,
-        mimeType: mime,
-        duration: roundedDur,
-        volume: role === 'vocal' ? 0 : 85,
-        muted: role === 'vocal',
-      });
+      if (onRegisterAssets) {
+        onRegisterAssets([
+          {
+            id: createId('ast'),
+            name: `${prefix}${baseName}`,
+            type: isVideo ? 'video' : 'audio',
+            mediaId,
+            fileName: file.name,
+            mimeType: mime,
+            sizeBytes: file.size,
+            duration: roundedDur,
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+      }
 
       if (serverUrl) {
         void uploadMediaToServer(serverUrl, mediaId, typedBlob, file.name);
@@ -638,97 +561,8 @@ export function LyricTimelinePage({
     }
   };
 
-  const handleSelectPresetModel = (presetId: ModelPresetId) => {
-    setPreferredPreset(presetId);
-    void sharedLyricFollowEngine.ensureAndLoadPreset(presetId, serverUrl);
-  };
-
-  const handleUploadModelFile = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const file = files[0];
-    const base = normalizeServerUrl(serverUrl);
-    if (!base) {
-      onShowToast('请先连接本地服务端后再上传模型');
-      return;
-    }
-    try {
-      const resp = await fetch(`${base}/api/models/upload`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-File-Name': encodeURIComponent(file.name),
-        },
-        body: file,
-      });
-      const data = (await resp.json()) as { ok?: boolean; fileName?: string; error?: string };
-      if (!resp.ok || !data.ok) {
-        onShowToast(data.error || '上传模型失败');
-        return;
-      }
-      await refreshServerModels();
-      if (data.fileName?.endsWith('.onnx')) {
-        sharedLyricFollowEngine.initModel({
-          source: 'server',
-          modelFileName: data.fileName,
-          serverBaseUrl: base,
-        });
-      }
-      onShowToast(`已上传 ${data.fileName}`);
-    } catch {
-      onShowToast('模型上传失败');
-    }
-  };
-
-  const handlePullCustomMirror = async () => {
-    const url = customMirrorUrl.trim();
-    if (!url) return;
-    const base = normalizeServerUrl(serverUrl);
-    if (!base) {
-      onShowToast('请先连接服务端');
-      return;
-    }
-    setPullingCustom(true);
-    try {
-      const fileName = url.split('?')[0].split('/').pop() || 'custom-model.onnx';
-      const resp = await fetch(`${base}/api/models/pull`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, fileName }),
-      });
-      const data = (await resp.json()) as { ok?: boolean; fileName?: string; error?: string };
-      if (!resp.ok || !data.ok) {
-        onShowToast(data.error || '拉取失败');
-        return;
-      }
-      await refreshServerModels();
-      if (data.fileName?.endsWith('.onnx')) {
-        sharedLyricFollowEngine.initModel({
-          source: 'server',
-          modelFileName: data.fileName,
-          serverBaseUrl: base,
-        });
-      }
-      onShowToast('已拉取并开始加载');
-    } catch {
-      onShowToast('拉取失败');
-    } finally {
-      setPullingCustom(false);
-    }
-  };
-
-  const getPresetBadgeText = (preset: (typeof DOMESTIC_MODEL_PRESETS)[number]): string => {
-    if (modelStatus.presetId === preset.id) {
-      if (modelStatus.stage === 'ready') return '已就绪';
-      if (modelStatus.stage === 'compiling') return `编译 ${modelStatus.progress}%`;
-      if (modelStatus.stage === 'downloading') return `下载 ${modelStatus.progress}%`;
-      if (modelStatus.stage === 'error') return '重试';
-    }
-    const srv = serverPresets.find((s) => s.id === preset.id);
-    if (srv?.status === 'downloading') return `拉取 ${srv.progress}%`;
-    const allBrowserCached = preset.files.every((f) => cachedFiles.includes(f.fileName));
-    if (allBrowserCached) return '已缓存';
-    if (srv?.downloaded) return '已下载';
-    return '未下载';
+  const handleRetryModel = () => {
+    void sharedLyricFollowEngine.ensureAndLoadPreset(preferredPreset, serverUrl);
   };
 
   const modelStageColorClass =
@@ -800,17 +634,6 @@ export function LyricTimelinePage({
         className="hidden"
         onChange={(e) => {
           void handleUploadTrackFile(e.target.files, 'vocal');
-          e.target.value = '';
-        }}
-      />
-
-      <input
-        ref={modelFileInputRef}
-        type="file"
-        accept=".onnx,.txt,.bin"
-        className="hidden"
-        onChange={(e) => {
-          void handleUploadModelFile(e.target.files);
           e.target.value = '';
         }}
       />
@@ -1678,34 +1501,21 @@ export function LyricTimelinePage({
             </div>
           </div>
 
-          {/* 3. Specialized Domestic Alignment Model Manager */}
-          <div className="p-4 space-y-3">
+          {/* 3. Alignment Model Summary & Modal Trigger */}
+          <div className="p-4 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
                 对齐模型
               </h3>
-              <label className="flex items-center gap-1.5 text-xs text-[#475569] dark:text-[#94A3B8] cursor-pointer whitespace-nowrap">
-                <input
-                  type="checkbox"
-                  checked={autoLoadModel}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setAutoLoadModel(checked);
-                    sharedLyricFollowEngine.setModelPreferences({ autoLoad: checked });
-                    if (checked) {
-                      void sharedLyricFollowEngine.ensureAndLoadPreset(
-                        preferredPreset,
-                        serverUrl
-                      );
-                    }
-                  }}
-                  className="accent-[#2563EB]"
-                />
-                <span>自动加载</span>
-              </label>
+              <button
+                type="button"
+                onClick={() => onOpenModelManager?.('presets')}
+                className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap cursor-pointer"
+              >
+                管理模型
+              </button>
             </div>
 
-            {/* Active Model Readiness Strip */}
             <div className="p-2.5 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 min-w-0">
@@ -1727,8 +1537,11 @@ export function LyricTimelinePage({
                       style={{ width: `${Math.max(4, modelStatus.progress)}%` }}
                     />
                   </div>
-                  <div className="text-[11px] font-mono-tabular text-[#64748B] dark:text-[#94A3B8] truncate">
-                    {modelStatus.message}
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular text-[#64748B] dark:text-[#94A3B8]">
+                    <span className="truncate">{modelStatus.message}</span>
+                    {formatSpeed(modelStatus.speedBps) && (
+                      <span className="shrink-0">{formatSpeed(modelStatus.speedBps)}</span>
+                    )}
                   </div>
                 </>
               )}
@@ -1738,149 +1551,31 @@ export function LyricTimelinePage({
                   <span className="truncate">{modelStatus.message}</span>
                   <button
                     type="button"
-                    onClick={() => handleSelectPresetModel(preferredPreset)}
+                    onClick={handleRetryModel}
                     className="px-2 py-0.5 rounded border border-[#DC2626] text-[#DC2626] whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     重试
                   </button>
                 </div>
               )}
-
-              {!ortWasmReady && (
-                <div className="text-[11px] text-[#DC2626]">运行库文件缺失</div>
-              )}
             </div>
 
-            {/* Specialized Alignment Presets */}
-            <div className="space-y-1.5">
-              {DOMESTIC_MODEL_PRESETS.map((preset) => {
-                const isSelected =
-                  modelStatus.presetId === preset.id || preferredPreset === preset.id;
-                const badge = getPresetBadgeText(preset);
-                const roleBadge =
-                  preset.category === 'online'
-                    ? '导播在线'
-                    : preset.category === 'offline'
-                      ? '编排打轴'
-                      : '轻量备选';
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => handleSelectPresetModel(preset.id)}
-                    className={`w-full h-9 px-2.5 rounded border text-xs flex items-center justify-between gap-2 cursor-pointer ${
-                      isSelected
-                        ? 'border-[#2563EB] bg-[#EFF6FF] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F3F4F6]'
-                        : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#111418] text-[#0F172A] dark:text-[#F3F4F6] hover:border-[#2563EB]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[10px] px-1 py-0.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-[#64748B] dark:text-[#94A3B8] shrink-0">
-                        {roleBadge}
-                      </span>
-                      <span className="font-medium truncate">{preset.label}</span>
-                    </div>
-                    <span className="text-[11px] font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
-                      {preset.sizeLabel} · {badge}
-                    </span>
-                  </button>
-                );
-              })}
-
+            <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
-                onClick={() => handleSelectPresetModel('builtin')}
-                className={`w-full h-8 px-2.5 rounded border text-xs flex items-center justify-between gap-2 cursor-pointer ${
-                  modelStatus.presetId === 'builtin'
-                    ? 'border-[#2563EB] bg-[#EFF6FF] dark:bg-[#1E293B]'
-                    : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#111418]'
-                }`}
+                onClick={() => onOpenModelManager?.('presets')}
+                className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#111418] hover:border-[#2563EB] text-xs font-medium whitespace-nowrap cursor-pointer"
               >
-                <span className="font-medium">内置包络引擎</span>
-                <span className="text-[11px] font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap">
-                  {modelStatus.engine === 'builtin' ? '使用中' : '备用'}
-                </span>
+                切换模型
               </button>
-            </div>
-
-            {/* Custom ONNX Upload & Server Models */}
-            <div className="pt-1 space-y-2">
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => modelFileInputRef.current?.click()}
-                  className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-medium flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>上传模型</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAdvancedModelOpen((v) => !v)}
-                  className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-medium whitespace-nowrap cursor-pointer"
-                >
-                  自定义镜像
-                </button>
-              </div>
-
-              {advancedModelOpen && (
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={customMirrorUrl}
-                    onChange={(e) => setCustomMirrorUrl(e.target.value)}
-                    placeholder="魔搭或国内镜像 .onnx 地址"
-                    className="flex-1 min-w-0 h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
-                  />
-                  <button
-                    type="button"
-                    disabled={pullingCustom}
-                    onClick={() => void handlePullCustomMirror()}
-                    className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-50 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {pullingCustom ? '拉取中' : '拉取'}
-                  </button>
-                </div>
-              )}
-
-              {serverModels.filter(
-                (m) =>
-                  !m.fileName.startsWith('silero-vad-v5') &&
-                  !m.fileName.startsWith('wenet-ctc-') &&
-                  !m.fileName.startsWith('qwen3-aligner-') &&
-                  !m.fileName.startsWith('whisperx-wav2vec2-')
-              ).length > 0 && (
-                <div className="space-y-1">
-                  {serverModels
-                    .filter(
-                      (m) =>
-                        !m.fileName.startsWith('silero-vad-v5') &&
-                        !m.fileName.startsWith('wenet-ctc-') &&
-                        !m.fileName.startsWith('qwen3-aligner-') &&
-                        !m.fileName.startsWith('whisperx-wav2vec2-') &&
-                        m.fileName.endsWith('.onnx')
-                    )
-                    .map((m) => (
-                      <button
-                        key={m.fileName}
-                        type="button"
-                        onClick={() =>
-                          sharedLyricFollowEngine.initModel({
-                            source: 'server',
-                            modelFileName: m.fileName,
-                            serverBaseUrl: normalizeServerUrl(serverUrl),
-                          })
-                        }
-                        className="w-full h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] text-left text-xs flex items-center justify-between gap-2 cursor-pointer hover:border-[#2563EB]"
-                      >
-                        <span className="truncate">{m.fileName}</span>
-                        <span className="text-[11px] font-mono-tabular text-[#64748B] shrink-0">
-                          {(m.sizeBytes / (1024 * 1024)).toFixed(1)}MB
-                        </span>
-                      </button>
-                    ))}
-                </div>
-              )}
+              <button
+                type="button"
+                onClick={() => onOpenModelManager?.('upload')}
+                className="h-8 px-2.5 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#111418] hover:border-[#2563EB] text-xs font-medium flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>上传模型</span>
+              </button>
             </div>
           </div>
         </aside>

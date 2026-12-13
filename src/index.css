@@ -23,7 +23,13 @@
   }
 }
 
-/* Custom clean scrollbars without gradients */
+/* Standard scrollbars (Firefox and modern browsers) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
+}
+
+/* WebKit-based browsers */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -41,6 +47,7 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.5);
 }
+
 
 @keyframes xyt-marquee {
   0% {

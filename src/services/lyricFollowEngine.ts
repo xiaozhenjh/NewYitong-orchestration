@@ -13,6 +13,7 @@ import { syncClient } from './syncClient';
 import type {
   AlignmentWorkerResponse,
   ModelPresetId,
+  ModelPurpose,
   ModelSourceKind,
 } from '../workers/alignment.worker';
 
@@ -24,6 +25,7 @@ export interface ModelRuntimeStatus {
   presetId: ModelPresetId | 'custom';
   modelName: string;
   cached: boolean;
+  speedBps?: number;
 }
 
 export interface ModelPreferences {
@@ -59,17 +61,22 @@ export class LyricFollowStateMachine {
   private lowConfStreak = 0;
   private lastTickMs = performance.now();
 
-  readonly minRate = 0.9;
-  readonly maxRate = 1.1;
-  readonly maxSlewPerSec = 0.08;
-  readonly enterConfidenceThreshold = 0.72;
-  readonly exitConfidenceThreshold = 0.45;
-  readonly varianceJumpThreshold = 0.45;
-  readonly enterStreakRequired = 3;
+  private accompanimentTimeSec: number | null = null;
+  private accompanimentUpdatedAtMs = 0;
+
+  readonly minRate = 0.85;
+  readonly maxRate = 1.18;
+  readonly maxSlewPerSec = 0.28;
+  readonly enterConfidenceThreshold = 0.66;
+  readonly exitConfidenceThreshold = 0.42;
+  readonly varianceJumpThreshold = 0.55;
+  readonly enterStreakRequired = 2;
   readonly exitStreakRequired = 4;
 
   reset(timeSec = 0): void {
     this.virtualTimeSec = Math.max(0, timeSec);
+    this.accompanimentTimeSec = Math.max(0, timeSec);
+    this.accompanimentUpdatedAtMs = performance.now();
     this.playbackRate = 1.0;
     this.targetRate = 1.0;
     this.highConfStreak = 0;
@@ -99,24 +106,63 @@ export class LyricFollowStateMachine {
 
   jumpToSec(targetSec: number): void {
     this.virtualTimeSec = Math.max(0, targetSec);
+    this.accompanimentTimeSec = Math.max(0, targetSec);
+    this.accompanimentUpdatedAtMs = performance.now();
     this.playbackRate = 1.0;
     this.targetRate = 1.0;
     this.anchorSeq += 1;
     this.lastTickMs = performance.now();
   }
 
+  syncAccompanimentTime(timeSec: number): void {
+    if (!Number.isFinite(timeSec) || timeSec < 0) return;
+    this.accompanimentTimeSec = timeSec;
+    this.accompanimentUpdatedAtMs = performance.now();
+    // In fallback or manual_fallback, smoothly pull lyric cursor back to pure accompaniment timeline
+    if (this.mode !== 'following') {
+      const diff = timeSec - this.virtualTimeSec;
+      if (Math.abs(diff) > 0.35) {
+        this.virtualTimeSec = timeSec;
+        this.anchorSeq += 1;
+      } else if (Math.abs(diff) > 0.03) {
+        this.virtualTimeSec += diff * 0.45;
+      }
+      this.playbackRate = 1.0;
+      this.targetRate = 1.0;
+    }
+  }
+
   advanceTime(dtSec: number, playing: boolean): number {
     if (playing && dtSec > 0 && dtSec < 1.5) {
-      // Smooth slew rate clamping: max delta <= 0.08/sec
-      const maxDelta = this.maxSlewPerSec * dtSec;
-      const diff = this.targetRate - this.playbackRate;
-      if (Math.abs(diff) <= maxDelta) {
-        this.playbackRate = this.targetRate;
+      if (this.mode !== 'following') {
+        this.playbackRate = 1.0;
+        this.targetRate = 1.0;
+        if (
+          this.accompanimentTimeSec !== null &&
+          performance.now() - this.accompanimentUpdatedAtMs < 600
+        ) {
+          this.virtualTimeSec += dtSec;
+          const drift = this.accompanimentTimeSec - this.virtualTimeSec;
+          if (Math.abs(drift) > 0.45) {
+            this.virtualTimeSec = this.accompanimentTimeSec;
+          } else {
+            this.virtualTimeSec += drift * Math.min(1, dtSec * 4);
+          }
+        } else {
+          this.virtualTimeSec += dtSec;
+        }
       } else {
-        this.playbackRate += Math.sign(diff) * maxDelta;
+        // Following mode: lyric cursor tracks live vocal cadence while accompaniment remains at 1.0x
+        const maxDelta = this.maxSlewPerSec * dtSec;
+        const diff = this.targetRate - this.playbackRate;
+        if (Math.abs(diff) <= maxDelta) {
+          this.playbackRate = this.targetRate;
+        } else {
+          this.playbackRate += Math.sign(diff) * maxDelta;
+        }
+        this.playbackRate = Math.max(this.minRate, Math.min(this.maxRate, this.playbackRate));
+        this.virtualTimeSec = Math.max(0, this.virtualTimeSec + dtSec * this.playbackRate);
       }
-      this.playbackRate = Math.max(this.minRate, Math.min(this.maxRate, this.playbackRate));
-      this.virtualTimeSec += dtSec * this.playbackRate;
     }
     return this.virtualTimeSec;
   }
@@ -128,7 +174,6 @@ export class LyricFollowStateMachine {
     searchWindowSec: number;
   }): { mode: LyricFollowMode; targetRate: number } {
     const now = performance.now();
-    const dt = Math.min(0.3, Math.max(0.01, (now - this.lastTickMs) / 1000));
     this.lastTickMs = now;
 
     this.confidence = input.confidence;
@@ -142,7 +187,7 @@ export class LyricFollowStateMachine {
     }
 
     const offset = input.matchedTimeSec - this.virtualTimeSec;
-    const inSearchWindow = Math.abs(offset) <= input.searchWindowSec;
+    const inSearchWindow = Math.abs(offset) <= Math.max(1.2, input.searchWindowSec);
     const isDivergent =
       input.positionVariance > this.varianceJumpThreshold || !inSearchWindow;
 
@@ -175,18 +220,20 @@ export class LyricFollowStateMachine {
       this.lowConfStreak = 0;
     }
 
+    // Blend a fraction of large vocal leaps directly onto lyric cursor and fine-tune rate
+    if (Math.abs(offset) > 0.35 && input.confidence >= 0.72) {
+      this.virtualTimeSec = Math.max(0, this.virtualTimeSec + offset * 0.35);
+    }
+
     // Distinguish 拖音 (hold / singer lagging cleanly with low variance) vs subtle chase
-    if (offset < -0.12 && input.positionVariance <= 0.15) {
-      // Singer is holding a long note: gently pull playbackRate down inside [0.90, 0.96]
-      const desired = Math.max(this.minRate, Math.min(0.96, 1.0 + offset * 0.16));
+    if (offset < -0.1 && input.positionVariance <= 0.2) {
+      const desired = Math.max(this.minRate, Math.min(0.94, 1.0 + offset * 0.24));
       this.targetRate = desired;
-    } else if (offset > 0.12 && input.positionVariance <= 0.25) {
-      // Singer is ahead slightly: gently catch up inside [1.02, 1.10]
-      const desired = Math.min(this.maxRate, Math.max(1.02, 1.0 + offset * 0.14));
+    } else if (offset > 0.1 && input.positionVariance <= 0.28) {
+      const desired = Math.min(this.maxRate, Math.max(1.04, 1.0 + offset * 0.22));
       this.targetRate = desired;
     } else {
-      // Gentle proportional trim around 1.00
-      const trim = 1.0 + offset * 0.08 * (1 + dt * 0);
+      const trim = 1.0 + offset * 0.14;
       this.targetRate = Math.max(this.minRate, Math.min(this.maxRate, trim));
     }
 
@@ -214,16 +261,10 @@ export class LyricFollowStateMachine {
   }
 }
 
-interface MediaAudioChain {
-  ctx: AudioContext;
-  source: MediaElementAudioSourceNode;
-  delayNode: DelayNode;
-  gainNode: GainNode;
-}
-
-// WeakMap prevents InvalidStateError if createMediaElementSource is requested across re-renders
-const mediaAudioChains = new WeakMap<HTMLMediaElement, MediaAudioChain>();
-
+/**
+ * Pure accompaniment playback controller: keeps backing track strictly unaltered at 1.0x speed
+ * with zero WebAudio delay warping while providing clock readbacks for fallback anchoring.
+ */
 export class AccompanimentAudioController {
   private activeMedia: HTMLMediaElement | null = null;
   private lagMs = 120;
@@ -232,37 +273,9 @@ export class AccompanimentAudioController {
     this.activeMedia = el;
     this.lagMs = Math.max(0, Math.min(400, lagMs));
     if (!el) return;
-
     this.applyPreservesPitch(el);
-
-    let chain = mediaAudioChains.get(el);
-    if (!chain && typeof AudioContext !== 'undefined') {
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const ctx = new AudioCtx();
-        const source = ctx.createMediaElementSource(el);
-        const delayNode = ctx.createDelay(1.0);
-        const gainNode = ctx.createGain();
-        delayNode.delayTime.setValueAtTime(this.lagMs / 1000, ctx.currentTime);
-        gainNode.gain.setValueAtTime(1.0, ctx.currentTime);
-        source.connect(delayNode);
-        delayNode.connect(gainNode);
-        gainNode.connect(ctx.destination);
-        chain = { ctx, source, delayNode, gainNode };
-        mediaAudioChains.set(el, chain);
-      } catch {
-        // Element may already be captured or browser restricted Web Audio routing; native playback continues
-      }
-    }
-
-    if (chain) {
-      chain.delayNode.delayTime.setTargetAtTime(
-        this.lagMs / 1000,
-        chain.ctx.currentTime,
-        0.02
-      );
+    if (Math.abs(el.playbackRate - 1.0) > 0.001) {
+      el.playbackRate = 1.0;
     }
   }
 
@@ -278,36 +291,22 @@ export class AccompanimentAudioController {
   }
 
   async resumeContext(): Promise<void> {
-    if (!this.activeMedia) return;
-    const chain = mediaAudioChains.get(this.activeMedia);
-    if (chain && chain.ctx.state === 'suspended') {
-      try {
-        await chain.ctx.resume();
-      } catch {
-        // Ignore gesture policy error
-      }
-    }
+    // Native media playback requires no WebAudio DelayNode resume
   }
 
   setLagMs(lagMs: number): void {
     this.lagMs = Math.max(0, Math.min(400, lagMs));
-    if (!this.activeMedia) return;
-    const chain = mediaAudioChains.get(this.activeMedia);
-    if (chain) {
-      chain.delayNode.delayTime.setTargetAtTime(
-        this.lagMs / 1000,
-        chain.ctx.currentTime,
-        0.02
-      );
-    }
   }
 
-  setPlaybackRate(rate: number): void {
+  getLagMs(): number {
+    return this.lagMs;
+  }
+
+  setPlaybackRate(_rate: number): void {
+    // Accompaniment remains strictly constant at 1.0x speed
     if (!this.activeMedia) return;
-    const clamped = Math.max(0.9, Math.min(1.1, rate));
-    this.applyPreservesPitch(this.activeMedia);
-    if (Math.abs(this.activeMedia.playbackRate - clamped) > 0.002) {
-      this.activeMedia.playbackRate = clamped;
+    if (Math.abs(this.activeMedia.playbackRate - 1.0) > 0.001) {
+      this.activeMedia.playbackRate = 1.0;
     }
   }
 
@@ -338,7 +337,12 @@ export async function decodeAudioTo16kMono(blob: Blob): Promise<{
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const ctx = new AudioCtx();
+  let ctx: AudioContext;
+  try {
+    ctx = new AudioCtx({ sampleRate: 16000 });
+  } catch {
+    ctx = new AudioCtx();
+  }
   try {
     const audioBuf = await ctx.decodeAudioData(arr.slice(0));
     const len = audioBuf.length;
@@ -350,7 +354,7 @@ export async function decodeAudioTo16kMono(blob: Blob): Promise<{
         mono[i] += chData[i] / channels;
       }
     }
-    const pcm16k = downsampleTo16k(mono, audioBuf.sampleRate);
+    const pcm16k = audioBuf.sampleRate === 16000 ? mono : downsampleTo16k(mono, audioBuf.sampleRate);
     return {
       pcm: pcm16k,
       sampleRate: 16000,
@@ -432,7 +436,12 @@ export class LiveLyricFollowEngine {
   private bootstrapStarted = false;
   private presetLoadSeq = 0;
   private cachedModelFiles = new Set<string>();
-  private cacheListeners = new Set<(info: { cachedFiles: string[]; wasmCached: boolean }) => void>();
+  private cacheListeners = new Set<
+    (info: { cachedFiles: string[]; wasmCached: boolean; totalBytes: number }) => void
+  >();
+  private cacheResolveQueue: Array<
+    (info: { cachedFiles: string[]; wasmCached: boolean; totalBytes: number }) => void
+  > = [];
 
   private telemetryListeners = new Set<(t: StateMachineTelemetry) => void>();
   private modelListeners = new Set<(ev: ModelRuntimeStatus) => void>();
@@ -492,7 +501,20 @@ export class LiveLyricFollowEngine {
     w.postMessage({ type: 'check_cache' });
   }
 
-  subscribeCacheStatus(fn: (info: { cachedFiles: string[]; wasmCached: boolean }) => void): () => void {
+  clearBrowserModelCache(): Promise<{ cachedFiles: string[]; wasmCached: boolean; totalBytes: number }> {
+    const w = this.ensureWorker();
+    if (!w) {
+      return Promise.resolve({ cachedFiles: [], wasmCached: false, totalBytes: 0 });
+    }
+    return new Promise((resolve) => {
+      this.cacheResolveQueue.push(resolve);
+      w.postMessage({ type: 'clear_cache' });
+    });
+  }
+
+  subscribeCacheStatus(
+    fn: (info: { cachedFiles: string[]; wasmCached: boolean; totalBytes: number }) => void
+  ): () => void {
     this.cacheListeners.add(fn);
     return () => {
       this.cacheListeners.delete(fn);
@@ -509,8 +531,17 @@ export class LiveLyricFollowEngine {
       const msg = ev.data;
       if (msg.type === 'cache_status') {
         this.cachedModelFiles = new Set(msg.cachedFiles);
+        const info = {
+          cachedFiles: msg.cachedFiles,
+          wasmCached: msg.wasmCached,
+          totalBytes: msg.totalBytes || 0,
+        };
         for (const fn of this.cacheListeners) {
-          fn({ cachedFiles: msg.cachedFiles, wasmCached: msg.wasmCached });
+          fn(info);
+        }
+        while (this.cacheResolveQueue.length > 0) {
+          const resFn = this.cacheResolveQueue.shift();
+          resFn?.(info);
         }
       } else if (msg.type === 'model_progress') {
         this.updateModelStatus({
@@ -519,6 +550,7 @@ export class LiveLyricFollowEngine {
           progress: msg.progress,
           message: msg.message,
           engine: msg.engine,
+          speedBps: msg.speedBps,
         });
       } else if (msg.type === 'model_ready') {
         this.lastWorkerMeta.engine = msg.engine;
@@ -530,6 +562,7 @@ export class LiveLyricFollowEngine {
           presetId: msg.presetId,
           modelName: msg.modelName,
           cached: msg.cached,
+          speedBps: undefined,
         });
         this.checkBrowserCache();
       } else if (msg.type === 'model_error') {
@@ -541,6 +574,7 @@ export class LiveLyricFollowEngine {
           message: msg.error,
           engine: 'builtin',
           cached: false,
+          speedBps: undefined,
         });
       } else if (msg.type === 'offline_progress') {
         this.offlineListeners.get(msg.jobId)?.onProgress?.(msg.progress, msg.message);
@@ -596,10 +630,58 @@ export class LiveLyricFollowEngine {
   }
 
   setSong(song: LyricSong | null): void {
+    const prevId = this.song?.id ?? null;
     this.song = song;
     if (song) {
       this.audioCtrl.setLagMs(song.playbackLagMs);
+      if (song.id !== prevId) {
+        this.stateMachine.reset(0);
+      }
     }
+  }
+
+  getFollowEnabled(): boolean {
+    return this.followEnabled;
+  }
+
+  reportAccompanimentTime(timeSec: number, playing?: boolean): void {
+    this.stateMachine.syncAccompanimentTime(timeSec);
+    if (typeof playing === 'boolean' && playing !== this.playing) {
+      this.playing = playing;
+      if (playing) {
+        this.startLoop();
+      } else {
+        this.stopLoop();
+        this.broadcastTick();
+      }
+    }
+  }
+
+  syncPerformanceContext(song: LyricSong | null, playing: boolean, accompanimentSec: number): void {
+    const songChanged = (song?.id ?? null) !== (this.song?.id ?? null);
+    this.song = song;
+    if (!song) {
+      if (this.playing) {
+        this.playing = false;
+        this.stopLoop();
+      }
+      return;
+    }
+    this.audioCtrl.setLagMs(song.playbackLagMs);
+    if (songChanged) {
+      this.stateMachine.reset(Math.max(0, accompanimentSec));
+    } else {
+      this.stateMachine.syncAccompanimentTime(Math.max(0, accompanimentSec));
+    }
+    if (playing !== this.playing) {
+      this.playing = playing;
+      if (playing) {
+        this.startLoop();
+      } else {
+        this.stopLoop();
+      }
+    }
+    this.broadcastTick();
   }
 
   bindMediaElement(el: HTMLMediaElement | null): void {
@@ -683,6 +765,10 @@ export class LiveLyricFollowEngine {
 
   resumeFollow(): void {
     this.stateMachine.resumeFollow();
+    if (!this.followEnabled) {
+      this.followEnabled = true;
+      void this.startMicCapture().then(() => this.startLiveWorkerLoop());
+    }
     this.broadcastTick();
   }
 
@@ -692,6 +778,7 @@ export class LiveLyricFollowEngine {
     modelFileName?: string;
     serverBaseUrl?: string;
     mirrorUrl?: string;
+    purpose?: ModelPurpose;
   }): void {
     const w = this.ensureWorker();
     if (!w) return;
@@ -722,6 +809,7 @@ export class LiveLyricFollowEngine {
       modelFileName: params.modelFileName,
       serverBaseUrl: params.serverBaseUrl,
       mirrorUrl: params.mirrorUrl,
+      purpose: params.purpose,
     });
   }
 
@@ -835,6 +923,7 @@ export class LiveLyricFollowEngine {
                   progress: number;
                   downloadedBytes: number;
                   totalBytes: number;
+                  speedBps?: number;
                   error?: string;
                 }>;
               };
@@ -864,6 +953,7 @@ export class LiveLyricFollowEngine {
                 presetId,
                 modelName: presetId,
                 cached: false,
+                speedBps: cur.speedBps,
               });
             }
 
@@ -961,10 +1051,12 @@ export class LiveLyricFollowEngine {
       this.lastRafMs = now;
 
       if (this.playing) {
+        if (this.mediaEl && Number.isFinite(this.mediaEl.currentTime)) {
+          this.stateMachine.syncAccompanimentTime(this.mediaEl.currentTime);
+        }
         const nextT = this.stateMachine.advanceTime(dt, true);
-        const snap = this.stateMachine.getSnapshot();
-        this.audioCtrl.setPlaybackRate(snap.playbackRate);
-        if (this.song && nextT >= this.song.durationSec) {
+        this.audioCtrl.setPlaybackRate(1.0);
+        if (this.song && !this.mediaEl && nextT >= this.song.durationSec + 2) {
           this.setPlaying(false);
           return;
         }

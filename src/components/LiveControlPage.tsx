@@ -4,6 +4,8 @@ import {
   ChevronRight,
   Clock,
   Globe,
+  Mic,
+  MicOff,
   MonitorOff,
   Pause,
   Play,
@@ -23,7 +25,10 @@ import {
   ScreenRuntimeReport,
   StandbyConfig,
   formatTimecode,
+  getEffectiveCueDuration,
   getProgramTypeLabel,
+  resolveActiveCueLyricSong,
+  resolvePrimaryTimedLayer,
 } from '../types/program';
 import { syncClient, ConnectionStatus } from '../services/syncClient';
 import { subscribeLyricSongs, subscribeLyricSyncSnapshot } from '../services/lyricStore';
@@ -94,18 +99,43 @@ export function LiveControlPage({
     if (currentIdx < items.length - 1) jumpToCue(currentIdx + 1);
   };
 
-  const pgmCurrentSec = screenReport?.currentSec ?? 0;
-  const pgmDur = screenReport?.effectiveDuration ?? (currentCue?.duration || 0);
+  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
+  const [localPgmSec, setLocalPgmSec] = useState(0);
+  const [localPgmDur, setLocalPgmDur] = useState(0);
+
+  useEffect(() => {
+    setLocalPgmSec(0);
+    setLocalPgmDur(0);
+  }, [currentCue?.id]);
+
+  const hasMatchingScreenReport = Boolean(
+    screenReport &&
+      screenReport.projectId === project.id &&
+      screenReport.cueId === currentCue?.id
+  );
+  const pgmCurrentSec = hasMatchingScreenReport ? screenReport!.currentSec : localPgmSec;
+  const pgmDur =
+    hasMatchingScreenReport && screenReport!.effectiveDuration > 0
+      ? screenReport!.effectiveDuration
+      : localPgmDur > 0
+        ? localPgmDur
+        : getEffectiveCueDuration(currentCue, lyricSongs, project.defaults.imageStayDuration);
   const pgmRemain = Math.max(0, pgmDur - pgmCurrentSec);
 
-  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
   const [lyricSnap, setLyricSnap] = useState<LyricSyncSnapshot | null>(null);
+  const [followEnabled, setFollowEnabled] = useState<boolean>(() =>
+    sharedLyricFollowEngine.getFollowEnabled()
+  );
   const [liveEngineLabel, setLiveEngineLabel] = useState<string>('Qwen3');
   const [cmdSeq, setCmdSeq] = useState(1);
 
   useEffect(() => {
+    sharedLyricFollowEngine.autoBootstrapModel();
     const unsubSongs = subscribeLyricSongs(setLyricSongs);
-    const unsubSnap = subscribeLyricSyncSnapshot(setLyricSnap);
+    const unsubSnap = subscribeLyricSyncSnapshot((snap) => {
+      setLyricSnap(snap);
+      setFollowEnabled(sharedLyricFollowEngine.getFollowEnabled());
+    });
     const unsubModel = sharedLyricFollowEngine.subscribeModelStatus((ev) => {
       if (ev.engine === 'qwen3_aligner' || ev.modelName.includes('Qwen3')) {
         setLiveEngineLabel('Qwen3');
@@ -124,10 +154,16 @@ export function LiveControlPage({
     };
   }, []);
 
-  const activeLyricSong =
-    (lyricSnap?.songId && lyricSongs.find((s) => s.id === lyricSnap.songId)) ||
-    lyricSongs[0] ||
-    null;
+  const activeLyricSong = resolveActiveCueLyricSong(isStandby ? null : currentCue, lyricSongs);
+
+  useEffect(() => {
+    sharedLyricFollowEngine.syncPerformanceContext(
+      activeLyricSong,
+      isPlaying && !isStandby && !liveState.blackout,
+      pgmCurrentSec
+    );
+  }, [activeLyricSong?.id, isPlaying, isStandby, liveState.blackout, pgmCurrentSec]);
+
   const sectionAnchors = activeLyricSong
     ? activeLyricSong.lines
         .map((line, index) => ({ line, index }))
@@ -147,6 +183,18 @@ export function LiveControlPage({
       seq,
       issuedBy: 'director',
     });
+    if (command === 'reset_clock') {
+      onSendLivePatch({ seekTime: 0, seekSeq: Date.now() });
+    } else if (command === 'anchor_jump' && typeof extra?.targetSec === 'number') {
+      onSendLivePatch({ seekTime: extra.targetSec, seekSeq: Date.now() });
+    }
+    setFollowEnabled(sharedLyricFollowEngine.getFollowEnabled());
+  };
+
+  const toggleMicFollow = () => {
+    const next = !followEnabled;
+    setFollowEnabled(next);
+    void sharedLyricFollowEngine.setFollowEnabled(next);
   };
 
   return (
@@ -235,6 +283,7 @@ export function LiveControlPage({
                     isPlaying={false}
                     previewMuted
                     mediaRefreshKey={mediaRefreshKey}
+                    lyricSyncMode="timeline"
                   />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center text-xs text-[#64748B]">
@@ -268,11 +317,23 @@ export function LiveControlPage({
                     defaults={project.defaults}
                     isPlaying={isPlaying}
                     forceFallback={liveState.fallbackActive}
+                    seekRequest={
+                      liveState.seekTime !== undefined && liveState.seekSeq !== undefined
+                        ? { time: liveState.seekTime, seq: liveState.seekSeq }
+                        : null
+                    }
                     brightness={liveState.brightness}
                     fitModeOverride={liveState.fitModeOverride}
                     blackout={liveState.blackout}
                     previewMuted
                     mediaRefreshKey={mediaRefreshKey}
+                    lyricSyncMode="live"
+                    onTimeUpdate={(curr, dur) => {
+                      const driver = resolvePrimaryTimedLayer(currentCue);
+                      const start = driver?.startTime || currentCue.startTime || 0;
+                      setLocalPgmSec(Math.max(0, curr - start));
+                      if (dur > 0) setLocalPgmDur(dur);
+                    }}
                   />
                 )}
               </div>
@@ -507,39 +568,51 @@ export function LiveControlPage({
                   <span className="font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
                     词轴控制 · {activeLyricSong.title}
                   </span>
-                  <div className="flex items-center gap-1.5 font-mono-tabular text-[#64748B] dark:text-[#94A3B8] shrink-0">
-                    <span className="text-[11px] px-1.5 py-0.5 rounded border border-[#E2E8F0] dark:border-[#2D3542]">
-                      {liveEngineLabel}
-                    </span>
-                    <span>
-                      {lyricSnap?.mode === 'following'
-                        ? `跟随 ${(lyricSnap.playbackRate ?? 1).toFixed(2)}x`
-                        : lyricSnap?.mode === 'manual_fallback'
-                          ? '锁定原速'
-                          : '原速'}
-                    </span>
-                  </div>
+                  <span className="font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
+                    {liveEngineLabel} ·{' '}
+                    {lyricSnap?.mode === 'following'
+                      ? '跟随中'
+                      : lyricSnap?.mode === 'manual_fallback'
+                        ? '锁定原速'
+                        : '原速'}
+                  </span>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleMicFollow}
+                    className={`min-h-[44px] px-3 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                      followEnabled
+                        ? 'bg-[#16A34A] border-[#16A34A] text-white'
+                        : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+                    }`}
+                  >
+                    {followEnabled ? (
+                      <Mic className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <MicOff className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{followEnabled ? '跟唱已开' : '开启跟唱'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => issueLyricCommand('force_fallback')}
-                    className="min-h-[44px] px-3 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                    className="min-h-[44px] px-3 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     强制回退
                   </button>
                   <button
                     type="button"
                     onClick={() => issueLyricCommand('resume_follow')}
-                    className="min-h-[44px] px-3 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                    className="min-h-[44px] px-3 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     恢复跟随
                   </button>
                   <button
                     type="button"
                     onClick={() => issueLyricCommand('reset_clock')}
-                    className="min-h-[44px] px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap cursor-pointer"
+                    className="min-h-[44px] px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     重置时钟
                   </button>
@@ -557,7 +630,7 @@ export function LiveControlPage({
                             lineIndex: index,
                           })
                         }
-                        className="min-h-[44px] px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap cursor-pointer"
+                        className="min-h-[44px] px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         {line.sectionLabel}
                       </button>

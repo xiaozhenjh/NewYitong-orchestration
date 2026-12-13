@@ -36,24 +36,36 @@ import {
 import {
   FitMode,
   GlobalDefaults,
+  LyricSong,
+  LyricStylePreset,
   MediaAsset,
   ProgramItem,
   ProgramLayer,
   TransitionType,
+  createAccompanimentLayerIfNeeded,
   createDefaultCropConfig,
   createId,
+  createLayerFromAsset,
   formatDurationCompact,
   formatTimecode,
+  getEffectiveCueDuration,
+  getLayerPlayEndTime,
   getLayerSourceTypeLabel,
+  getLyricSongDurationSec,
   getProgramLayers,
   getProgramTypeLabel,
   getTransitionLabel,
+  hasTimedCueDriver,
+  resolvePrimaryTimedLayer,
+  syncCueItemWithLayers,
 } from '../types/program';
 import { ingestFileToAsset } from '../services/mediaLibraryStore';
 import {
   DiscoveredMediaDevice,
   enumerateVideoAndAudioDevices,
 } from '../services/inputSourceStore';
+import { DEFAULT_LYRIC_COLORS } from '../services/lyricCodec';
+import { subscribeLyricSongs } from '../services/lyricStore';
 import { MediaStage } from './MediaStage';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { saveMediaBlob } from '../services/mediaStore';
@@ -145,6 +157,9 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
 
   // Available hardware video devices for quick hot-swapping in inspector
   const [inspectorDevices, setInspectorDevices] = useState<DiscoveredMediaDevice[]>([]);
+  const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
+
+  useEffect(() => subscribeLyricSongs(setLyricSongs), []);
 
   // Isolated Preview State
   const [previewPlaying, setPreviewPlaying] = useState(false);
@@ -197,28 +212,32 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     setPreviewFallbackTest(false);
     setPreviewNotice(null);
     if (selectedItem) {
-      const layers = getProgramLayers(selectedItem);
-      const vid = layers.find((l) => l.visible && (l.type === 'video' || l.type === 'audio'));
-      if (vid) {
-        const start = vid.startTime || 0;
-        const natural = vid.naturalDuration || selectedItem.duration;
-        const end = vid.endTime > start ? vid.endTime : natural;
+      const driver = resolvePrimaryTimedLayer(selectedItem);
+      const effDur = getEffectiveCueDuration(selectedItem, lyricSongs, defaults.imageStayDuration);
+      if (driver) {
+        const start = driver.startTime || 0;
         setPreviewCurrentSec(start);
-        setPreviewEffectiveDur(Math.max(0.1, end - start));
+        setPreviewEffectiveDur(Math.max(0.1, effDur));
       } else {
         setPreviewCurrentSec(0);
-        setPreviewEffectiveDur(selectedItem.duration);
+        setPreviewEffectiveDur(effDur);
       }
     }
   }, [selectedItem?.id]);
 
-  // Non-video/non-audio timer in isolated preview
+  // Keep effective preview duration updated when linked song/layers change while idle
+  useEffect(() => {
+    if (!selectedItem || previewPlaying) return;
+    const effDur = getEffectiveCueDuration(selectedItem, lyricSongs, defaults.imageStayDuration);
+    if (effDur > 0 && Math.abs(previewEffectiveDur - effDur) > 0.25) {
+      setPreviewEffectiveDur(effDur);
+    }
+  }, [selectedItem, lyricSongs, defaults.imageStayDuration, previewPlaying]);
+
+  // Non-timed (image/ppt/blank/text) timer in isolated preview
   useEffect(() => {
     if (!previewPlaying || !selectedItem) return;
-    const hasMediaTimeDriver = activeLayers.some(
-      (l) => l.visible && (l.type === 'video' || l.type === 'audio')
-    );
-    if (hasMediaTimeDriver) return;
+    if (hasTimedCueDriver(selectedItem)) return;
 
     const dur = Math.max(1, selectedItem.duration);
     const interval = window.setInterval(() => {
@@ -342,43 +361,35 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
   };
 
   const assetToProgramItem = (asset: MediaAsset): ProgramItem => {
-    const isVid = asset.type === 'video';
-    const dur = isVid ? asset.duration || 10 : defaults.imageStayDuration;
-    const layer: ProgramLayer = {
-      id: createId('lyr'),
-      name: asset.name,
-      type: asset.type,
-      assetId: asset.id,
-      mediaId: asset.mediaId,
-      mediaName: asset.fileName,
-      thumbnailDataUrl: asset.thumbnailDataUrl,
-      x: 0,
-      y: 0,
-      width: 100,
-      height: 100,
-      opacity: 100,
-      visible: true,
-      locked: false,
-      fitMode: defaults.fitMode,
-      color: defaults.bgColor,
-      naturalDuration: isVid ? dur : undefined,
-      startTime: 0,
-      endTime: isVid ? dur : 0,
-      loop: false,
-      volume: defaults.volume,
-      muted: false,
-    };
-    return {
+    const isTimed = asset.type === 'video' || asset.type === 'audio' || asset.type === 'song';
+    const dur = isTimed
+      ? asset.duration || asset.songData?.durationSec || 180
+      : defaults.imageStayDuration;
+    const layer = createLayerFromAsset(asset, defaults, true);
+    const layers: ProgramLayer[] = [layer];
+    if (asset.type === 'song') {
+      const accom = createAccompanimentLayerIfNeeded({
+        existingLayers: layers,
+        title: asset.name,
+        mediaId: asset.accompanimentMediaId || asset.mediaId,
+        mediaName: asset.accompanimentMediaName || asset.fileName,
+        durationSec: dur,
+        defaults,
+        assetId: asset.id,
+      });
+      if (accom) layers.push(accom);
+    }
+    const baseItem: ProgramItem = {
       id: createId('cue'),
       name: asset.name,
-      type: asset.type,
+      type: asset.type === 'image' ? 'image' : 'video',
       mediaId: asset.mediaId,
       mediaName: asset.fileName,
       thumbnailDataUrl: asset.thumbnailDataUrl,
       duration: dur,
-      naturalDuration: isVid ? dur : undefined,
+      naturalDuration: isTimed ? dur : undefined,
       startTime: 0,
-      endTime: isVid ? dur : 0,
+      endTime: isTimed ? dur : 0,
       loop: false,
       autoNext: true,
       volume: defaults.volume,
@@ -390,8 +401,9 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
       transitionDuration: defaults.transitionDuration,
       fallbackBgColor: '#000000',
       notes: '',
-      layers: [layer],
+      layers,
     };
+    return syncCueItemWithLayers(baseItem, layers, lyricSongs, defaults);
   };
 
   const handleAddFilesAsCues = async (files: FileList | null) => {
@@ -424,34 +436,29 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
     onRegisterAssets(assets);
 
     const existingLayers = getProgramLayers(selectedItem);
-    const newLayers: ProgramLayer[] = assets.map((asset, i) => {
-      const isVid = asset.type === 'video';
-      const dur = isVid ? asset.duration || 10 : defaults.imageStayDuration;
+    const newLayers: ProgramLayer[] = [];
+    assets.forEach((asset, i) => {
       const isEmptyCanvas = existingLayers.length === 0 && i === 0;
-      return {
-        id: createId('lyr'),
-        name: asset.name,
-        type: asset.type,
-        assetId: asset.id,
-        mediaId: asset.mediaId,
-        mediaName: asset.fileName,
-        thumbnailDataUrl: asset.thumbnailDataUrl,
-        x: isEmptyCanvas ? 0 : Math.min(70, xPct + i * 3),
-        y: isEmptyCanvas ? 0 : Math.min(70, yPct + i * 3),
-        width: isEmptyCanvas ? 100 : 40,
-        height: isEmptyCanvas ? 100 : 40,
-        opacity: 100,
-        visible: true,
-        locked: false,
-        fitMode: defaults.fitMode,
-        color: defaults.bgColor,
-        naturalDuration: isVid ? dur : undefined,
-        startTime: 0,
-        endTime: isVid ? dur : 0,
-        loop: false,
-        volume: defaults.volume,
-        muted: false,
-      };
+      const layer = createLayerFromAsset(asset, defaults, isEmptyCanvas);
+      if (!isEmptyCanvas) {
+        layer.x = Math.min(70, xPct + i * 3);
+        layer.y = Math.min(70, yPct + i * 3);
+        layer.width = 40;
+        layer.height = 40;
+      }
+      newLayers.push(layer);
+      if (asset.type === 'song') {
+        const accom = createAccompanimentLayerIfNeeded({
+          existingLayers: [...newLayers, ...existingLayers],
+          title: asset.name,
+          mediaId: asset.accompanimentMediaId || asset.mediaId,
+          mediaName: asset.accompanimentMediaName || asset.fileName,
+          durationSec: asset.duration || asset.songData?.durationSec,
+          defaults,
+          assetId: asset.id,
+        });
+        if (accom) newLayers.push(accom);
+      }
     });
 
     const combined = [...newLayers, ...existingLayers];
@@ -550,22 +557,33 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
 
   const commitLayersForSelected = (nextLayers: ProgramLayer[]) => {
     if (!selectedItem) return;
-    const primary = nextLayers[0];
-    const patch: Partial<ProgramItem> = {
-      layers: nextLayers,
-    };
-    if (primary) {
-      patch.thumbnailDataUrl = primary.thumbnailDataUrl || selectedItem.thumbnailDataUrl;
-      if (primary.type === 'video') {
-        patch.type = 'video';
-        patch.naturalDuration = primary.naturalDuration;
-        patch.startTime = primary.startTime;
-        patch.endTime = primary.endTime;
-      } else if (selectedItem.type === 'blank' && nextLayers.length > 0) {
-        patch.type = 'image';
-      }
+    const synced = syncCueItemWithLayers(selectedItem, nextLayers, lyricSongs, defaults);
+    if (!synced.thumbnailDataUrl && nextLayers.length > 0) {
+      const thumb = nextLayers.find((l) => l.thumbnailDataUrl)?.thumbnailDataUrl;
+      if (thumb) synced.thumbnailDataUrl = thumb;
     }
-    updateSelectedItem(patch);
+    updateSelectedItem(synced);
+  };
+
+  const handleLayerMetadataDuration = (layerId: string, naturalDuration: number) => {
+    if (!selectedItem || !Number.isFinite(naturalDuration) || naturalDuration <= 0) return;
+    const current = getProgramLayers(selectedItem);
+    const target = current.find((l) => l.id === layerId);
+    if (!target) return;
+    const nextEnd =
+      target.customTrimmed && target.endTime > target.startTime
+        ? Math.min(target.endTime, naturalDuration)
+        : naturalDuration;
+    if (
+      Math.abs((target.naturalDuration || 0) - naturalDuration) <= 0.3 &&
+      Math.abs((target.endTime || 0) - nextEnd) <= 0.3
+    ) {
+      return;
+    }
+    const nextLayers = current.map((l) =>
+      l.id === layerId ? { ...l, naturalDuration, endTime: nextEnd } : l
+    );
+    commitLayersForSelected(nextLayers);
   };
 
   const updateLayer = (layerId: string, patch: Partial<ProgramLayer>) => {
@@ -635,7 +653,26 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
 
   const removeLayer = (layerId: string) => {
     if (!selectedItem) return;
-    const list = getProgramLayers(selectedItem).filter((l) => l.id !== layerId);
+    const current = getProgramLayers(selectedItem);
+    const removed = current.find((l) => l.id === layerId);
+    let list = current.filter((l) => l.id !== layerId);
+    if (removed?.type === 'audio') {
+      list = list.map((l) => {
+        if (l.type !== 'lyric' || !l.lyricConfig) return l;
+        const bound = lyricSongs.find((s) => s.id === l.lyricConfig?.songId) || l.lyricConfig.songSnapshot;
+        const matchesRemovedAudio =
+          (removed.mediaId && (l.mediaId === removed.mediaId || bound?.mediaId === removed.mediaId)) ||
+          (bound?.title && removed.name === `${bound.title} 伴奏`);
+        if (!matchesRemovedAudio) return l;
+        return {
+          ...l,
+          lyricConfig: {
+            ...l.lyricConfig,
+            accompanimentDisabled: true,
+          },
+        };
+      });
+    }
     commitLayersForSelected(list);
     setSelectedLayerId(list[0]?.id || null);
   };
@@ -964,15 +1001,10 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
   };
 
   const computeDisplayDuration = (item: ProgramItem) => {
-    const layers = getProgramLayers(item);
-    const vid = layers.find((l) => l.visible && l.type === 'video');
-    if (vid) {
-      const end = vid.endTime > 0 ? vid.endTime : vid.naturalDuration || item.duration;
-      return formatDurationCompact(Math.max(0, end - vid.startTime));
-    }
-    if (item.type === 'video') {
-      const end = item.endTime > 0 ? item.endTime : item.naturalDuration || item.duration;
-      return formatDurationCompact(Math.max(0, end - item.startTime));
+    if (hasTimedCueDriver(item)) {
+      return formatDurationCompact(
+        getEffectiveCueDuration(item, lyricSongs, defaults.imageStayDuration)
+      );
     }
     return `${item.duration}s`;
   };
@@ -983,13 +1015,28 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
       : selectedItem.transitionType
     : defaults.transitionType;
 
+  const selectedHasTimedDriver = selectedItem ? hasTimedCueDriver(selectedItem) : false;
+
   const primaryVideoLayer =
     activeLayers.find(
       (l) => l.visible && (l.type === 'video' || l.type === 'audio') && l.id === selectedLayerId
     ) ||
-    activeLayers.find((l) => l.visible && l.type === 'video') ||
-    activeLayers.find((l) => l.visible && l.type === 'audio') ||
+    resolvePrimaryTimedLayer(selectedItem, selectedLayerId) ||
     null;
+
+  const primaryTimedLayer =
+    resolvePrimaryTimedLayer(selectedItem, selectedLayerId) ||
+    activeLayers.find((l) => l.visible && l.type === 'lyric') ||
+    null;
+
+  const sliderEffectiveDuration = selectedItem
+    ? Math.max(
+        1,
+        previewEffectiveDur > 0
+          ? previewEffectiveDur
+          : getEffectiveCueDuration(selectedItem, lyricSongs, defaults.imageStayDuration)
+      )
+    : 1;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
@@ -1474,6 +1521,7 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
               forceFallback={previewFallbackTest}
               transitionTrigger={previewTransitionSeq}
               seekRequest={seekReq}
+              lyricSyncMode="timeline"
               editable
               selectedLayerId={selectedLayer?.id || null}
               onSelectLayer={(lid) => {
@@ -1495,8 +1543,11 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
               }}
               onTimeUpdate={(curr, dur) => {
                 setPreviewCurrentSec(curr);
-                setPreviewEffectiveDur(dur);
+                if (dur > 0) {
+                  setPreviewEffectiveDur(dur);
+                }
               }}
+              onLayerMetadataDuration={handleLayerMetadataDuration}
               onEnded={() => setPreviewPlaying(false)}
               onErrorFallback={(msg) => setPreviewNotice(msg)}
             />
@@ -1508,21 +1559,20 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
               <div className="flex items-center gap-3">
                 <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] w-14 shrink-0">
                   {formatTimecode(
-                    primaryVideoLayer
-                      ? Math.max(0, previewCurrentSec - primaryVideoLayer.startTime)
+                    primaryTimedLayer
+                      ? Math.max(0, previewCurrentSec - primaryTimedLayer.startTime)
                       : previewCurrentSec
                   )}
                 </span>
                 <input
                   type="range"
-                  min={primaryVideoLayer ? primaryVideoLayer.startTime : 0}
+                  min={primaryTimedLayer ? primaryTimedLayer.startTime : 0}
                   max={
-                    primaryVideoLayer
+                    primaryTimedLayer
                       ? Math.max(
-                          primaryVideoLayer.startTime + 0.1,
-                          primaryVideoLayer.endTime > 0
-                            ? primaryVideoLayer.endTime
-                            : primaryVideoLayer.naturalDuration || selectedItem.duration
+                          primaryTimedLayer.startTime + 0.5,
+                          primaryTimedLayer.startTime + sliderEffectiveDuration,
+                          getLayerPlayEndTime(primaryTimedLayer)
                         )
                       : Math.max(1, selectedItem.duration)
                   }
@@ -1531,18 +1581,20 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                   onChange={(e) => {
                     const val = Number(e.target.value);
                     setPreviewCurrentSec(val);
-                    if (primaryVideoLayer) {
-                      setSeekReq((prev) => ({
-                        time: val,
-                        seq: (prev?.seq || 0) + 1,
-                        layerId: primaryVideoLayer.id,
-                      }));
-                    }
+                    setSeekReq((prev) => ({
+                      time: val,
+                      seq: (prev?.seq || 0) + 1,
+                      layerId:
+                        primaryTimedLayer &&
+                        (primaryTimedLayer.type === 'video' || primaryTimedLayer.type === 'audio')
+                          ? primaryTimedLayer.id
+                          : undefined,
+                    }));
                   }}
                   className="flex-1 accent-[#2563EB]"
                 />
                 <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] w-14 text-right shrink-0">
-                  {formatTimecode(previewEffectiveDur)}
+                  {formatTimecode(sliderEffectiveDuration)}
                 </span>
               </div>
             )}
@@ -1573,15 +1625,17 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                   disabled={!selectedItem}
                   onClick={() => {
                     setPreviewPlaying(false);
-                    const resetT = primaryVideoLayer ? primaryVideoLayer.startTime : 0;
+                    const resetT = primaryTimedLayer ? primaryTimedLayer.startTime : 0;
                     setPreviewCurrentSec(resetT);
-                    if (primaryVideoLayer) {
-                      setSeekReq((prev) => ({
-                        time: resetT,
-                        seq: (prev?.seq || 0) + 1,
-                        layerId: primaryVideoLayer.id,
-                      }));
-                    }
+                    setSeekReq((prev) => ({
+                      time: resetT,
+                      seq: (prev?.seq || 0) + 1,
+                      layerId:
+                        primaryTimedLayer &&
+                        (primaryTimedLayer.type === 'video' || primaryTimedLayer.type === 'audio')
+                          ? primaryTimedLayer.id
+                          : undefined,
+                    }));
                   }}
                   className="h-9 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
@@ -2072,6 +2126,7 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                                       selectedLayer.startTime + 0.5,
                                       Number(e.target.value) || 0
                                     ),
+                                    customTrimmed: true,
                                   })
                                 }
                                 className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs font-mono-tabular"
@@ -2423,45 +2478,307 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                       )}
 
                       {/* 11. Lyric Layer Settings */}
-                      {selectedLayer.type === 'lyric' && (
-                        <div className="p-4 space-y-3">
-                          <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                            歌词跟随配置
-                          </h3>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            {(
-                              [
-                                { id: 'dual_line', label: '双行提词' },
-                                { id: 'karaoke_center', label: '居中高亮' },
-                                { id: 'bottom_bar', label: '底部字幕' },
-                                { id: 'multi_scroll', label: '多行滚屏' },
-                              ] as const
-                            ).map((preset) => (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() =>
-                                  updateLayer(selectedLayer.id, {
-                                    lyricConfig: {
-                                      songId: selectedLayer.lyricConfig?.songId || '',
-                                      ...selectedLayer.lyricConfig,
-                                      stylePreset: preset.id,
-                                    },
-                                  })
-                                }
-                                className={`h-7 px-2 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
-                                  (selectedLayer.lyricConfig?.stylePreset || 'dual_line') ===
-                                  preset.id
-                                    ? 'bg-[#2563EB] text-white'
-                                    : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
-                                }`}
-                              >
-                                {preset.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
+                      {selectedLayer.type === 'lyric' &&
+                        (() => {
+                          const cfg = selectedLayer.lyricConfig;
+                          const boundSong =
+                            (cfg?.songId && lyricSongs.find((s) => s.id === cfg.songId)) ||
+                            cfg?.songSnapshot ||
+                            null;
+                          const bgTransparent = cfg?.bgTransparent ?? cfg?.colors?.bgTransparent ?? true;
+                          const textStroke = cfg?.textStroke ?? cfg?.colors?.textStroke ?? true;
+                          const bgColor = cfg?.colors?.bg || DEFAULT_LYRIC_COLORS.bg;
+                          const fontSize = cfg?.fontSize || 42;
+                          const pairedAudioLayer =
+                            (boundSong?.mediaId &&
+                              activeLayers.find(
+                                (l) => l.type === 'audio' && l.mediaId === boundSong.mediaId
+                              )) ||
+                            activeLayers.find((l) => l.type === 'audio') ||
+                            null;
+
+                          const bindSongToLyricLayer = (nextSongId: string) => {
+                            const nextSong = lyricSongs.find((s) => s.id === nextSongId) || null;
+                            const nextCfg = {
+                              songId: nextSongId,
+                              stylePreset: (cfg?.stylePreset || 'dual_line') as LyricStylePreset,
+                              fontSize: cfg?.fontSize || 42,
+                              bgTransparent,
+                              textStroke,
+                              accompanimentDisabled: false,
+                              colors: {
+                                ...(cfg?.colors || DEFAULT_LYRIC_COLORS),
+                                bgTransparent,
+                                textStroke,
+                              },
+                              songSnapshot: nextSong || undefined,
+                            };
+                            const dur = Math.max(
+                              1,
+                              getLyricSongDurationSec(nextSong) || selectedItem.duration || defaults.imageStayDuration
+                            );
+                            const currentLayers = getProgramLayers(selectedItem);
+                            let updatedLayers = currentLayers.map((l) =>
+                              l.id === selectedLayer.id
+                                ? {
+                                    ...l,
+                                    name: nextSong ? `${nextSong.title} 歌词` : l.name,
+                                    mediaId: nextSong?.mediaId || l.mediaId,
+                                    mediaName: nextSong?.mediaName || l.mediaName,
+                                    lyricConfig: nextCfg,
+                                    naturalDuration: nextSong ? dur : l.naturalDuration,
+                                    endTime: nextSong ? dur : l.endTime,
+                                  }
+                                : l
+                            );
+                            if (nextSong?.mediaId) {
+                              const acc = createAccompanimentLayerIfNeeded({
+                                existingLayers: updatedLayers,
+                                title: nextSong.title,
+                                mediaId: nextSong.mediaId,
+                                mediaName: nextSong.mediaName,
+                                durationSec: dur,
+                                defaults,
+                              });
+                              if (acc) {
+                                updatedLayers = [...updatedLayers, acc];
+                              }
+                            }
+                            commitLayersForSelected(updatedLayers);
+                          };
+
+                          return (
+                            <div className="p-4 space-y-3">
+                              <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                                歌词跟随配置
+                              </h3>
+
+                              <div>
+                                <label className="block text-[11px] text-[#475569] dark:text-[#94A3B8] mb-1">
+                                  绑定曲目词轴
+                                </label>
+                                <select
+                                  value={cfg?.songId || ''}
+                                  onChange={(e) => bindSongToLyricLayer(e.target.value)}
+                                  className="w-full h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs"
+                                >
+                                  <option value="">选择歌词曲目</option>
+                                  {lyricSongs.map((s) => (
+                                    <option key={s.id} value={s.id}>
+                                      {s.title}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {(
+                                  [
+                                    { id: 'dual_line', label: '双行提词' },
+                                    { id: 'karaoke_center', label: '居中高亮' },
+                                    { id: 'bottom_bar', label: '底部字幕' },
+                                    { id: 'multi_scroll', label: '多行滚屏' },
+                                  ] as const
+                                ).map((preset) => (
+                                  <button
+                                    key={preset.id}
+                                    type="button"
+                                    onClick={() =>
+                                      updateLayer(selectedLayer.id, {
+                                        lyricConfig: {
+                                          songId: cfg?.songId || '',
+                                          ...cfg,
+                                          stylePreset: preset.id,
+                                        },
+                                      })
+                                    }
+                                    className={`h-7 px-2 rounded text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                                      (cfg?.stylePreset || 'dual_line') === preset.id
+                                        ? 'bg-[#2563EB] text-white'
+                                        : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
+                                    }`}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between text-xs">
+                                  <span className="text-[#475569] dark:text-[#94A3B8]">基准字号</span>
+                                  <span className="font-mono-tabular">{fontSize}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={20}
+                                  max={72}
+                                  step={1}
+                                  value={fontSize}
+                                  onChange={(e) =>
+                                    updateLayer(selectedLayer.id, {
+                                      lyricConfig: {
+                                        songId: cfg?.songId || '',
+                                        ...cfg,
+                                        fontSize: Number(e.target.value),
+                                      },
+                                    })
+                                  }
+                                  className="w-full accent-[#2563EB]"
+                                />
+                              </div>
+
+                              <div className="space-y-2 pt-1 border-t border-[#E2E8F0] dark:border-[#2D3542]">
+                                <label className="flex items-center justify-between text-xs cursor-pointer">
+                                  <span className="text-[#0F172A] dark:text-[#F3F4F6]">透明背景</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={bgTransparent}
+                                    onChange={(e) => {
+                                      const nextTrans = e.target.checked;
+                                      updateLayer(selectedLayer.id, {
+                                        lyricConfig: {
+                                          songId: cfg?.songId || '',
+                                          ...cfg,
+                                          bgTransparent: nextTrans,
+                                          colors: {
+                                            ...(cfg?.colors || DEFAULT_LYRIC_COLORS),
+                                            bgTransparent: nextTrans,
+                                          },
+                                        },
+                                      });
+                                    }}
+                                    className="w-4 h-4 accent-[#2563EB]"
+                                  />
+                                </label>
+
+                                {!bgTransparent && (
+                                  <div className="flex items-center justify-between text-xs">
+                                    <span className="text-[#475569] dark:text-[#94A3B8]">填充底色</span>
+                                    <input
+                                      type="color"
+                                      value={bgColor}
+                                      onChange={(e) =>
+                                        updateLayer(selectedLayer.id, {
+                                          lyricConfig: {
+                                            songId: cfg?.songId || '',
+                                            ...cfg,
+                                            colors: {
+                                              ...(cfg?.colors || DEFAULT_LYRIC_COLORS),
+                                              bg: e.target.value,
+                                              bgTransparent: false,
+                                            },
+                                          },
+                                        })
+                                      }
+                                      className="w-7 h-7 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-transparent cursor-pointer"
+                                    />
+                                  </div>
+                                )}
+
+                                <label className="flex items-center justify-between text-xs cursor-pointer">
+                                  <span className="text-[#0F172A] dark:text-[#F3F4F6]">清晰描边</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={textStroke}
+                                    onChange={(e) => {
+                                      const nextStroke = e.target.checked;
+                                      updateLayer(selectedLayer.id, {
+                                        lyricConfig: {
+                                          songId: cfg?.songId || '',
+                                          ...cfg,
+                                          textStroke: nextStroke,
+                                          colors: {
+                                            ...(cfg?.colors || DEFAULT_LYRIC_COLORS),
+                                            textStroke: nextStroke,
+                                          },
+                                        },
+                                      });
+                                    }}
+                                    className="w-4 h-4 accent-[#2563EB]"
+                                  />
+                                </label>
+                              </div>
+
+                              {(pairedAudioLayer || boundSong?.mediaId) && (
+                                <div className="space-y-2 pt-2 border-t border-[#E2E8F0] dark:border-[#2D3542]">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                                      伴奏音轨
+                                    </span>
+                                    {pairedAudioLayer ? (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateLayer(pairedAudioLayer.id, {
+                                            muted: !pairedAudioLayer.muted,
+                                            visible: true,
+                                          })
+                                        }
+                                        className={`h-7 px-2.5 rounded border text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+                                          pairedAudioLayer.muted
+                                            ? 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#64748B]'
+                                            : 'border-[#16A34A] bg-[#16A34A] text-white'
+                                        }`}
+                                      >
+                                        {pairedAudioLayer.muted ? (
+                                          <VolumeX className="w-3.5 h-3.5 shrink-0" />
+                                        ) : (
+                                          <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                                        )}
+                                        <span>{pairedAudioLayer.muted ? '伴奏静音' : '伴奏已开'}</span>
+                                      </button>
+                                    ) : (
+                                      boundSong?.mediaId && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const currentLayers = getProgramLayers(selectedItem).map((l) =>
+                                              l.id === selectedLayer.id && l.lyricConfig
+                                                ? {
+                                                    ...l,
+                                                    lyricConfig: {
+                                                      ...l.lyricConfig,
+                                                      accompanimentDisabled: false,
+                                                    },
+                                                  }
+                                                : l
+                                            );
+                                            const acc = createAccompanimentLayerIfNeeded({
+                                              existingLayers: currentLayers,
+                                              title: boundSong.title,
+                                              mediaId: boundSong.mediaId,
+                                              mediaName: boundSong.mediaName,
+                                              durationSec: getLyricSongDurationSec(boundSong),
+                                              defaults,
+                                            });
+                                            commitLayersForSelected(acc ? [...currentLayers, acc] : currentLayers);
+                                          }}
+                                          className="h-7 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                                        >
+                                          附带伴奏
+                                        </button>
+                                      )
+                                    )}
+                                  </div>
+                                  {pairedAudioLayer && !pairedAudioLayer.muted && (
+                                    <input
+                                      type="range"
+                                      min={0}
+                                      max={100}
+                                      value={pairedAudioLayer.volume}
+                                      onChange={(e) =>
+                                        updateLayer(pairedAudioLayer.id, {
+                                          volume: Number(e.target.value),
+                                        })
+                                      }
+                                      className="w-full accent-[#2563EB]"
+                                    />
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                     </>
                   )
                 ) : (
@@ -2483,7 +2800,22 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                         />
                       </div>
 
-                      {!primaryVideoLayer && (
+                      {selectedHasTimedDriver ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                            节目时长
+                          </span>
+                          <span className="text-xs font-mono-tabular font-medium text-[#0F172A] dark:text-[#F3F4F6]">
+                            {formatTimecode(
+                              getEffectiveCueDuration(
+                                selectedItem,
+                                lyricSongs,
+                                defaults.imageStayDuration
+                              )
+                            )}
+                          </span>
+                        </div>
+                      ) : (
                         <div>
                           <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1">
                             停留时长（秒）
