@@ -45,8 +45,9 @@ export type RibbonTab = 'home' | 'insert' | 'transition' | 'show';
 
 interface RibbonBarProps {
   activeProjectName: string | null;
-  activeSubPage?: 'studio' | 'lyrics';
-  onSwitchSubPage?: (page: 'studio' | 'lyrics') => void;
+  activeSubPage?: 'studio' | 'lyrics' | 'tasks';
+  onSwitchSubPage?: (page: 'studio' | 'lyrics' | 'tasks') => void;
+  activeTaskCount?: number;
   theme: ThemeMode;
   onToggleTheme: () => void;
   // File Menu actions
@@ -107,6 +108,7 @@ export function RibbonBar({
   activeProjectName,
   activeSubPage = 'studio',
   onSwitchSubPage,
+  activeTaskCount = 0,
   theme,
   onToggleTheme,
   onNewProjectModal,
@@ -446,19 +448,34 @@ export function RibbonBar({
         {/* Right: Subpage Switcher, Connection, Mode Switch, Live Broadcast & Theme */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {onSwitchSubPage && (
-            <button
-              type="button"
-              onClick={() =>
-                onSwitchSubPage(activeSubPage === 'lyrics' ? 'studio' : 'lyrics')
-              }
-              className={`h-7 px-2.5 rounded border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                activeSubPage === 'lyrics'
-                  ? 'border-[#2563EB] bg-[#2563EB] text-white'
-                  : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6]'
-              }`}
-            >
-              {activeSubPage === 'lyrics' ? '返回编排' : '词轴'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  onSwitchSubPage(activeSubPage === 'lyrics' ? 'studio' : 'lyrics')
+                }
+                className={`h-7 px-2.5 rounded border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeSubPage === 'lyrics'
+                    ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                    : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6]'
+                }`}
+              >
+                {activeSubPage === 'lyrics' ? '返回编排' : '词轴'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onSwitchSubPage(activeSubPage === 'tasks' ? 'studio' : 'tasks')
+                }
+                className={`h-7 px-2.5 rounded border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeSubPage === 'tasks'
+                    ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                    : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-[#0F172A] dark:text-[#F3F4F6]'
+                }`}
+              >
+                {activeTaskCount > 0 ? `后台任务 · ${activeTaskCount}` : '后台任务'}
+              </button>
+            </>
           )}
           <button
             type="button"

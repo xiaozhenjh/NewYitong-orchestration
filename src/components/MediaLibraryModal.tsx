@@ -28,6 +28,7 @@ interface MediaLibraryModalProps {
   onDeleteAsset: (id: string) => void;
   onAddLayerToCurrent: (asset: MediaAsset) => void;
   onCreateProgramFromAsset: (asset: MediaAsset) => void;
+  onTranscodeAsset?: (asset: MediaAsset) => void;
 }
 
 export function MediaLibraryModal({
@@ -40,6 +41,7 @@ export function MediaLibraryModal({
   onDeleteAsset,
   onAddLayerToCurrent,
   onCreateProgramFromAsset,
+  onTranscodeAsset,
 }: MediaLibraryModalProps) {
   const [filterType, setFilterType] = useState<'all' | MediaAssetType>('all');
   const [search, setSearch] = useState('');
@@ -329,6 +331,15 @@ export function MediaLibraryModal({
                           <Plus className="w-3 h-3" />
                           <span>建节目</span>
                         </button>
+                        {asset.type === 'video' && onTranscodeAsset && (
+                          <button
+                            type="button"
+                            onClick={() => onTranscodeAsset(asset)}
+                            className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#FFFFFF] dark:bg-[#222832] hover:border-[#2563EB] text-[11px] font-medium flex items-center justify-center whitespace-nowrap cursor-pointer"
+                          >
+                            转码
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>

@@ -55,12 +55,70 @@ export interface ScreenRuntimeReport {
   updatedAt: string;
 }
 
+export interface NodeComputeCapability {
+  clientId: string;
+  label: string;
+  mode: AppMode;
+  modelsLoaded: string[];
+  canTranscode: boolean;
+  activeTasks: number;
+  cpuScore?: number;
+}
+
 export interface PeerInfo {
   clientId: string;
   mode: AppMode;
   label: string;
   connectedAt: string;
+  capabilities?: NodeComputeCapability;
 }
+
+export type DistributedTaskType = 'align_offline' | 'transcode_compat';
+
+export type DistributedTaskStatus =
+  | 'pending'
+  | 'transferring'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'canceled';
+
+export type DistributedTaskTransport = 'webrtc' | 'server_relay' | 'local';
+
+export interface DistributedTask {
+  id: string;
+  type: DistributedTaskType;
+  title: string;
+  initiatorClientId: string;
+  initiatorLabel: string;
+  assignedNodeId: string | null;
+  assignedNodeLabel: string | null;
+  status: DistributedTaskStatus;
+  progress: number;
+  stageMessage: string;
+  transport?: DistributedTaskTransport;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  error?: string;
+  payload: {
+    songId?: string;
+    songTitle?: string;
+    song?: LyricSong;
+    mediaId?: string;
+    fileName?: string;
+    modelPresetId?: string;
+    targetFormat?: string;
+  };
+  result?: {
+    lines?: LyricLine[];
+    usedModelName?: string;
+    engine?: string;
+    compatStoredName?: string;
+    outputUrl?: string;
+  };
+}
+
 
 export const DEFAULT_STANDBY_CONFIG: StandbyConfig = {
   bgColor: '#0B0E14',
@@ -159,6 +217,7 @@ export interface LyricCharNode {
   searchWindowSec: number;
   pronunciation?: string;
   held?: boolean;
+  skipAlignment?: boolean;
 }
 
 export interface LyricLine {
@@ -167,6 +226,7 @@ export interface LyricLine {
   endSec: number;
   sectionLabel?: string;
   allowSkip?: boolean;
+  skipAlignment?: boolean;
   chars: LyricCharNode[];
 }
 

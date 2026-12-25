@@ -416,7 +416,7 @@ export class LiveLyricFollowEngine {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<ModelPreferences>;
         return {
-          autoLoad: parsed.autoLoad !== false,
+          autoLoad: parsed.autoLoad === true,
           presetId:
             parsed.presetId === 'qwen3-aligner-q4' ||
             parsed.presetId === 'whisperx-wav2vec2-zh' ||
@@ -430,7 +430,7 @@ export class LiveLyricFollowEngine {
     } catch {
       // Ignore storage read failure
     }
-    return { autoLoad: true, presetId: 'qwen3-aligner-q4' };
+    return { autoLoad: false, presetId: 'qwen3-aligner-q4' };
   })();
 
   private bootstrapStarted = false;
@@ -439,6 +439,7 @@ export class LiveLyricFollowEngine {
   private cacheListeners = new Set<
     (info: { cachedFiles: string[]; wasmCached: boolean; totalBytes: number }) => void
   >();
+  private capabilityListeners = new Set<(presets: ModelPresetId[]) => void>();
   private cacheResolveQueue: Array<
     (info: { cachedFiles: string[]; wasmCached: boolean; totalBytes: number }) => void
   > = [];
@@ -464,10 +465,26 @@ export class LiveLyricFollowEngine {
     });
   }
 
+  private notifyCapabilityChange(): void {
+    const presets = this.getAvailableModelPresets();
+    for (const fn of this.capabilityListeners) {
+      try {
+        fn(presets);
+      } catch {
+        // Ignore listener errors
+      }
+    }
+  }
+
   private updateModelStatus(next: ModelRuntimeStatus): void {
+    const prevStage = this.modelStatusState.stage;
+    const prevPreset = this.modelStatusState.presetId;
     this.modelStatusState = next;
     for (const fn of this.modelListeners) {
       fn(next);
+    }
+    if (next.stage !== prevStage || next.presetId !== prevPreset) {
+      this.notifyCapabilityChange();
     }
   }
 
@@ -493,6 +510,73 @@ export class LiveLyricFollowEngine {
 
   getCachedModelFiles(): string[] {
     return Array.from(this.cachedModelFiles);
+  }
+
+  getAvailableModelPresets(): ModelPresetId[] {
+    const presetFiles: Record<Exclude<ModelPresetId, 'builtin'>, string[]> = {
+      'qwen3-aligner-q4': ['qwen3-aligner-q4.onnx', 'qwen3-aligner-vocab.json'],
+      'whisperx-wav2vec2-zh': ['whisperx-wav2vec2-zh.onnx', 'whisperx-wav2vec2-vocab.json'],
+      'silero-vad-v5': ['silero-vad-v5.onnx'],
+      'wenet-ctc-zh': [
+        'wenet-ctc-encoder.int8.onnx',
+        'wenet-ctc-head.int8.onnx',
+        'wenet-ctc-tokens.txt',
+      ],
+    };
+
+    const available = new Set<ModelPresetId>();
+    const activePreset = this.modelStatusState.presetId;
+    if (
+      this.modelStatusState.stage === 'ready' &&
+      activePreset &&
+      activePreset !== 'builtin' &&
+      activePreset !== 'custom'
+    ) {
+      available.add(activePreset);
+    }
+
+    (Object.keys(presetFiles) as Array<Exclude<ModelPresetId, 'builtin'>>).forEach((presetId) => {
+      const files = presetFiles[presetId];
+      // Consider cached when primary ONNX file is cached in browser storage
+      if (files[0] && this.cachedModelFiles.has(files[0])) {
+        available.add(presetId);
+      }
+    });
+
+    return Array.from(available);
+  }
+
+  hasLocalPreset(presetId: ModelPresetId): boolean {
+    if (presetId === 'builtin') return true;
+    return this.getAvailableModelPresets().includes(presetId);
+  }
+
+  loadLocalPresetIfCached(presetId: ModelPresetId, serverUrl?: string): boolean {
+    if (presetId === 'builtin') {
+      if (this.modelStatusState.presetId !== 'builtin' || this.modelStatusState.stage !== 'ready') {
+        this.initModel({ source: 'builtin', presetId: 'builtin' });
+      }
+      return true;
+    }
+    if (this.modelStatusState.stage === 'ready' && this.modelStatusState.presetId === presetId) {
+      return true;
+    }
+    if (!this.hasLocalPreset(presetId)) {
+      return false;
+    }
+    this.initModel({
+      source: 'preset',
+      presetId,
+      serverBaseUrl: normalizeServerUrl(serverUrl || ''),
+    });
+    return true;
+  }
+
+  subscribeCapabilityChange(fn: (presets: ModelPresetId[]) => void): () => void {
+    this.capabilityListeners.add(fn);
+    return () => {
+      this.capabilityListeners.delete(fn);
+    };
   }
 
   checkBrowserCache(): void {
@@ -539,6 +623,7 @@ export class LiveLyricFollowEngine {
         for (const fn of this.cacheListeners) {
           fn(info);
         }
+        this.notifyCapabilityChange();
         while (this.cacheResolveQueue.length > 0) {
           const resFn = this.cacheResolveQueue.shift();
           resFn?.(info);

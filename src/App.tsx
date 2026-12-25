@@ -3,6 +3,7 @@ import {
   AppMode,
   DEFAULT_LIVE_CONTROL_STATE,
   DEFAULT_STANDBY_CONFIG,
+  DistributedTask,
   GlobalDefaults,
   InputSource,
   LiveControlState,
@@ -82,7 +83,10 @@ import { MediaLibraryModal } from './components/MediaLibraryModal';
 import { AssetPickerDrawer } from './components/AssetPickerDrawer';
 import { InputSourcePanel } from './components/InputSourcePanel';
 import { LyricTimelinePage } from './components/LyricTimelinePage';
+import { TaskQueuePage } from './components/TaskQueuePage';
 import { ModelManagerModal, ModelManagerTab } from './components/ModelManagerModal';
+import { distributedTaskWorker } from './services/distributedTaskWorker';
+import { getMediaRecord } from './services/mediaStore';
 import {
   applyIncomingLyricSnapshot,
   deleteLyricSong,
@@ -145,6 +149,7 @@ export default function App() {
     syncClient.getBluetoothState()
   );
   const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [tasks, setTasks] = useState<DistributedTask[]>([]);
   const [standbyConfig, setStandbyConfig] = useState<StandbyConfig>(() => loadSavedStandby());
   const [liveState, setLiveState] = useState<LiveControlState>(DEFAULT_LIVE_CONTROL_STATE);
   const [screenReport, setScreenReport] = useState<ScreenRuntimeReport | null>(null);
@@ -152,7 +157,9 @@ export default function App() {
   const [burstNotice, setBurstNotice] = useState<string | null>(null);
 
   // Start on Projects screen when no project is active
-  const [viewMode, setViewMode] = useState<'projects' | 'studio' | 'lyrics' | 'rehearsal' | 'live'>('projects');
+  const [viewMode, setViewMode] = useState<
+    'projects' | 'studio' | 'lyrics' | 'tasks' | 'rehearsal' | 'live'
+  >('projects');
   const [rehearsalStartIndex, setRehearsalStartIndex] = useState(0);
 
   // Studio selection & multi-select state
@@ -195,6 +202,8 @@ export default function App() {
   inputSourcesRef.current = inputSources;
   const appModeRef = useRef(appMode);
   appModeRef.current = appMode;
+  const serverUrlRef = useRef(serverUrl);
+  serverUrlRef.current = serverUrl;
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
 
@@ -382,6 +391,20 @@ export default function App() {
 
   useEffect(() => {
     return syncClient.subscribeBluetoothState(setBluetoothState);
+  }, []);
+
+  useEffect(() => {
+    const unsubTasks = syncClient.subscribeTasks(setTasks);
+    const unsubTaskEvents = syncClient.subscribeTaskEvents((ev) => {
+      if (ev.type === 'completed' && ev.task?.type === 'transcode_compat') {
+        setMediaRefreshKey((k) => k + 1);
+      }
+    });
+    distributedTaskWorker.start(() => serverUrlRef.current);
+    return () => {
+      unsubTasks();
+      unsubTaskEvents();
+    };
   }, []);
 
   useEffect(() => {
@@ -1332,8 +1355,61 @@ export default function App() {
 
   const isStudioVisible = Boolean(activeProject && viewMode === 'studio');
   const isLyricsVisible = viewMode === 'lyrics';
+  const isTasksVisible = viewMode === 'tasks';
   const isRehearsalVisible = Boolean(activeProject && viewMode === 'rehearsal');
   const isLiveVisible = Boolean(activeProject && viewMode === 'live');
+  const activeTaskCount = tasks.filter(
+    (t) => t.status === 'pending' || t.status === 'transferring' || t.status === 'running'
+  ).length;
+
+  const handleDispatchTranscodeAsset = async (asset: MediaAsset) => {
+    if (!asset.mediaId) return;
+    const myId = syncClient.getClientId();
+    const candidates = peers
+      .filter((p) => p.capabilities?.canTranscode !== false)
+      .sort((a, b) => (a.capabilities?.activeTasks ?? 0) - (b.capabilities?.activeTasks ?? 0));
+    const chosen = candidates[0]?.clientId || myId;
+    const isLocal = chosen === myId;
+    const p2pReady = !isLocal && syncClient.getP2pPeerStatus(chosen) === 'connected';
+
+    const created = await syncClient.createTask({
+      type: 'transcode_compat',
+      title: `${asset.name || asset.fileName} · 转码`,
+      assignedNodeId: chosen,
+      transport: isLocal ? 'local' : p2pReady ? 'webrtc' : 'server_relay',
+      payload: {
+        mediaId: asset.mediaId,
+        fileName: asset.fileName,
+      },
+    });
+
+    if (!created) {
+      showToast('创建转码任务失败，请检查连接');
+      return;
+    }
+
+    if (!isLocal) {
+      const rec = await getMediaRecord(asset.mediaId);
+      if (rec?.blob) {
+        const sentP2p = await syncClient.sendTaskBlobToPeer(
+          chosen,
+          created.id,
+          asset.fileName,
+          rec.mimeType || asset.mimeType || 'video/mp4',
+          rec.blob
+        );
+        if (!sentP2p) {
+          syncClient.reportTaskProgress(created.id, {
+            transport: 'server_relay',
+            stageMessage: '经服务器中继传输...',
+          });
+          await syncClient.relayTaskBlobToServer(created.id, rec.blob, asset.fileName);
+        }
+      }
+    }
+
+    showToast('已加入后台转码队列');
+  };
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F8FAFC] text-[#0F172A] dark:bg-[#111418] dark:text-[#F3F4F6]">
@@ -1352,10 +1428,13 @@ export default function App() {
       {!isRehearsalVisible && !isLiveVisible && (
         <RibbonBar
           activeProjectName={isStudioVisible && activeProject ? activeProject.name : null}
-          activeSubPage={isLyricsVisible ? 'lyrics' : 'studio'}
+          activeSubPage={isTasksVisible ? 'tasks' : isLyricsVisible ? 'lyrics' : 'studio'}
+          activeTaskCount={activeTaskCount}
           onSwitchSubPage={(page) => {
             if (page === 'lyrics') {
               setViewMode('lyrics');
+            } else if (page === 'tasks') {
+              setViewMode('tasks');
             } else {
               setViewMode(activeProject ? 'studio' : 'projects');
             }
@@ -1447,12 +1526,26 @@ export default function App() {
         />
       )}
 
-      {isLyricsVisible ? (
+      {isTasksVisible ? (
+        <TaskQueuePage
+          tasks={tasks}
+          peers={peers}
+          onBack={() => setViewMode(activeProject ? 'studio' : 'projects')}
+          onOpenModelManager={() => {
+            setModelManagerTab('presets');
+            setModelManagerOpen(true);
+          }}
+          onShowToast={showToast}
+        />
+      ) : isLyricsVisible ? (
         <LyricTimelinePage
           mediaAssets={mediaAssets}
           serverUrl={serverUrl}
           hasActiveProject={Boolean(activeProject)}
           hasSelectedProgram={Boolean(selectedId || activeProject?.items.length)}
+          peers={peers}
+          tasks={tasks}
+          onOpenTasksPage={() => setViewMode('tasks')}
           onPlaceLyricLayer={handlePlaceLyricLayer}
           onShowToast={showToast}
           onOpenModelManager={(tab = 'presets') => {
@@ -1577,6 +1670,7 @@ export default function App() {
         onDeleteAsset={handleDeleteAsset}
         onAddLayerToCurrent={handleAddLayerFromAsset}
         onCreateProgramFromAsset={handleCreateProgramFromAsset}
+        onTranscodeAsset={(asset) => void handleDispatchTranscodeAsset(asset)}
       />
 
       <AssetPickerDrawer

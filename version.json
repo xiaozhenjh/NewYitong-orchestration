@@ -1,6 +1,6 @@
 {
-  "version": "1.3.19",
-  "latestVersion": "1.3.19",
-  "releaseNotes": "适配新艺通 OS 环境感知与启动台通信桥，在大屏模式下隐藏全屏切换按钮并提供返回启动台的退出入口。",
+  "version": "1.3.23",
+  "latestVersion": "1.3.23",
+  "releaseNotes": "新增继承LRC导入功能，可按行时间和行数智能匹配已有曲目并继承逐字时间轴。",
   "downloadUrl": ""
 }

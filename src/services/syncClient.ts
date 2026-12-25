@@ -1,11 +1,16 @@
 import {
   AppMode,
+  DistributedTask,
+  DistributedTaskStatus,
+  DistributedTaskTransport,
+  DistributedTaskType,
   InputSource,
   LiveControlState,
   LyricControlCommand,
   LyricSong,
   LyricSyncSnapshot,
   MediaAsset,
+  NodeComputeCapability,
   PeerInfo,
   Project,
   ScreenRuntimeReport,
@@ -45,6 +50,7 @@ export interface SyncCallbacks {
     liveState: LiveControlState;
     peers: PeerInfo[];
     lastScreenReport: ScreenRuntimeReport | null;
+    tasks?: DistributedTask[];
   }) => void;
   onProjectsSync?: (projects: Project[]) => void;
   onAssetsSync?: (assets: MediaAsset[]) => void;
@@ -55,10 +61,31 @@ export interface SyncCallbacks {
   onPeersUpdate?: (peers: PeerInfo[]) => void;
   onScreenTelemetry?: (report: ScreenRuntimeReport) => void;
   onBurstMediaReceived?: (mediaId: string, fileName: string) => void;
+  onTasksSync?: (tasks: DistributedTask[]) => void;
+}
+
+export interface IncomingTaskBlob {
+  taskId: string;
+  fileName: string;
+  mimeType: string;
+  blob: Blob;
+}
+
+export interface TaskLifecycleEvent {
+  type: 'created' | 'progress' | 'completed' | 'failed' | 'canceled' | 'sync';
+  task?: DistributedTask;
+  tasks: DistributedTask[];
 }
 
 interface IncomingBurstTransfer {
   mediaId: string;
+  fileName: string;
+  mimeType: string;
+  chunks: ArrayBuffer[];
+}
+
+interface IncomingTaskTransfer {
+  taskId: string;
   fileName: string;
   mimeType: string;
   chunks: ArrayBuffer[];
@@ -69,6 +96,7 @@ interface PeerRtcSession {
   pc: RTCPeerConnection;
   dc: RTCDataChannel | null;
   incoming: IncomingBurstTransfer | null;
+  incomingTask: IncomingTaskTransfer | null;
 }
 
 export async function testServerConnection(serverUrl: string): Promise<{
@@ -147,6 +175,7 @@ export async function uploadMediaToServer(
         'Content-Type': blob.type || 'application/octet-stream',
         'X-Media-Id': mediaId,
         'X-File-Name': encodeURIComponent(fileName),
+        'X-Client-Id': getOrCreateClientId(),
       },
       body: blob,
     });
@@ -198,6 +227,17 @@ export class XinyitongSyncClient {
   private latestStandbySnapshot: StandbyConfig | null = null;
   private latestLiveSnapshot: LiveControlState | null = null;
   private p2pChangeListeners = new Set<() => void>();
+  private peers: PeerInfo[] = [];
+  private tasks: DistributedTask[] = [];
+  private localCapabilities: Omit<NodeComputeCapability, 'clientId' | 'mode' | 'label'> = {
+    modelsLoaded: [],
+    canTranscode:
+      typeof MediaRecorder !== 'undefined' && typeof HTMLCanvasElement !== 'undefined',
+    activeTasks: 0,
+  };
+  private taskListeners = new Set<(tasks: DistributedTask[]) => void>();
+  private taskEventListeners = new Set<(ev: TaskLifecycleEvent) => void>();
+  private incomingTaskBlobListeners = new Set<(data: IncomingTaskBlob) => void>();
 
   constructor() {
     bluetoothTransport.subscribeState((state) => {
@@ -340,6 +380,95 @@ export class XinyitongSyncClient {
     };
   }
 
+  subscribeTasks(listener: (tasks: DistributedTask[]) => void): () => void {
+    this.taskListeners.add(listener);
+    listener(this.tasks);
+    return () => {
+      this.taskListeners.delete(listener);
+    };
+  }
+
+  subscribeTaskEvents(listener: (ev: TaskLifecycleEvent) => void): () => void {
+    this.taskEventListeners.add(listener);
+    return () => {
+      this.taskEventListeners.delete(listener);
+    };
+  }
+
+  subscribeIncomingTaskBlobs(listener: (data: IncomingTaskBlob) => void): () => void {
+    this.incomingTaskBlobListeners.add(listener);
+    return () => {
+      this.incomingTaskBlobListeners.delete(listener);
+    };
+  }
+
+  getPeers(): PeerInfo[] {
+    return this.peers;
+  }
+
+  getTasks(): DistributedTask[] {
+    return this.tasks;
+  }
+
+  private emitTasks(type: TaskLifecycleEvent['type'], task?: DistributedTask): void {
+    this.callbacks.onTasksSync?.(this.tasks);
+    for (const listener of this.taskListeners) {
+      try {
+        listener(this.tasks);
+      } catch {
+        // Ignore
+      }
+    }
+    for (const listener of this.taskEventListeners) {
+      try {
+        listener({ type, task, tasks: this.tasks });
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private upsertTask(task: DistributedTask): void {
+    const idx = this.tasks.findIndex((t) => t.id === task.id);
+    if (idx >= 0) {
+      const next = this.tasks.slice();
+      next[idx] = task;
+      this.tasks = next;
+    } else {
+      this.tasks = [task, ...this.tasks].slice(0, 200);
+    }
+  }
+
+  private buildFullCapabilities(): NodeComputeCapability {
+    return {
+      clientId: this.clientId,
+      mode: this.mode,
+      label:
+        this.mode === 'screen'
+          ? '大屏幕端'
+          : this.mode === 'remote'
+            ? '遥控器'
+            : '导播台',
+      modelsLoaded: this.localCapabilities.modelsLoaded,
+      canTranscode: this.localCapabilities.canTranscode,
+      activeTasks: this.localCapabilities.activeTasks,
+      cpuScore: this.localCapabilities.cpuScore,
+    };
+  }
+
+  updateLocalCapabilities(
+    patch: Partial<Omit<NodeComputeCapability, 'clientId' | 'mode' | 'label'>>
+  ): void {
+    this.localCapabilities = {
+      ...this.localCapabilities,
+      ...patch,
+    };
+    this.sendWs({
+      type: 'node:capabilities',
+      capabilities: this.buildFullCapabilities(),
+    });
+  }
+
   private emitLyricTick(snapshot: LyricSyncSnapshot): void {
     for (const listener of this.lyricTickListeners) {
       listener(snapshot);
@@ -404,6 +533,7 @@ export class XinyitongSyncClient {
         type: 'hello',
         clientId: this.clientId,
         mode: this.mode,
+        capabilities: this.buildFullCapabilities(),
       });
     }
     if (bluetoothTransport.isConnected()) {
@@ -457,6 +587,7 @@ export class XinyitongSyncClient {
         type: 'hello',
         clientId: this.clientId,
         mode: this.mode,
+        capabilities: this.buildFullCapabilities(),
       });
       this.startPingLoop();
     };
@@ -556,6 +687,9 @@ export class XinyitongSyncClient {
       const lyrics = Array.isArray(msg.lyrics) ? (msg.lyrics as LyricSong[]) : [];
       const lyricSync = (msg.lyricSync as LyricSyncSnapshot) || null;
       const projects = Array.isArray(msg.projects) ? (msg.projects as Project[]) : [];
+      const tasks = Array.isArray(msg.tasks) ? (msg.tasks as DistributedTask[]) : [];
+      this.peers = peers;
+      this.tasks = tasks;
       if (projects.length > 0) this.latestProjectsSnapshot = projects;
       if (lyrics.length > 0) this.latestLyricsSnapshot = lyrics;
       if (msg.standbyConfig) this.latestStandbySnapshot = msg.standbyConfig as StandbyConfig;
@@ -571,7 +705,9 @@ export class XinyitongSyncClient {
         liveState: msg.liveState as LiveControlState,
         peers,
         lastScreenReport: (msg.lastScreenReport as ScreenRuntimeReport) || null,
+        tasks,
       });
+      this.emitTasks('sync');
       if (lyrics.length > 0) {
         for (const listener of this.lyricSongsListeners) listener(lyrics);
       }
@@ -587,8 +723,50 @@ export class XinyitongSyncClient {
 
     if (type === 'peers:update' && Array.isArray(msg.peers)) {
       const peers = msg.peers as PeerInfo[];
+      this.peers = peers;
       this.callbacks.onPeersUpdate?.(peers);
       this.reconcileRtcPeers(peers);
+      return;
+    }
+
+    if (type === 'tasks:sync' && Array.isArray(msg.tasks)) {
+      this.tasks = msg.tasks as DistributedTask[];
+      this.emitTasks('sync');
+      return;
+    }
+
+    if (type === 'task:created' && msg.task) {
+      const task = msg.task as DistributedTask;
+      this.upsertTask(task);
+      this.emitTasks('created', task);
+      return;
+    }
+
+    if (type === 'task:progress' && msg.task) {
+      const task = msg.task as DistributedTask;
+      this.upsertTask(task);
+      this.emitTasks('progress', task);
+      return;
+    }
+
+    if (type === 'task:completed' && msg.task) {
+      const task = msg.task as DistributedTask;
+      this.upsertTask(task);
+      this.emitTasks('completed', task);
+      return;
+    }
+
+    if (type === 'task:failed' && msg.task) {
+      const task = msg.task as DistributedTask;
+      this.upsertTask(task);
+      this.emitTasks('failed', task);
+      return;
+    }
+
+    if (type === 'task:canceled' && msg.task) {
+      const task = msg.task as DistributedTask;
+      this.upsertTask(task);
+      this.emitTasks('canceled', task);
       return;
     }
 
@@ -780,7 +958,9 @@ export class XinyitongSyncClient {
 
     dc.onmessage = async (event) => {
       if (event.data instanceof ArrayBuffer) {
-        if (session.incoming) {
+        if (session.incomingTask) {
+          session.incomingTask.chunks.push(event.data);
+        } else if (session.incoming) {
           session.incoming.chunks.push(event.data);
         }
         return;
@@ -805,6 +985,29 @@ export class XinyitongSyncClient {
         this.emitLyricTick(msg.snapshot as LyricSyncSnapshot);
       } else if (kind === 'lyric:command' && msg.command) {
         this.emitLyricCommand(msg.command as LyricControlCommand);
+      } else if (kind === 'task_media:start' && typeof msg.taskId === 'string') {
+        session.incomingTask = {
+          taskId: msg.taskId,
+          fileName: String(msg.fileName || msg.taskId),
+          mimeType: String(msg.mimeType || 'application/octet-stream'),
+          chunks: [],
+        };
+      } else if (kind === 'task_media:end' && session.incomingTask) {
+        const transfer = session.incomingTask;
+        session.incomingTask = null;
+        const blob = new Blob(transfer.chunks, { type: transfer.mimeType });
+        for (const listener of this.incomingTaskBlobListeners) {
+          try {
+            listener({
+              taskId: transfer.taskId,
+              fileName: transfer.fileName,
+              mimeType: transfer.mimeType,
+              blob,
+            });
+          } catch {
+            // Ignore listener errors
+          }
+        }
       } else if (kind === 'media:start' && typeof msg.mediaId === 'string') {
         session.incoming = {
           mediaId: msg.mediaId,
@@ -825,7 +1028,13 @@ export class XinyitongSyncClient {
   private async createOfferForPeer(peerId: string): Promise<void> {
     try {
       const pc = new RTCPeerConnection({ iceServers: [] });
-      const session: PeerRtcSession = { peerId, pc, dc: null, incoming: null };
+      const session: PeerRtcSession = {
+        peerId,
+        pc,
+        dc: null,
+        incoming: null,
+        incomingTask: null,
+      };
       this.rtcSessions.set(peerId, session);
 
       const dc = pc.createDataChannel('xinyitong-fast', { ordered: true });
@@ -881,7 +1090,13 @@ export class XinyitongSyncClient {
           session.pc.close();
         }
         const pc = new RTCPeerConnection({ iceServers: [] });
-        session = { peerId: fromClientId, pc, dc: null, incoming: null };
+        session = {
+          peerId: fromClientId,
+          pc,
+          dc: null,
+          incoming: null,
+          incomingTask: null,
+        };
         this.rtcSessions.set(fromClientId, session);
 
         pc.ondatachannel = (ev) => {
@@ -1300,6 +1515,178 @@ export class XinyitongSyncClient {
       } catch {
         // Fallback to HTTP download on Screen side
       }
+    }
+  }
+
+  // --- Distributed Tasks & P2P/Relay Blob Transfer ---
+
+  async createTask(params: {
+    type: DistributedTaskType;
+    title: string;
+    assignedNodeId?: string;
+    transport?: DistributedTaskTransport;
+    payload: DistributedTask['payload'];
+  }): Promise<DistributedTask | null> {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (base) {
+      try {
+        const resp = await fetch(`${base}/api/tasks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...params,
+            initiatorClientId: this.clientId,
+            initiatorLabel:
+              this.mode === 'screen'
+                ? '大屏幕端'
+                : this.mode === 'remote'
+                  ? '遥控器'
+                  : '导播台',
+          }),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { ok?: boolean; task?: DistributedTask };
+          if (data?.task) {
+            this.upsertTask(data.task);
+            this.emitTasks('created', data.task);
+            return data.task;
+          }
+        }
+      } catch {
+        // Fall through to WebSocket
+      }
+    }
+    if (this.sendWs({ type: 'task:create', task: params })) {
+      return null;
+    }
+    return null;
+  }
+
+  claimTask(taskId: string): void {
+    this.sendWs({ type: 'task:claim', taskId });
+  }
+
+  reportTaskProgress(
+    taskId: string,
+    patch: {
+      status?: DistributedTaskStatus;
+      progress?: number;
+      stageMessage?: string;
+      transport?: DistributedTaskTransport;
+    }
+  ): void {
+    this.sendWs({ type: 'task:progress', taskId, ...patch });
+  }
+
+  completeTask(taskId: string, result?: DistributedTask['result'], stageMessage?: string): void {
+    this.sendWs({ type: 'task:complete', taskId, result, stageMessage });
+  }
+
+  failTask(taskId: string, error: string): void {
+    this.sendWs({ type: 'task:fail', taskId, error });
+  }
+
+  cancelTask(taskId: string): void {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (base && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+      void fetch(`${base}/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
+      return;
+    }
+    this.sendWs({ type: 'task:cancel', taskId });
+  }
+
+  retryTask(taskId: string, assignedNodeId?: string): void {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (base && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+      void fetch(`${base}/api/tasks/${encodeURIComponent(taskId)}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assignedNodeId }),
+      });
+      return;
+    }
+    this.sendWs({ type: 'task:retry', taskId, assignedNodeId });
+  }
+
+  clearTaskHistory(): void {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (base && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+      void fetch(`${base}/api/tasks/history`, { method: 'DELETE' });
+      return;
+    }
+    this.sendWs({ type: 'task:clear_history' });
+  }
+
+  async sendTaskBlobToPeer(
+    peerId: string,
+    taskId: string,
+    fileName: string,
+    mimeType: string,
+    blob: Blob
+  ): Promise<boolean> {
+    if (!peerId || peerId === this.clientId) return false;
+    const session = this.rtcSessions.get(peerId);
+    const dc = session?.dc;
+    if (!dc || dc.readyState !== 'open') return false;
+
+    try {
+      const buffer = await blob.arrayBuffer();
+      const CHUNK_SIZE = 48 * 1024;
+      dc.send(
+        JSON.stringify({
+          kind: 'task_media:start',
+          taskId,
+          fileName,
+          mimeType: mimeType || blob.type || 'application/octet-stream',
+          totalSize: buffer.byteLength,
+        })
+      );
+
+      for (let offset = 0; offset < buffer.byteLength; offset += CHUNK_SIZE) {
+        if (dc.readyState !== 'open') return false;
+        while (dc.bufferedAmount > 4 * 1024 * 1024) {
+          await new Promise((r) => window.setTimeout(r, 15));
+        }
+        const slice = buffer.slice(offset, Math.min(buffer.byteLength, offset + CHUNK_SIZE));
+        dc.send(slice);
+      }
+
+      if (dc.readyState !== 'open') return false;
+      dc.send(JSON.stringify({ kind: 'task_media:end', taskId }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async relayTaskBlobToServer(taskId: string, blob: Blob, fileName: string): Promise<boolean> {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (!base) return false;
+    try {
+      const resp = await fetch(`${base}/api/tasks/relay/${encodeURIComponent(taskId)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': blob.type || 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(fileName),
+          'X-Client-Id': this.clientId,
+        },
+        body: blob,
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async fetchRelayedTaskBlob(taskId: string): Promise<Blob | null> {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (!base) return null;
+    try {
+      const resp = await fetch(`${base}/api/tasks/relay/${encodeURIComponent(taskId)}`);
+      if (!resp.ok) return null;
+      return await resp.blob();
+    } catch {
+      return null;
     }
   }
 }

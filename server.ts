@@ -31,7 +31,7 @@ function readCurrentVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.3.19';
+  return '1.3.23';
 }
 
 const SERVER_VERSION = readCurrentVersion();
@@ -104,12 +104,67 @@ interface ServerStore {
   };
 }
 
+interface NodeComputeCapability {
+  clientId: string;
+  label: string;
+  mode: AppMode;
+  modelsLoaded: string[];
+  canTranscode: boolean;
+  activeTasks: number;
+  cpuScore?: number;
+}
+
+type DistributedTaskType = 'align_offline' | 'transcode_compat';
+type DistributedTaskStatus =
+  | 'pending'
+  | 'transferring'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'canceled';
+type DistributedTaskTransport = 'webrtc' | 'server_relay' | 'local';
+
+interface DistributedTaskRecord {
+  id: string;
+  type: DistributedTaskType;
+  title: string;
+  initiatorClientId: string;
+  initiatorLabel: string;
+  assignedNodeId: string | null;
+  assignedNodeLabel: string | null;
+  status: DistributedTaskStatus;
+  progress: number;
+  stageMessage: string;
+  transport?: DistributedTaskTransport;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  error?: string;
+  payload: {
+    songId?: string;
+    songTitle?: string;
+    song?: Record<string, unknown>;
+    mediaId?: string;
+    fileName?: string;
+    modelPresetId?: string;
+    targetFormat?: string;
+  };
+  result?: {
+    lines?: unknown[];
+    usedModelName?: string;
+    engine?: string;
+    compatStoredName?: string;
+    outputUrl?: string;
+  };
+}
+
 interface ClientConn {
   ws: WebSocket;
   clientId: string;
   mode: AppMode;
   label: string;
   connectedAt: string;
+  capabilities?: NodeComputeCapability;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -122,6 +177,7 @@ const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const UPDATE_DIR = path.resolve(DATA_DIR, 'updates');
 const HTML_BUNDLES_DIR = path.resolve(DATA_DIR, 'html-bundles');
 const MODELS_DIR = path.resolve(DATA_DIR, 'models');
+const TASK_RELAY_DIR = path.resolve(DATA_DIR, 'task-relay');
 
 function resolveOrtWasmDir(): string {
   const candidates = [
@@ -155,6 +211,7 @@ const MODEL_MANIFEST_FILE = path.join(DATA_DIR, 'models-manifest.json');
 const STANDBY_FILE = path.join(DATA_DIR, 'standby.json');
 const LIVE_FILE = path.join(DATA_DIR, 'live.json');
 const UPDATE_CONFIG_FILE = path.join(DATA_DIR, 'update-config.json');
+const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 
 export type ServerModelPurpose = 'live_align' | 'offline_align' | 'vad' | 'vocab' | 'general';
 
@@ -333,6 +390,7 @@ function ensureDirs(): void {
   fs.mkdirSync(UPDATE_DIR, { recursive: true });
   fs.mkdirSync(HTML_BUNDLES_DIR, { recursive: true });
   fs.mkdirSync(MODELS_DIR, { recursive: true });
+  fs.mkdirSync(TASK_RELAY_DIR, { recursive: true });
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -371,6 +429,13 @@ function resolveSafeMediaPath(storedName: string): string | null {
 
 function resolveSafeCompatPath(storedName: string): string | null {
   return resolveSafePathInDir(COMPAT_DIR, storedName);
+}
+
+function resolveSafeTaskRelayPath(taskId: string, ext = '.bin'): string | null {
+  const safeId = sanitizeMediaId(taskId);
+  if (!safeId) return null;
+  const cleanExt = /^\.[a-z0-9]{1,8}$/i.test(ext) ? ext.toLowerCase() : '.bin';
+  return resolveSafePathInDir(TASK_RELAY_DIR, `${safeId}${cleanExt}`);
 }
 
 function inferExtension(fileName: string, mimeType: string): string {
@@ -1236,13 +1301,200 @@ async function ensureCompatVideo(mediaId: string): Promise<string | null> {
   return job;
 }
 
+const taskRelayFiles = new Map<string, { filePath: string; mimeType: string; fileName: string }>();
+
+function loadInitialTasks(): DistributedTaskRecord[] {
+  const saved = readJsonSafe<DistributedTaskRecord[]>(TASKS_FILE, []);
+  if (!Array.isArray(saved)) return [];
+  const nowIso = new Date().toISOString();
+  return saved.slice(0, 200).map((t) => {
+    if (t.status === 'pending' || t.status === 'transferring' || t.status === 'running') {
+      return {
+        ...t,
+        status: 'failed' as DistributedTaskStatus,
+        stageMessage: '服务重启导致任务中断',
+        error: '服务重启导致任务中断',
+        updatedAt: nowIso,
+      };
+    }
+    return t;
+  });
+}
+
+let distributedTasks: DistributedTaskRecord[] = loadInitialTasks();
+
+function persistTasks(): void {
+  if (distributedTasks.length > 200) {
+    distributedTasks = distributedTasks.slice(0, 200);
+  }
+  writeJsonAtomic(TASKS_FILE, distributedTasks);
+}
+
+function cleanupTaskRelayFile(taskId: string): void {
+  const entry = taskRelayFiles.get(taskId);
+  if (entry) {
+    try {
+      if (fs.existsSync(entry.filePath)) {
+        fs.unlinkSync(entry.filePath);
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    taskRelayFiles.delete(taskId);
+  }
+}
+
 function getPeerList() {
   return Array.from(clients.values()).map((c) => ({
     clientId: c.clientId,
     mode: c.mode,
     label: c.label,
     connectedAt: c.connectedAt,
+    capabilities: c.capabilities,
   }));
+}
+
+function findConnByClientId(clientId: string): ClientConn | null {
+  for (const c of clients.values()) {
+    if (c.clientId === clientId) return c;
+  }
+  return null;
+}
+
+function getNodeActiveTaskCount(clientId: string): number {
+  let count = 0;
+  for (const t of distributedTasks) {
+    if (
+      t.assignedNodeId === clientId &&
+      (t.status === 'pending' || t.status === 'transferring' || t.status === 'running')
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function selectBestNodeForTask(
+  type: DistributedTaskType,
+  modelPresetId?: string,
+  preferredClientId?: string
+): ClientConn | null {
+  const online = Array.from(clients.values()).filter((c) => c.ws.readyState === WebSocket.OPEN);
+  if (online.length === 0) return null;
+
+  if (preferredClientId && preferredClientId !== 'auto') {
+    const exact = online.find((c) => c.clientId === preferredClientId);
+    if (exact) return exact;
+  }
+
+  if (type === 'align_offline') {
+    const targetPreset = (modelPresetId || '').trim();
+    const withExactModel = targetPreset
+      ? online.filter((c) => c.capabilities?.modelsLoaded?.includes(targetPreset))
+      : [];
+    const withAnyModel = online.filter(
+      (c) => (c.capabilities?.modelsLoaded || []).some((m) => m && m !== 'builtin')
+    );
+    const pool = withExactModel.length > 0 ? withExactModel : withAnyModel.length > 0 ? withAnyModel : online;
+    pool.sort((a, b) => {
+      const aCount = getNodeActiveTaskCount(a.clientId);
+      const bCount = getNodeActiveTaskCount(b.clientId);
+      if (aCount !== bCount) return aCount - bCount;
+      // Prefer director over remote/screen when equal
+      const rank = (m: AppMode) => (m === 'director' ? 0 : m === 'screen' ? 1 : 2);
+      return rank(a.mode) - rank(b.mode);
+    });
+    return pool[0] || null;
+  }
+
+  // transcode_compat: prefer online nodes capable of browser-side transcoding with fewest active tasks
+  const transcodePool = online.filter((c) => c.capabilities?.canTranscode !== false);
+  const candidates = transcodePool.length > 0 ? transcodePool : [];
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const aCount = getNodeActiveTaskCount(a.clientId);
+    const bCount = getNodeActiveTaskCount(b.clientId);
+    if (aCount !== bCount) return aCount - bCount;
+    const rank = (m: AppMode) => (m === 'director' ? 0 : m === 'screen' ? 1 : 2);
+    return rank(a.mode) - rank(b.mode);
+  });
+  return candidates[0] || null;
+}
+
+function createDistributedTask(params: {
+  id?: string;
+  type: DistributedTaskType;
+  title: string;
+  initiatorClientId: string;
+  initiatorLabel: string;
+  assignedNodeId?: string | null;
+  transport?: DistributedTaskTransport;
+  payload: DistributedTaskRecord['payload'];
+}): DistributedTaskRecord {
+  const existingId = params.id && sanitizeMediaId(params.id) ? params.id : '';
+  if (existingId) {
+    const found = distributedTasks.find((t) => t.id === existingId);
+    if (found) return found;
+  }
+
+  const taskId = existingId || `tsk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const nowIso = new Date().toISOString();
+  const preferredId =
+    params.assignedNodeId && params.assignedNodeId !== 'auto'
+      ? params.assignedNodeId
+      : undefined;
+  const chosenNode = selectBestNodeForTask(params.type, params.payload.modelPresetId, preferredId);
+
+  const task: DistributedTaskRecord = {
+    id: taskId,
+    type: params.type,
+    title: String(params.title || (params.type === 'align_offline' ? '原唱对齐' : '格式转换')).slice(0, 120),
+    initiatorClientId: params.initiatorClientId,
+    initiatorLabel: params.initiatorLabel || '未知终端',
+    assignedNodeId: chosenNode ? chosenNode.clientId : null,
+    assignedNodeLabel: chosenNode ? chosenNode.label : null,
+    status: 'pending',
+    progress: 0,
+    stageMessage: chosenNode ? `已派发至 ${chosenNode.label}` : '等待可用节点接单',
+    transport:
+      params.transport ||
+      (chosenNode && chosenNode.clientId === params.initiatorClientId ? 'local' : 'webrtc'),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    payload: params.payload || {},
+  };
+
+  distributedTasks.unshift(task);
+  persistTasks();
+  broadcast({ type: 'task:created', task });
+  return task;
+}
+
+function sanitizeCapabilities(
+  raw: unknown,
+  fallback: { clientId: string; label: string; mode: AppMode }
+): NodeComputeCapability {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const modelsLoaded = Array.isArray(obj.modelsLoaded)
+    ? Array.from(
+        new Set(
+          obj.modelsLoaded
+            .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+            .map((m) => m.trim().slice(0, 64))
+        )
+      )
+    : [];
+  return {
+    clientId: fallback.clientId,
+    label: typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 48) : fallback.label,
+    mode: fallback.mode,
+    modelsLoaded,
+    canTranscode: obj.canTranscode !== false,
+    activeTasks: typeof obj.activeTasks === 'number' && Number.isFinite(obj.activeTasks)
+      ? Math.max(0, Math.round(obj.activeTasks))
+      : getNodeActiveTaskCount(fallback.clientId),
+    cpuScore: typeof obj.cpuScore === 'number' && Number.isFinite(obj.cpuScore) ? obj.cpuScore : undefined,
+  };
 }
 
 function sendWs(ws: WebSocket, payload: unknown): void {
@@ -2143,7 +2395,7 @@ async function startServer() {
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id, X-Model-Purpose, X-Upload-Id, X-Offset'
+      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id, X-Model-Purpose, X-Upload-Id, X-Offset, X-Task-Id'
     );
     res.setHeader(
       'Access-Control-Expose-Headers',
@@ -2742,11 +2994,28 @@ try {
         url: `/api/media/file/${mediaId}`,
       });
 
-      // Background probe + pre-transcode incompatible video codecs to H.264/AAC MP4
+      // Probe video codec and dispatch distributed transcoding to an online client node (avoid server CPU)
       if (isVideoExtension(storedName, resolvedMime)) {
         void probeMediaMeta(mediaId).then((probed) => {
           if (probed?.needsTranscode) {
-            void ensureCompatVideo(mediaId);
+            const clientIdHeader = String(req.headers['x-client-id'] || '').trim().slice(0, 64);
+            const senderConn = clientIdHeader ? findConnByClientId(clientIdHeader) : null;
+            const targetNode = selectBestNodeForTask('transcode_compat');
+            if (targetNode) {
+              createDistributedTask({
+                type: 'transcode_compat',
+                title: `格式转换 · ${fileName}`,
+                initiatorClientId: senderConn?.clientId || clientIdHeader || 'server',
+                initiatorLabel: senderConn?.label || '服务端',
+                assignedNodeId: targetNode.clientId,
+                transport: senderConn?.clientId === targetNode.clientId ? 'local' : 'server_relay',
+                payload: {
+                  mediaId,
+                  fileName,
+                  targetFormat: 'mp4',
+                },
+              });
+            }
           }
         });
       }
@@ -3049,13 +3318,251 @@ try {
     streamFileWithRange(req, res, resolvedPath, contentType);
   };
 
+  // Receive transcoded compatible video from a distributed worker client
+  app.post('/api/media/compat/:mediaId', (req: Request, res: Response) => {
+    const mediaId = sanitizeMediaId(String(req.params.mediaId || ''));
+    if (!mediaId) {
+      res.status(400).json({ error: 'Invalid mediaId' });
+      return;
+    }
+    const meta = store.mediaFiles[mediaId];
+    if (!meta) {
+      res.status(404).json({ error: 'Media not found' });
+      return;
+    }
+    const contentType = String(req.headers['content-type'] || 'video/mp4').toLowerCase();
+    const ext = contentType.includes('webm') ? '.webm' : '.mp4';
+    const outName = `${mediaId}_compat${ext}`;
+    const outPath = resolveSafeCompatPath(outName);
+    if (!outPath) {
+      res.status(400).json({ error: 'Invalid target path' });
+      return;
+    }
+
+    const MAX_BYTES = 512 * 1024 * 1024;
+    let totalBytes = 0;
+    let aborted = false;
+    const tmpPath = `${outPath}.tmp`;
+    const writeStream = fs.createWriteStream(tmpPath);
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BYTES) {
+        aborted = true;
+        writeStream.destroy();
+        fs.unlink(tmpPath, () => {});
+        res.status(413).json({ error: 'File exceeds 512MB limit' });
+      }
+    });
+
+    req.pipe(writeStream);
+
+    writeStream.on('finish', () => {
+      if (aborted) return;
+      if (totalBytes < 1024) {
+        fs.unlink(tmpPath, () => {});
+        res.status(400).json({ error: 'Transcoded file too small' });
+        return;
+      }
+      try {
+        if (meta.compatStoredName && meta.compatStoredName !== outName) {
+          const oldCompat = resolveSafeCompatPath(meta.compatStoredName);
+          if (oldCompat && fs.existsSync(oldCompat)) {
+            fs.unlinkSync(oldCompat);
+          }
+        }
+        fs.renameSync(tmpPath, outPath);
+        meta.compatStoredName = outName;
+        meta.needsTranscode = false;
+        writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+        res.json({
+          ok: true,
+          mediaId,
+          compatStoredName: outName,
+          url: `/api/media/compat/${encodeURIComponent(mediaId)}`,
+          sizeBytes: totalBytes,
+        });
+      } catch {
+        fs.unlink(tmpPath, () => {});
+        res.status(500).json({ error: 'Failed to finalize transcoded file' });
+      }
+    });
+
+    writeStream.on('error', () => {
+      if (!aborted) {
+        fs.unlink(tmpPath, () => {});
+        res.status(500).json({ error: 'Failed to write transcoded file' });
+      }
+    });
+  });
+
   app.head('/api/media/file/:mediaId', handleMediaServe);
   app.get('/api/media/file/:mediaId', handleMediaServe);
   app.head('/api/media/compat/:mediaId', handleCompatMediaServe);
   app.get('/api/media/compat/:mediaId', handleCompatMediaServe);
 
-  // JSON Body Routes for Projects, Assets, Standby, Live Control
+  // Distributed Task Binary Relay (fallback when WebRTC P2P is unavailable)
+  app.post('/api/tasks/relay/:taskId', (req: Request, res: Response) => {
+    const taskId = sanitizeMediaId(String(req.params.taskId || ''));
+    if (!taskId) {
+      res.status(400).json({ error: 'Invalid taskId' });
+      return;
+    }
+    const mimeType = String(req.headers['content-type'] || 'application/octet-stream');
+    const encodedName = String(req.headers['x-file-name'] || `${taskId}.bin`);
+    let fileName = `${taskId}.bin`;
+    try {
+      fileName = decodeURIComponent(encodedName);
+    } catch {
+      fileName = encodedName;
+    }
+    const ext = inferExtension(fileName, mimeType) || '.bin';
+    const targetPath = resolveSafeTaskRelayPath(taskId, ext);
+    if (!targetPath) {
+      res.status(400).json({ error: 'Invalid relay path' });
+      return;
+    }
+
+    const MAX_RELAY_BYTES = 250 * 1024 * 1024;
+    let totalBytes = 0;
+    let aborted = false;
+    const writeStream = fs.createWriteStream(targetPath);
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_RELAY_BYTES) {
+        aborted = true;
+        writeStream.destroy();
+        fs.unlink(targetPath, () => {});
+        res.status(413).json({ error: 'Relay file exceeds 250MB limit' });
+      }
+    });
+
+    req.pipe(writeStream);
+
+    writeStream.on('finish', () => {
+      if (aborted) return;
+      taskRelayFiles.set(taskId, { filePath: targetPath, mimeType, fileName });
+      const task = distributedTasks.find((t) => t.id === taskId);
+      if (task) {
+        task.transport = 'server_relay';
+        task.updatedAt = new Date().toISOString();
+        persistTasks();
+        broadcast({ type: 'task:progress', task });
+      }
+      res.json({
+        ok: true,
+        taskId,
+        sizeBytes: totalBytes,
+        url: `/api/tasks/relay/${encodeURIComponent(taskId)}`,
+      });
+    });
+
+    writeStream.on('error', () => {
+      if (!aborted) {
+        res.status(500).json({ error: 'Failed to store relay payload' });
+      }
+    });
+  });
+
+  app.get('/api/tasks/relay/:taskId', (req: Request, res: Response) => {
+    const taskId = sanitizeMediaId(String(req.params.taskId || ''));
+    if (!taskId) {
+      res.status(400).json({ error: 'Invalid taskId' });
+      return;
+    }
+    const entry = taskRelayFiles.get(taskId);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'Relay payload not found' });
+      return;
+    }
+    streamFileWithRange(req, res, entry.filePath, entry.mimeType || 'application/octet-stream');
+  });
+
+  // JSON Body Routes for Projects, Assets, Standby, Live Control, Tasks
   app.use('/api', express.json({ limit: '50mb' }));
+
+  app.get('/api/tasks', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      tasks: distributedTasks,
+      peers: getPeerList(),
+    });
+  });
+
+  app.post('/api/tasks', (req: Request, res: Response) => {
+    const type = req.body?.type === 'transcode_compat' ? 'transcode_compat' : 'align_offline';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const initiatorClientId =
+      typeof req.body?.initiatorClientId === 'string' ? req.body.initiatorClientId.slice(0, 64) : 'api';
+    const initiatorLabel =
+      typeof req.body?.initiatorLabel === 'string' ? req.body.initiatorLabel.slice(0, 48) : '外部终端';
+    const assignedNodeId =
+      typeof req.body?.assignedNodeId === 'string' ? req.body.assignedNodeId.slice(0, 64) : 'auto';
+    const payload =
+      req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
+
+    const task = createDistributedTask({
+      id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+      type,
+      title,
+      initiatorClientId,
+      initiatorLabel,
+      assignedNodeId,
+      payload,
+    });
+    res.json({ ok: true, task });
+  });
+
+  app.post('/api/tasks/:taskId/cancel', (req: Request, res: Response) => {
+    const taskId = sanitizeMediaId(String(req.params.taskId || ''));
+    const task = taskId ? distributedTasks.find((t) => t.id === taskId) : null;
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    if (task.status === 'pending' || task.status === 'transferring' || task.status === 'running') {
+      task.status = 'canceled';
+      task.stageMessage = '已取消';
+      task.updatedAt = new Date().toISOString();
+      cleanupTaskRelayFile(task.id);
+      persistTasks();
+      broadcast({ type: 'task:canceled', task });
+    }
+    res.json({ ok: true, task });
+  });
+
+  app.post('/api/tasks/:taskId/retry', (req: Request, res: Response) => {
+    const taskId = sanitizeMediaId(String(req.params.taskId || ''));
+    const task = taskId ? distributedTasks.find((t) => t.id === taskId) : null;
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    const preferred =
+      typeof req.body?.assignedNodeId === 'string' ? req.body.assignedNodeId : undefined;
+    const node = selectBestNodeForTask(task.type, task.payload.modelPresetId, preferred);
+    task.assignedNodeId = node ? node.clientId : null;
+    task.assignedNodeLabel = node ? node.label : null;
+    task.status = 'pending';
+    task.progress = 0;
+    task.error = undefined;
+    task.completedAt = undefined;
+    task.stageMessage = node ? `已重新派发至 ${node.label}` : '等待可用节点接单';
+    task.updatedAt = new Date().toISOString();
+    persistTasks();
+    broadcast({ type: 'task:progress', task });
+    res.json({ ok: true, task });
+  });
+
+  app.delete('/api/tasks/history', (_req: Request, res: Response) => {
+    distributedTasks = distributedTasks.filter(
+      (t) => t.status === 'pending' || t.status === 'transferring' || t.status === 'running'
+    );
+    persistTasks();
+    broadcast({ type: 'tasks:sync', tasks: distributedTasks });
+    res.json({ ok: true, tasks: distributedTasks });
+  });
 
   app.put('/api/projects', (req: Request, res: Response) => {
     const projects = req.body?.projects;
@@ -4430,6 +4937,14 @@ try {
                 ? '遥控器'
                 : '导播台';
 
+        if (msg.capabilities) {
+          conn.capabilities = sanitizeCapabilities(msg.capabilities, {
+            clientId: conn.clientId,
+            label: conn.label,
+            mode: conn.mode,
+          });
+        }
+
         sendWs(ws, {
           type: 'init:state',
           projects: store.projects,
@@ -4441,6 +4956,7 @@ try {
           liveState: store.liveState,
           revisions: store.revisions,
           peers: getPeerList(),
+          tasks: distributedTasks,
           lastScreenReport,
         });
         broadcast({ type: 'peers:update', peers: getPeerList() });
@@ -4589,6 +5105,186 @@ try {
         return;
       }
 
+      if (type === 'node:capabilities' && msg.capabilities) {
+        conn.capabilities = sanitizeCapabilities(msg.capabilities, {
+          clientId: conn.clientId,
+          label: conn.label,
+          mode: conn.mode,
+        });
+        broadcast({ type: 'peers:update', peers: getPeerList() });
+        return;
+      }
+
+      if (type === 'task:create' && msg.task && typeof msg.task === 'object') {
+        const raw = msg.task as Record<string, unknown>;
+        const taskType: DistributedTaskType =
+          raw.type === 'transcode_compat' ? 'transcode_compat' : 'align_offline';
+        const payloadObj =
+          raw.payload && typeof raw.payload === 'object'
+            ? (raw.payload as DistributedTaskRecord['payload'])
+            : {};
+        createDistributedTask({
+          id: typeof raw.id === 'string' ? raw.id : undefined,
+          type: taskType,
+          title: typeof raw.title === 'string' ? raw.title : '',
+          initiatorClientId: conn.clientId,
+          initiatorLabel: conn.label,
+          assignedNodeId: typeof raw.assignedNodeId === 'string' ? raw.assignedNodeId : 'auto',
+          transport:
+            raw.transport === 'webrtc' || raw.transport === 'server_relay' || raw.transport === 'local'
+              ? raw.transport
+              : undefined,
+          payload: payloadObj,
+        });
+        return;
+      }
+
+      if (type === 'task:claim' && typeof msg.taskId === 'string') {
+        const task = distributedTasks.find((t) => t.id === msg.taskId);
+        if (task && task.status === 'pending') {
+          task.assignedNodeId = conn.clientId;
+          task.assignedNodeLabel = conn.label;
+          task.status = 'transferring';
+          task.stageMessage = '正在获取素材';
+          task.updatedAt = new Date().toISOString();
+          persistTasks();
+          broadcast({ type: 'task:progress', task });
+        }
+        return;
+      }
+
+      if (type === 'task:progress' && typeof msg.taskId === 'string') {
+        const task = distributedTasks.find((t) => t.id === msg.taskId);
+        if (!task || task.status === 'canceled' || task.status === 'completed') return;
+        if (
+          msg.status === 'pending' ||
+          msg.status === 'transferring' ||
+          msg.status === 'running'
+        ) {
+          task.status = msg.status;
+        }
+        if (typeof msg.progress === 'number' && Number.isFinite(msg.progress)) {
+          task.progress = Math.max(0, Math.min(100, Math.round(msg.progress)));
+        }
+        if (typeof msg.stageMessage === 'string') {
+          task.stageMessage = msg.stageMessage.slice(0, 120);
+        }
+        if (
+          msg.transport === 'webrtc' ||
+          msg.transport === 'server_relay' ||
+          msg.transport === 'local'
+        ) {
+          task.transport = msg.transport;
+        }
+        if (!task.assignedNodeId) {
+          task.assignedNodeId = conn.clientId;
+          task.assignedNodeLabel = conn.label;
+        }
+        task.updatedAt = new Date().toISOString();
+        persistTasks();
+        broadcast({ type: 'task:progress', task });
+        return;
+      }
+
+      if (type === 'task:complete' && typeof msg.taskId === 'string') {
+        const task = distributedTasks.find((t) => t.id === msg.taskId);
+        if (!task || task.status === 'canceled') return;
+        task.status = 'completed';
+        task.progress = 100;
+        task.stageMessage = typeof msg.stageMessage === 'string' ? msg.stageMessage.slice(0, 120) : '已完成';
+        const nowIso = new Date().toISOString();
+        task.updatedAt = nowIso;
+        task.completedAt = nowIso;
+        if (msg.result && typeof msg.result === 'object') {
+          task.result = msg.result as DistributedTaskRecord['result'];
+        }
+        // Apply aligned lyrics back into server store so all clients stay consistent
+        if (
+          task.type === 'align_offline' &&
+          task.payload.songId &&
+          Array.isArray(task.result?.lines)
+        ) {
+          const updatedSongs = (store.lyrics as Array<Record<string, unknown>>).map((s) => {
+            if (s && s.id === task.payload.songId) {
+              return { ...s, lines: task.result!.lines, updatedAt: nowIso };
+            }
+            return s;
+          });
+          store.lyrics = updatedSongs;
+          store.revisions.lyrics += 1;
+          writeJsonAtomic(LYRICS_FILE, store.lyrics);
+          broadcast({
+            type: 'sync:lyrics',
+            lyrics: store.lyrics,
+            revision: store.revisions.lyrics,
+            senderId: conn.clientId,
+          });
+        }
+        cleanupTaskRelayFile(task.id);
+        persistTasks();
+        broadcast({ type: 'task:completed', task });
+        return;
+      }
+
+      if (type === 'task:fail' && typeof msg.taskId === 'string') {
+        const task = distributedTasks.find((t) => t.id === msg.taskId);
+        if (!task || task.status === 'canceled' || task.status === 'completed') return;
+        task.status = 'failed';
+        const errText = typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim().slice(0, 160) : '执行失败';
+        task.error = errText;
+        task.stageMessage = errText;
+        task.updatedAt = new Date().toISOString();
+        cleanupTaskRelayFile(task.id);
+        persistTasks();
+        broadcast({ type: 'task:failed', task });
+        return;
+      }
+
+      if (type === 'task:cancel' && typeof msg.taskId === 'string') {
+        const task = distributedTasks.find((t) => t.id === msg.taskId);
+        if (
+          task &&
+          (task.status === 'pending' || task.status === 'transferring' || task.status === 'running')
+        ) {
+          task.status = 'canceled';
+          task.stageMessage = '已取消';
+          task.updatedAt = new Date().toISOString();
+          cleanupTaskRelayFile(task.id);
+          persistTasks();
+          broadcast({ type: 'task:canceled', task });
+        }
+        return;
+      }
+
+      if (type === 'task:retry' && typeof msg.taskId === 'string') {
+        const task = distributedTasks.find((t) => t.id === msg.taskId);
+        if (task) {
+          const preferred =
+            typeof msg.assignedNodeId === 'string' ? msg.assignedNodeId : undefined;
+          const node = selectBestNodeForTask(task.type, task.payload.modelPresetId, preferred);
+          task.assignedNodeId = node ? node.clientId : null;
+          task.assignedNodeLabel = node ? node.label : null;
+          task.status = 'pending';
+          task.progress = 0;
+          task.error = undefined;
+          task.completedAt = undefined;
+          task.stageMessage = node ? `已重新派发至 ${node.label}` : '等待可用节点接单';
+          task.updatedAt = new Date().toISOString();
+          persistTasks();
+          broadcast({ type: 'task:progress', task });
+        }
+        return;
+      }
+
+      if (type === 'task:clear_history') {
+        distributedTasks = distributedTasks.filter(
+          (t) => t.status === 'pending' || t.status === 'transferring' || t.status === 'running'
+        );
+        persistTasks();
+        broadcast({ type: 'tasks:sync', tasks: distributedTasks });
+        return;
+      }
+
       if (type === 'rtc:signal') {
         const toClientId = typeof msg.toClientId === 'string' ? msg.toClientId : null;
         const payload = {
@@ -4611,6 +5307,25 @@ try {
 
     ws.on('close', () => {
       clients.delete(ws);
+      const nowIso = new Date().toISOString();
+      let tasksChanged = false;
+      for (const t of distributedTasks) {
+        if (
+          t.assignedNodeId === conn.clientId &&
+          (t.status === 'transferring' || t.status === 'running')
+        ) {
+          t.status = 'failed';
+          t.error = '执行节点离线';
+          t.stageMessage = '执行节点离线';
+          t.updatedAt = nowIso;
+          cleanupTaskRelayFile(t.id);
+          broadcast({ type: 'task:failed', task: t });
+          tasksChanged = true;
+        }
+      }
+      if (tasksChanged) {
+        persistTasks();
+      }
       broadcast({ type: 'peers:update', peers: getPeerList() });
     });
   });

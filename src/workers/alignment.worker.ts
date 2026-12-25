@@ -1365,7 +1365,7 @@ function alignLineWithCtcViterbi(
   durationSec: number
 ): LyricLine {
   const chars = line.chars.map((c) => ({ ...c }));
-  if (chars.length === 0 || totalFrames < 4) return { ...line, chars };
+  if (line.skipAlignment || chars.length === 0 || totalFrames < 4) return { ...line, chars };
 
   const padSec = 1.1;
   const winStartSec = Math.max(0, line.startSec - padSec);
@@ -1462,6 +1462,10 @@ function alignLineWithCtcViterbi(
   // Smooth & enforce monotonic timing across characters
   let prevEnd = line.startSec;
   for (let ci = 0; ci < chars.length; ci++) {
+    if (chars[ci].skipAlignment) {
+      prevEnd = chars[ci].endSec;
+      continue;
+    }
     let sSec = charStarts[ci] >= 0 ? charStarts[ci] : prevEnd;
     if (ci > 0) sSec = Math.max(chars[ci - 1].startSec + 0.06, sSec);
     let eSec = charEnds[ci] >= 0 ? Math.max(sSec + 0.1, charEnds[ci]) : sSec + 0.22;
@@ -1635,7 +1639,7 @@ async function runWhisperXForcedAlignment(
 
   for (let li = 0; li < total; li++) {
     const line = lines[li];
-    if (line.chars.length === 0) {
+    if (line.skipAlignment || line.chars.length === 0) {
       aligned.push(line);
       continue;
     }
@@ -1713,11 +1717,22 @@ async function runWhisperXForcedAlignment(
           ...localAligned,
           startSec: Math.round((localAligned.startSec + t0) * 1000) / 1000,
           endSec: Math.round((localAligned.endSec + t0) * 1000) / 1000,
-          chars: localAligned.chars.map((c) => ({
-            ...c,
-            startSec: Math.round((c.startSec + t0) * 1000) / 1000,
-            endSec: Math.round((c.endSec + t0) * 1000) / 1000,
-          })),
+          chars: localAligned.chars.map((c, idx) => {
+            const orig = line.chars[idx];
+            if (orig?.skipAlignment) {
+              return {
+                ...c,
+                startSec: orig.startSec,
+                endSec: orig.endSec,
+                skipAlignment: true,
+              };
+            }
+            return {
+              ...c,
+              startSec: Math.round((c.startSec + t0) * 1000) / 1000,
+              endSec: Math.round((c.endSec + t0) * 1000) / 1000,
+            };
+          }),
         };
 
         if (aligned.length > 0 && resLine.chars.length > 0) {
@@ -1728,7 +1743,7 @@ async function runWhisperXForcedAlignment(
               ...resLine,
               startSec: adjStart,
               chars: resLine.chars.map((c, idx) =>
-                idx === 0 ? { ...c, startSec: adjStart } : c
+                idx === 0 && !c.skipAlignment ? { ...c, startSec: adjStart } : c
               ),
             };
           }
@@ -2055,8 +2070,9 @@ async function runOfflineAlignmentPipeline(
   for (let li = 0; li < totalLines; li++) {
     const line = lines[li];
     const chars = line.chars.map((c) => ({ ...c }));
-    if (chars.length === 0) {
+    if (line.skipAlignment || chars.length === 0) {
       aligned.push(line);
+      prevLineEnd = Math.max(prevLineEnd, line.endSec);
       continue;
     }
 
@@ -2108,6 +2124,10 @@ async function runOfflineAlignmentPipeline(
     let cursor = activeStart;
 
     for (let ci = 0; ci < chars.length; ci++) {
+      if (chars[ci].skipAlignment) {
+        prevLineEnd = Math.max(prevLineEnd, chars[ci].endSec);
+        continue;
+      }
       let cStart = cursor;
       // Snap character onset slightly toward nearby acoustic onset peak within ±0.12s
       const centerF = Math.round(cStart / acoustic.hopSec);

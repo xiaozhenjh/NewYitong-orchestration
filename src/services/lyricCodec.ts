@@ -300,6 +300,342 @@ export function parseLrcToSong(
   };
 }
 
+export function hasLrcTimeTags(lrcText: string): boolean {
+  return /\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/.test(lrcText);
+}
+
+export interface InheritTimingResult {
+  song: LyricSong;
+  matchedLines: number;
+  exactCharLines: number;
+  totalLines: number;
+}
+
+function roundSec(val: number): number {
+  return Math.round(Math.max(0, val) * 1000) / 1000;
+}
+
+function buildCharTimeCurve(
+  srcChars: LyricCharNode[]
+): { sample: (u: number) => number; minT: number; maxT: number } {
+  const weights = srcChars.map((c) => tokenWeight(c.text));
+  const totalW = weights.reduce((sum, w) => sum + w, 0) || srcChars.length || 1;
+  const segments: Array<{
+    f0: number;
+    f1: number;
+    t0: number;
+    t1: number;
+  }> = [];
+
+  let acc = 0;
+  let lastT = srcChars.length > 0 ? Math.max(0, srcChars[0].startSec) : 0;
+  const minT = lastT;
+
+  for (let i = 0; i < srcChars.length; i++) {
+    const f0 = acc / totalW;
+    acc += weights[i];
+    const f1 = i === srcChars.length - 1 ? 1 : acc / totalW;
+    const rawStart = Number.isFinite(srcChars[i].startSec) ? srcChars[i].startSec : lastT;
+    const t0 = Math.max(lastT, rawStart);
+    const rawEnd = Number.isFinite(srcChars[i].endSec) ? srcChars[i].endSec : t0 + 0.06;
+    const t1 = Math.max(t0 + 0.02, rawEnd);
+    segments.push({ f0, f1, t0, t1 });
+    lastT = t1;
+  }
+
+  const maxT = lastT;
+
+  const sample = (u: number): number => {
+    if (segments.length === 0) return minT;
+    const clamped = Math.max(0, Math.min(1, u));
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (clamped <= seg.f1 || i === segments.length - 1) {
+        const spanF = Math.max(1e-6, seg.f1 - seg.f0);
+        const alpha = Math.max(0, Math.min(1, (clamped - seg.f0) / spanF));
+        return seg.t0 + (seg.t1 - seg.t0) * alpha;
+      }
+    }
+    return maxT;
+  };
+
+  return { sample, minT, maxT };
+}
+
+function inheritLineChars(
+  dstLine: LyricLine,
+  srcLine: LyricLine
+): { line: LyricLine; exactCharMatch: boolean } {
+  const dstChars = dstLine.chars;
+  const srcChars = srcLine.chars;
+  if (dstChars.length === 0 || srcChars.length === 0) {
+    return { line: dstLine, exactCharMatch: false };
+  }
+
+  if (dstChars.length === srcChars.length) {
+    const nextChars: LyricCharNode[] = dstChars.map((ch, idx) => {
+      const src = srcChars[idx];
+      return {
+        ...ch,
+        startSec: src.startSec,
+        endSec: src.endSec,
+        minRate: src.minRate ?? ch.minRate,
+        maxRate: src.maxRate ?? ch.maxRate,
+        allowSkip: src.allowSkip,
+        held: src.held,
+        skipAlignment: src.skipAlignment,
+        searchWindowSec: src.searchWindowSec ?? ch.searchWindowSec,
+        pronunciation: ch.text === src.text ? src.pronunciation : ch.pronunciation,
+      };
+    });
+    const lineStart = nextChars[0]?.startSec ?? srcLine.startSec;
+    const lineEnd = Math.max(srcLine.endSec, nextChars[nextChars.length - 1]?.endSec ?? srcLine.endSec);
+    return {
+      exactCharMatch: true,
+      line: {
+        ...dstLine,
+        startSec: lineStart,
+        endSec: lineEnd,
+        sectionLabel: dstLine.sectionLabel || srcLine.sectionLabel,
+        allowSkip: srcLine.allowSkip,
+        skipAlignment: srcLine.skipAlignment,
+        chars: nextChars,
+      },
+    };
+  }
+
+  const curve = buildCharTimeCurve(srcChars);
+  const dstWeights = dstChars.map((c) => tokenWeight(c.text));
+  const totalDstW = dstWeights.reduce((sum, w) => sum + w, 0) || dstChars.length || 1;
+  let acc = 0;
+  let cursor = curve.minT;
+
+  const nextChars: LyricCharNode[] = dstChars.map((ch, idx) => {
+    const u0 = acc / totalDstW;
+    acc += dstWeights[idx];
+    const u1 = idx === dstChars.length - 1 ? 1 : acc / totalDstW;
+
+    const sampledStart = curve.sample(u0);
+    const sampledEnd = idx === dstChars.length - 1 ? curve.maxT : curve.sample(u1);
+    const startSec = roundSec(Math.max(cursor, sampledStart));
+    const endSec = roundSec(
+      idx === dstChars.length - 1
+        ? Math.max(startSec + 0.04, curve.maxT)
+        : Math.max(startSec + 0.04, sampledEnd)
+    );
+    cursor = startSec;
+
+    return {
+      ...ch,
+      startSec,
+      endSec,
+    };
+  });
+
+  const lineStart = nextChars[0]?.startSec ?? srcLine.startSec;
+  const lineEnd = Math.max(srcLine.endSec, nextChars[nextChars.length - 1]?.endSec ?? srcLine.endSec);
+  return {
+    exactCharMatch: false,
+    line: {
+      ...dstLine,
+      startSec: lineStart,
+      endSec: lineEnd,
+      sectionLabel: dstLine.sectionLabel || srcLine.sectionLabel,
+      allowSkip: srcLine.allowSkip,
+      skipAlignment: srcLine.skipAlignment,
+      chars: nextChars,
+    },
+  };
+}
+
+function medianNumber(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
+}
+
+export function inheritCharTimingsFromSong(
+  targetSong: LyricSong,
+  sourceSong: LyricSong,
+  options?: {
+    hasTimeTags?: boolean;
+    inheritTrackAndStyle?: boolean;
+  }
+): InheritTimingResult {
+  const dstLines = targetSong.lines;
+  const srcLines = sourceSong.lines;
+  const N = dstLines.length;
+  const M = srcLines.length;
+
+  if (N === 0 || M === 0) {
+    return {
+      song: targetSong,
+      matchedLines: 0,
+      exactCharLines: 0,
+      totalLines: N,
+    };
+  }
+
+  const hasTimeTags = options?.hasTimeTags ?? true;
+  let pairings: Array<number | null> = new Array(N).fill(null);
+
+  if (!hasTimeTags) {
+    const count = Math.min(N, M);
+    for (let i = 0; i < count; i++) {
+      pairings[i] = i;
+    }
+  } else {
+    // Check if there is a consistent global time offset between the two versions
+    const roughDiffs: number[] = [];
+    for (let i = 0; i < N; i++) {
+      const mappedJ = N > 1 ? Math.round((i / (N - 1)) * (M - 1)) : 0;
+      roughDiffs.push(dstLines[i].startSec - srcLines[mappedJ].startSec);
+    }
+    const medOffset = medianNumber(roughDiffs);
+    let globalOffset = 0;
+    if (Math.abs(medOffset) > 0.8 && Math.abs(medOffset) <= 15) {
+      const errZero =
+        roughDiffs.reduce((acc, d) => acc + Math.abs(d), 0) / Math.max(1, roughDiffs.length);
+      const errShifted =
+        roughDiffs.reduce((acc, d) => acc + Math.abs(d - medOffset), 0) /
+        Math.max(1, roughDiffs.length);
+      if (errShifted < errZero * 0.45) {
+        globalOffset = medOffset;
+      }
+    }
+
+    // Monotonic sequence alignment combining line time proximity + line number order
+    const GAP_COST = 3.2;
+    const MAX_TIME_DIFF = 6.0;
+    const INF = 1e9;
+    const cols = M + 1;
+    const dp = new Float64Array((N + 1) * cols);
+    const back = new Uint8Array((N + 1) * cols); // 1 = match, 2 = skip dst, 3 = skip src
+
+    for (let i = 1; i <= N; i++) {
+      dp[i * cols] = i * GAP_COST;
+      back[i * cols] = 2;
+    }
+    for (let j = 1; j <= M; j++) {
+      dp[j] = j * GAP_COST;
+      back[j] = 3;
+    }
+
+    for (let i = 1; i <= N; i++) {
+      const dstLine = dstLines[i - 1];
+      const relDst = N > 1 ? (i - 1) / (N - 1) : 0;
+      for (let j = 1; j <= M; j++) {
+        const srcLine = srcLines[j - 1];
+        const timeDiff = Math.abs(dstLine.startSec - globalOffset - srcLine.startSec);
+
+        let matchCost = INF;
+        if (timeDiff <= MAX_TIME_DIFF) {
+          const relSrc = M > 1 ? (j - 1) / (M - 1) : 0;
+          const relLinePenalty = Math.abs(relDst - relSrc) * Math.max(N, M) * 0.45;
+          const idxPenalty = Math.abs(i - j) * 0.18;
+          const lenDiffPenalty =
+            Math.abs(dstLine.chars.length - srcLine.chars.length) * 0.03;
+          matchCost = dp[(i - 1) * cols + (j - 1)] + timeDiff + relLinePenalty + idxPenalty + lenDiffPenalty;
+        }
+
+        const skipDstCost = dp[(i - 1) * cols + j] + GAP_COST;
+        const skipSrcCost = dp[i * cols + (j - 1)] + GAP_COST;
+
+        if (matchCost <= skipDstCost && matchCost <= skipSrcCost) {
+          dp[i * cols + j] = matchCost;
+          back[i * cols + j] = 1;
+        } else if (skipDstCost <= skipSrcCost) {
+          dp[i * cols + j] = skipDstCost;
+          back[i * cols + j] = 2;
+        } else {
+          dp[i * cols + j] = skipSrcCost;
+          back[i * cols + j] = 3;
+        }
+      }
+    }
+
+    let ci = N;
+    let cj = M;
+    let dpMatchedCount = 0;
+    while (ci > 0 || cj > 0) {
+      const op = back[ci * cols + cj];
+      if (op === 1 && ci > 0 && cj > 0) {
+        pairings[ci - 1] = cj - 1;
+        dpMatchedCount += 1;
+        ci -= 1;
+        cj -= 1;
+      } else if (op === 2 && ci > 0) {
+        ci -= 1;
+      } else if (cj > 0) {
+        cj -= 1;
+      } else {
+        break;
+      }
+    }
+
+    // Fallback by line number when line counts match identically or no timestamps aligned
+    if ((N === M && dpMatchedCount < Math.ceil(N * 0.4)) || dpMatchedCount === 0) {
+      pairings = new Array(N).fill(null);
+      const count = Math.min(N, M);
+      for (let i = 0; i < count; i++) {
+        pairings[i] = i;
+      }
+    }
+  }
+
+  let matchedLines = 0;
+  let exactCharLines = 0;
+  const nextLines: LyricLine[] = dstLines.map((line, i) => {
+    const srcIdx = pairings[i];
+    if (srcIdx === null || srcIdx < 0 || srcIdx >= M) {
+      return line;
+    }
+    matchedLines += 1;
+    const res = inheritLineChars(line, srcLines[srcIdx]);
+    if (res.exactCharMatch) {
+      exactCharLines += 1;
+    }
+    return res.line;
+  });
+
+  const lastEnd = nextLines.length > 0 ? nextLines[nextLines.length - 1].endSec : 0;
+  const inheritMeta = options?.inheritTrackAndStyle !== false;
+
+  const mergedSong: LyricSong = {
+    ...targetSong,
+    ...(inheritMeta
+      ? {
+          mediaId: targetSong.mediaId || sourceSong.mediaId,
+          mediaName: targetSong.mediaName || sourceSong.mediaName,
+          vocalMediaId: targetSong.vocalMediaId || sourceSong.vocalMediaId,
+          vocalMediaName: targetSong.vocalMediaName || sourceSong.vocalMediaName,
+          activeAudioTrack: targetSong.activeAudioTrack || sourceSong.activeAudioTrack,
+          stylePreset: sourceSong.stylePreset || targetSong.stylePreset,
+          fontSize: sourceSong.fontSize || targetSong.fontSize,
+          colors: sourceSong.colors ? { ...sourceSong.colors } : targetSong.colors,
+          playbackLagMs: sourceSong.playbackLagMs ?? targetSong.playbackLagMs,
+        }
+      : {}),
+    durationSec: Math.max(
+      targetSong.durationSec,
+      inheritMeta ? sourceSong.durationSec : 0,
+      Math.ceil(lastEnd + 2)
+    ),
+    lines: nextLines,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return {
+    song: mergedSong,
+    matchedLines,
+    exactCharLines,
+    totalLines: N,
+  };
+}
+
 export function exportSongToStandardLrc(song: LyricSong): string {
   const out: string[] = [];
   if (song.title) out.push(`[ti:${song.title}]`);
