@@ -81,12 +81,12 @@ interface BleDeviceLike extends EventTarget {
 interface SerialPortLike extends EventTarget {
   readable: ReadableStream<Uint8Array> | null;
   writable: WritableStream<Uint8Array> | null;
-  getInfo?(): { bluetoothServiceClassId?: string; usbVendorId?: number; usbProductId?: number };
+  getInfo?(): { bluetoothServiceClassId?: string | number; usbVendorId?: number; usbProductId?: number };
   open(options: { baudRate: number }): Promise<void>;
   close(): Promise<void>;
 }
 
-type NavigatorWithBt = Navigator & {
+type NavigatorWithBt = Omit<Navigator, 'serial'> & {
   bluetooth?: {
     requestDevice(options: {
       filters?: Array<{ services?: string[]; namePrefix?: string }>;
@@ -96,8 +96,8 @@ type NavigatorWithBt = Navigator & {
   };
   serial?: {
     requestPort(options?: {
-      filters?: Array<{ bluetoothServiceClassId?: string }>;
-      allowedBluetoothServiceClassIds?: string[];
+      filters?: Array<{ bluetoothServiceClassId?: string | number }>;
+      allowedBluetoothServiceClassIds?: Array<string | number>;
     }): Promise<SerialPortLike>;
   };
 };
@@ -475,14 +475,14 @@ export class BluetoothTransport {
       const nav = navigator as NavigatorWithBt;
       let port: SerialPortLike;
       try {
-        port = await nav.serial!.requestPort(buildSppScanOptions());
+        port = (await nav.serial!.requestPort(buildSppScanOptions())) as SerialPortLike;
       } catch (err) {
         const errName = err instanceof Error ? err.name : '';
         if (errName !== 'TypeError') {
           throw err;
         }
         // Fallback only when browser Web Serial does not support bluetoothServiceClassId filters
-        port = await nav.serial!.requestPort();
+        port = (await nav.serial!.requestPort()) as SerialPortLike;
       }
 
       if (this.connectSessionId !== sessionId) {

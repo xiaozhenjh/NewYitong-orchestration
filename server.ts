@@ -31,7 +31,7 @@ function readCurrentVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.3.23';
+  return '1.3.24';
 }
 
 const SERVER_VERSION = readCurrentVersion();

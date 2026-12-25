@@ -1,6 +1,6 @@
 {
-  "version": "1.3.23",
-  "latestVersion": "1.3.23",
-  "releaseNotes": "新增继承LRC导入功能，可按行时间和行数智能匹配已有曲目并继承逐字时间轴。",
+  "version": "1.3.24",
+  "latestVersion": "1.3.24",
+  "releaseNotes": "修复 Web Serial 串口蓝牙接口的 TypeScript 类型兼容性问题。",
   "downloadUrl": ""
 }

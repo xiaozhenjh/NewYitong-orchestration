@@ -460,7 +460,7 @@ export function ServerUpdateModal({ open, serverUrl, onClose }: ServerUpdateModa
     return `${m}分`;
   };
 
-  const currentVersion = systemInfo?.version || '1.3.23';
+  const currentVersion = systemInfo?.version || '1.3.24';
   const latestVersion =
     checkResult?.latestVersion || systemInfo?.updateConfig?.latestVersion || null;
   const hasUpdate = Boolean(
