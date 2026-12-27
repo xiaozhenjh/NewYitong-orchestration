@@ -291,7 +291,7 @@ export function parseLrcToSong(
     mediaId: options?.mediaId,
     mediaName: options?.mediaName,
     durationSec,
-    stylePreset: options?.stylePreset || 'dual_line',
+    stylePreset: options?.stylePreset || 'multi_scroll',
     fontSize: 42,
     colors: createDefaultLyricColors(),
     playbackLagMs: 120,
@@ -773,6 +773,6 @@ export function createStarterLyricSong(): LyricSong {
   ].join('\n');
   return parseLrcToSong(sampleLrc, {
     durationSec: 22,
-    stylePreset: 'dual_line',
+    stylePreset: 'multi_scroll',
   });
 }

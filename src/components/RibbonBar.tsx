@@ -102,6 +102,7 @@ interface RibbonBarProps {
   onPushScreenStandby: () => void;
   onOpenModelManagerModal?: () => void;
   onOpenServerUpdateModal?: () => void;
+  onOpenTerminalDevices?: () => void;
 }
 
 export function RibbonBar({
@@ -160,6 +161,7 @@ export function RibbonBar({
   onPushScreenStandby,
   onOpenModelManagerModal,
   onOpenServerUpdateModal,
+  onOpenTerminalDevices,
 }: RibbonBarProps) {
   const [activeTab, setActiveTab] = useState<RibbonTab>('home');
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
@@ -335,6 +337,20 @@ export function RibbonBar({
                   <span>素材库...</span>
                 </button>
 
+                {onOpenTerminalDevices && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFileMenuOpen(false);
+                      onOpenTerminalDevices();
+                    }}
+                    className="w-full px-3 py-2 text-xs text-left flex items-center gap-2.5 hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white whitespace-nowrap cursor-pointer"
+                  >
+                    <Monitor className="w-3.5 h-3.5" />
+                    <span>终端设备...</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -344,7 +360,7 @@ export function RibbonBar({
                   className="w-full px-3 py-2 text-xs text-left flex items-center gap-2.5 hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white whitespace-nowrap cursor-pointer"
                 >
                   <FileUp className="w-3.5 h-3.5" />
-                  <span>导入配置...</span>
+                  <span>导入方案...</span>
                 </button>
 
                 <button
@@ -357,7 +373,7 @@ export function RibbonBar({
                   className="w-full px-3 py-2 text-xs text-left flex items-center gap-2.5 disabled:opacity-40 hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white whitespace-nowrap cursor-pointer"
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  <span>导出方案配置</span>
+                  <span>导出方案...</span>
                 </button>
 
                 <div className="my-1 border-t border-[#E2E8F0] dark:border-[#2D3542]" />

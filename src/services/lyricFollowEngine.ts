@@ -5,7 +5,17 @@ import {
   LyricSong,
   LyricSyncSnapshot,
   ModelLifecycleStage,
+  UnifiedAudioTarget,
 } from '../types/program';
+import {
+  loadSavedFollowMicTarget,
+  parseCompositeDeviceKey,
+  saveFollowMicTarget,
+} from './deviceRegistry';
+import {
+  StreamTransportState,
+  distributedMediaRouter,
+} from './distributedMediaRouter';
 import { findActivePositionAtTime } from './lyricCodec';
 import { publishLyricSnapshot } from './lyricStore';
 import { normalizeServerUrl } from './startupConfig';
@@ -373,6 +383,19 @@ export class LiveLyricFollowEngine {
   private playing = false;
   private followEnabled = false;
   private micDeviceId = '';
+  private micTarget: UnifiedAudioTarget | null = loadSavedFollowMicTarget();
+  private micTransport: StreamTransportState | 'idle' = 'idle';
+  private micError: string | null = null;
+  private micUnsub: (() => void) | null = null;
+  private micSourceNode: MediaStreamAudioSourceNode | null = null;
+  private micGainNode: GainNode | null = null;
+  private micStateListeners = new Set<
+    (info: {
+      target: UnifiedAudioTarget | null;
+      transport: StreamTransportState | 'idle';
+      error: string | null;
+    }) => void
+  >();
   private rafId: number | null = null;
   private tickTimerId: number | null = null;
   private liveInferTimerId: number | null = null;
@@ -826,9 +849,87 @@ export class LiveLyricFollowEngine {
     this.broadcastTick();
   }
 
-  async setFollowEnabled(enabled: boolean, micDeviceId = ''): Promise<void> {
+  private emitMicState(): void {
+    const info = {
+      target: this.micTarget,
+      transport: this.micTransport,
+      error: this.micError,
+    };
+    for (const fn of this.micStateListeners) {
+      try {
+        fn(info);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  getFollowMicTarget(): UnifiedAudioTarget | null {
+    return this.micTarget;
+  }
+
+  getFollowMicTransport(): StreamTransportState | 'idle' {
+    return this.micTransport;
+  }
+
+  subscribeFollowMicState(
+    listener: (info: {
+      target: UnifiedAudioTarget | null;
+      transport: StreamTransportState | 'idle';
+      error: string | null;
+    }) => void
+  ): () => void {
+    this.micStateListeners.add(listener);
+    listener({
+      target: this.micTarget,
+      transport: this.micTransport,
+      error: this.micError,
+    });
+    return () => {
+      this.micStateListeners.delete(listener);
+    };
+  }
+
+  private normalizeMicTarget(
+    micSpec?: string | UnifiedAudioTarget | null
+  ): UnifiedAudioTarget | null {
+    if (!micSpec) return this.micTarget;
+    if (typeof micSpec === 'string') {
+      const trimmed = micSpec.trim();
+      if (!trimmed) return this.micTarget;
+      const parsed = parseCompositeDeviceKey(trimmed);
+      return {
+        ownerClientId: parsed.ownerClientId || syncClient.getClientId(),
+        deviceId: parsed.deviceId,
+      };
+    }
+    return micSpec;
+  }
+
+  setFollowMicTarget(target: UnifiedAudioTarget | null): void {
+    this.micTarget = target;
+    this.micDeviceId = target?.deviceId || '';
+    saveFollowMicTarget(target);
+    this.emitMicState();
+    if (this.followEnabled) {
+      this.stopMicCapture();
+      void this.startMicCapture();
+    }
+  }
+
+  async setFollowEnabled(
+    enabled: boolean,
+    micSpec: string | UnifiedAudioTarget | null = ''
+  ): Promise<void> {
     this.followEnabled = enabled;
-    this.micDeviceId = micDeviceId;
+    const resolved = this.normalizeMicTarget(micSpec);
+    if (resolved) {
+      this.micTarget = resolved;
+      this.micDeviceId = resolved.deviceId;
+      saveFollowMicTarget(resolved);
+    } else if (typeof micSpec === 'string' && micSpec.trim()) {
+      this.micDeviceId = micSpec.trim();
+    }
     if (enabled) {
       this.stateMachine.resumeFollow();
       await this.startMicCapture();
@@ -839,6 +940,7 @@ export class LiveLyricFollowEngine {
       this.stopLiveWorkerLoop();
       this.stopMicCapture();
     }
+    this.emitMicState();
     this.broadcastTick();
   }
 
@@ -1168,32 +1270,25 @@ export class LiveLyricFollowEngine {
     }
   }
 
-  private async startMicCapture(): Promise<void> {
-    if (this.micStream) return;
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return;
+  private attachStreamToRingBuffer(stream: MediaStream): void {
+    if (this.micStream === stream && this.micAudioCtx) return;
+    this.detachAudioGraph();
+    this.micStream = stream;
     try {
-      const audioConstraints: MediaTrackConstraints = {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: false,
-      };
-      if (this.micDeviceId) {
-        audioConstraints.deviceId = { exact: this.micDeviceId };
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraints,
-        video: false,
-      });
-      this.micStream = stream;
-
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
       const ctx = new AudioCtx();
       this.micAudioCtx = ctx;
       const src = ctx.createMediaStreamSource(stream);
       const proc = ctx.createScriptProcessor(2048, 1, 1);
+      const muteGain = ctx.createGain();
+      muteGain.gain.value = 0;
+
+      this.micSourceNode = src;
       this.micProcessor = proc;
+      this.micGainNode = muteGain;
 
       proc.onaudioprocess = (ev) => {
         const input = ev.inputBuffer.getChannelData(0);
@@ -1205,13 +1300,25 @@ export class LiveLyricFollowEngine {
       };
 
       src.connect(proc);
-      proc.connect(ctx.destination);
+      proc.connect(muteGain);
+      muteGain.connect(ctx.destination);
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
     } catch {
-      // Mic permission unavailable; manual/timeclock mode remains functional
+      // Ignore AudioContext init error
     }
   }
 
-  private stopMicCapture(): void {
+  private detachAudioGraph(): void {
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.micSourceNode = null;
+    }
     if (this.micProcessor) {
       try {
         this.micProcessor.disconnect();
@@ -1220,16 +1327,57 @@ export class LiveLyricFollowEngine {
       }
       this.micProcessor = null;
     }
+    if (this.micGainNode) {
+      try {
+        this.micGainNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.micGainNode = null;
+    }
     if (this.micAudioCtx) {
       void this.micAudioCtx.close().catch(() => {});
       this.micAudioCtx = null;
     }
-    if (this.micStream) {
-      for (const track of this.micStream.getTracks()) {
-        track.stop();
+    this.micStream = null;
+  }
+
+  private async startMicCapture(): Promise<void> {
+    if (this.micUnsub) return;
+    const ownerClientId = this.micTarget?.ownerClientId || syncClient.getClientId();
+    const deviceId = this.micTarget?.deviceId || this.micDeviceId || 'default';
+    this.micTransport = 'connecting';
+    this.micError = null;
+    this.emitMicState();
+
+    this.micUnsub = distributedMediaRouter.subscribeStream(
+      {
+        ownerClientId,
+        deviceId,
+        kind: 'audioinput',
+      },
+      (state) => {
+        this.micTransport = state.transport;
+        this.micError = state.error;
+        if (state.stream) {
+          this.attachStreamToRingBuffer(state.stream);
+        } else if (state.transport === 'error') {
+          this.detachAudioGraph();
+        }
+        this.emitMicState();
       }
-      this.micStream = null;
+    );
+  }
+
+  private stopMicCapture(): void {
+    if (this.micUnsub) {
+      this.micUnsub();
+      this.micUnsub = null;
     }
+    this.detachAudioGraph();
+    this.micTransport = 'idle';
+    this.micError = null;
+    this.emitMicState();
   }
 
   private startLiveWorkerLoop(): void {

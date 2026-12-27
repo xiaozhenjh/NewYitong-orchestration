@@ -4,18 +4,21 @@ import {
   LyricColors,
   LyricLine,
   LyricSong,
-  LyricStylePreset,
   LyricSyncSnapshot,
   ProgramLayer,
 } from '../types/program';
-import {
-  createDefaultLyricColors,
-  findActivePositionAtTime,
-} from '../services/lyricCodec';
+import { findActivePositionAtTime } from '../services/lyricCodec';
 import {
   subscribeLyricSongs,
   subscribeLyricSyncSnapshot,
 } from '../services/lyricStore';
+
+export const STAGE_LYRIC_COLORS: LyricColors = {
+  upcoming: '#595959',
+  active: '#FFFFFF',
+  sung: '#FFFFFF',
+  bg: '#000000',
+};
 
 interface LyricLayerViewProps {
   layer: ProgramLayer;
@@ -23,75 +26,6 @@ interface LyricLayerViewProps {
   stageTimeSec?: number;
   seekSeq?: number;
   lyricSyncMode?: 'live' | 'timeline';
-}
-
-function renderCharSpan(
-  ch: LyricCharNode,
-  charState: 'sung' | 'active' | 'upcoming',
-  progress: number,
-  colors: LyricColors
-) {
-  const fillPct =
-    charState === 'sung'
-      ? 100
-      : charState === 'upcoming'
-        ? 0
-        : Math.max(0, Math.min(100, Math.round(progress * 10000) / 100));
-
-  const fillColor = charState === 'sung' ? colors.sung : colors.active;
-
-  return (
-    <span key={ch.id} className="relative inline-block whitespace-pre">
-      <span style={{ color: colors.upcoming }}>{ch.text}</span>
-      {fillPct > 0 && (
-        <span
-          aria-hidden="true"
-          className="absolute inset-0 pointer-events-none select-none"
-          style={{
-            color: fillColor,
-            clipPath: `inset(0 ${100 - fillPct}% 0 0)`,
-          }}
-        >
-          {ch.text}
-        </span>
-      )}
-    </span>
-  );
-}
-
-function renderLineChars(
-  line: LyricLine,
-  lineIdx: number,
-  activeLineIndex: number,
-  activeCharIndex: number,
-  activeCharProgress: number,
-  colors: LyricColors
-) {
-  return line.chars.map((ch, cIdx) => {
-    let charState: 'sung' | 'active' | 'upcoming' = 'upcoming';
-    let prog = 0;
-
-    if (lineIdx < activeLineIndex) {
-      charState = 'sung';
-      prog = 1;
-    } else if (lineIdx > activeLineIndex) {
-      charState = 'upcoming';
-      prog = 0;
-    } else {
-      if (cIdx < activeCharIndex) {
-        charState = 'sung';
-        prog = 1;
-      } else if (cIdx === activeCharIndex) {
-        charState = 'active';
-        prog = activeCharProgress;
-      } else {
-        charState = 'upcoming';
-        prog = 0;
-      }
-    }
-
-    return renderCharSpan(ch, charState, prog, colors);
-  });
 }
 
 export interface CharSpanPct {
@@ -794,32 +728,24 @@ export function LyricLayerView({
     );
   }
 
-  const preset: LyricStylePreset = cfg?.stylePreset || song.stylePreset || 'dual_line';
   const baseFontPx = Math.max(20, Math.min(96, cfg?.fontSize || song.fontSize || 42));
   const scaledFontPx = Math.max(8, Math.round(baseFontPx * scaleFactor * 10) / 10);
   const padX = Math.max(4, Math.round(32 * scaleFactor));
   const padY = Math.max(2, Math.round(16 * scaleFactor));
-  const rowGap = Math.max(2, Math.round(14 * scaleFactor));
-
-  const colors: LyricColors = {
-    ...createDefaultLyricColors(),
-    ...song.colors,
-    ...cfg?.colors,
-  };
 
   const isBgTransparent =
     cfg?.bgTransparent !== undefined
       ? cfg.bgTransparent
-      : colors.bgTransparent !== undefined
-        ? colors.bgTransparent
-        : colors.bg === 'transparent' || colors.bg === '#080C14';
+      : cfg?.colors?.bgTransparent !== undefined
+        ? cfg.colors.bgTransparent
+        : true;
 
-  const resolvedBg = isBgTransparent ? 'transparent' : colors.bg || '#080C14';
+  const resolvedBg = isBgTransparent ? 'transparent' : STAGE_LYRIC_COLORS.bg;
   const useTextStroke =
     cfg?.textStroke !== undefined
       ? cfg.textStroke
-      : colors.textStroke !== undefined
-        ? colors.textStroke
+      : cfg?.colors?.textStroke !== undefined
+        ? cfg.colors.textStroke
         : true;
 
   const strokeFilter = useTextStroke
@@ -827,147 +753,22 @@ export function LyricLayerView({
     : undefined;
 
   const pos = findActivePositionAtTime(song.lines, renderTimeSec);
-  const activeIdx = Math.max(0, pos.lineIndex);
-  const currentLine = song.lines[activeIdx] || null;
-  const nextLine = activeIdx + 1 < song.lines.length ? song.lines[activeIdx + 1] : null;
-  const prevLine = activeIdx - 1 >= 0 ? song.lines[activeIdx - 1] : null;
 
-  if (preset === 'bottom_bar') {
-    return (
-      <div
-        ref={containerRef}
-        className="w-full h-full flex flex-col items-center justify-center text-center select-none pointer-events-none overflow-hidden"
-        style={{
-          backgroundColor: resolvedBg,
-          padding: `${padY}px ${padX}px`,
-        }}
-      >
-        {currentLine && (
-          <div
-            className="w-full flex flex-wrap items-center justify-center font-bold tracking-wide leading-snug"
-            style={{
-              fontSize: `${Math.max(8, Math.round(scaledFontPx * 0.85 * 10) / 10)}px`,
-              filter: strokeFilter,
-            }}
-          >
-            {renderLineChars(
-              currentLine,
-              activeIdx,
-              pos.lineIndex,
-              pos.charIndex,
-              pos.charProgress,
-              colors
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  if (preset === 'karaoke_center') {
-    return (
-      <div
-        ref={containerRef}
-        className="w-full h-full flex flex-col items-center justify-center text-center select-none pointer-events-none overflow-hidden"
-        style={{
-          backgroundColor: resolvedBg,
-          padding: `${padY}px ${padX}px`,
-        }}
-      >
-        {currentLine && (
-          <div
-            className="w-full flex flex-wrap items-center justify-center font-bold tracking-wide leading-tight"
-            style={{
-              fontSize: `${Math.max(9, Math.round(scaledFontPx * 1.15 * 10) / 10)}px`,
-              filter: strokeFilter,
-            }}
-          >
-            {renderLineChars(
-              currentLine,
-              activeIdx,
-              pos.lineIndex,
-              pos.charIndex,
-              pos.charProgress,
-              colors
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  if (preset === 'multi_scroll') {
-    return (
-      <div ref={containerRef} className="w-full h-full overflow-hidden">
-        <MultiScrollLyricView
-          lines={song.lines}
-          activeLineIndex={pos.lineIndex}
-          activeCharIndex={pos.charIndex}
-          activeCharProgress={pos.charProgress}
-          currentTimeSec={renderTimeSec}
-          colors={colors}
-          fontSizePx={scaledFontPx}
-          backgroundColor={resolvedBg}
-          padding={`${padY}px ${padX}px`}
-          rowGapPx={Math.max(4, Math.round(scaledFontPx * 0.65))}
-          strokeFilter={strokeFilter}
-        />
-      </div>
-    );
-  }
-
-  // Default: dual_line (2-line alternating teleprompter)
   return (
-    <div
-      ref={containerRef}
-      className="w-full h-full flex flex-col items-center justify-center select-none pointer-events-none overflow-hidden"
-      style={{
-        backgroundColor: resolvedBg,
-        padding: `${padY}px ${padX}px`,
-        gap: `${rowGap}px`,
-      }}
-    >
-      {currentLine && (
-        <div
-          className="w-full flex flex-wrap items-center justify-center text-center font-bold tracking-wide leading-snug"
-          style={{
-            fontSize: `${scaledFontPx}px`,
-            filter: strokeFilter,
-          }}
-        >
-          {renderLineChars(
-            currentLine,
-            activeIdx,
-            pos.lineIndex,
-            pos.charIndex,
-            pos.charProgress,
-            colors
-          )}
-        </div>
-      )}
-      {nextLine ? (
-        <div
-          className="w-full text-center font-medium leading-snug opacity-80 truncate"
-          style={{
-            fontSize: `${Math.max(7, Math.round(scaledFontPx * 0.74 * 10) / 10)}px`,
-            color: colors.upcoming,
-            filter: strokeFilter,
-          }}
-        >
-          {nextLine.chars.map((c) => c.text).join('')}
-        </div>
-      ) : prevLine ? (
-        <div
-          className="w-full text-center font-medium leading-snug opacity-60 truncate"
-          style={{
-            fontSize: `${Math.max(7, Math.round(scaledFontPx * 0.74 * 10) / 10)}px`,
-            color: colors.sung,
-            filter: strokeFilter,
-          }}
-        >
-          {prevLine.chars.map((c) => c.text).join('')}
-        </div>
-      ) : null}
+    <div ref={containerRef} className="w-full h-full overflow-hidden">
+      <MultiScrollLyricView
+        lines={song.lines}
+        activeLineIndex={pos.lineIndex}
+        activeCharIndex={pos.charIndex}
+        activeCharProgress={pos.charProgress}
+        currentTimeSec={renderTimeSec}
+        colors={STAGE_LYRIC_COLORS}
+        fontSizePx={scaledFontPx}
+        backgroundColor={resolvedBg}
+        padding={`${padY}px ${padX}px`}
+        rowGapPx={Math.max(4, Math.round(scaledFontPx * 0.65))}
+        strokeFilter={strokeFilter}
+      />
     </div>
   );
 }

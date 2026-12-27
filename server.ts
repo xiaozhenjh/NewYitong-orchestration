@@ -4,11 +4,13 @@ import type { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { createRequire } from 'module';
 import JSZip from 'jszip';
 import { WebSocketServer, WebSocket } from 'ws';
 import { HostBlePeripheralBridge, checkBlePeripheralSupport } from './blePeripheral.ts';
+import { injectBridgeSdkIntoHtml, sanitizeHtmlSlug } from './src/services/htmlBridgeScript.ts';
 
 type AppMode = 'director' | 'screen' | 'remote';
 
@@ -31,7 +33,7 @@ function readCurrentVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.3.24';
+  return '1.3.31';
 }
 
 const SERVER_VERSION = readCurrentVersion();
@@ -47,6 +49,7 @@ interface MediaFileMeta {
   storedName: string;
   mimeType: string;
   sizeBytes: number;
+  sha256?: string;
   uploadedAt: string;
   videoCodec?: string;
   pixFmt?: string;
@@ -158,6 +161,34 @@ interface DistributedTaskRecord {
   };
 }
 
+interface ServerDeviceInfo {
+  deviceId: string;
+  kind: 'videoinput' | 'audioinput' | 'audiooutput';
+  label: string;
+  groupId?: string;
+  permissionGranted: boolean;
+  isDefault?: boolean;
+}
+
+interface ServerDeviceSnapshot {
+  clientId: string;
+  label: string;
+  mode: AppMode;
+  devices: ServerDeviceInfo[];
+  supportsSetSinkId: boolean;
+  videoPermission: 'granted' | 'prompt' | 'denied' | 'unknown';
+  audioPermission: 'granted' | 'prompt' | 'denied' | 'unknown';
+  updatedAt: string;
+}
+
+interface ServerScreenAudioRoute {
+  clientId: string;
+  muted: boolean;
+  outputDeviceId: string;
+  outputLabel?: string;
+  updatedAt: string;
+}
+
 interface ClientConn {
   ws: WebSocket;
   clientId: string;
@@ -165,6 +196,7 @@ interface ClientConn {
   label: string;
   connectedAt: string;
   capabilities?: NodeComputeCapability;
+  deviceSnapshot?: ServerDeviceSnapshot;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -212,6 +244,27 @@ const STANDBY_FILE = path.join(DATA_DIR, 'standby.json');
 const LIVE_FILE = path.join(DATA_DIR, 'live.json');
 const UPDATE_CONFIG_FILE = path.join(DATA_DIR, 'update-config.json');
 const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
+const HTML_SERVICES_FILE = path.join(DATA_DIR, 'html-services.json');
+
+interface ServerHtmlServiceRecord {
+  serviceId: string;
+  slug: string;
+  name: string;
+  mode: 'file' | 'zip';
+  bundleId: string;
+  entryPath: string;
+  port?: number;
+  enableHooks: boolean;
+  enabled: boolean;
+  mountPath: string;
+  portActive?: boolean;
+  portError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const dedicatedHtmlServers = new Map<string, { port: number; server: http.Server }>();
+let htmlSharedState: Record<string, unknown> = {};
 
 export type ServerModelPurpose = 'live_align' | 'offline_align' | 'vad' | 'vocab' | 'general';
 
@@ -1117,8 +1170,141 @@ async function downloadModelFileFromMirrors(
 
 const clients = new Map<WebSocket, ClientConn>();
 let lastScreenReport: unknown = null;
+const screenReportsByClient = new Map<string, Record<string, unknown>>();
+const screenAudioRoutesByClient = new Map<string, ServerScreenAudioRoute>();
+const mediaRelayRoutes = new Map<
+  string,
+  {
+    sourceClientId: string;
+    deviceId: string;
+    kind: 'videoinput' | 'audioinput';
+    subscribers: Set<string>;
+    relaySubscribers: Set<string>;
+  }
+>();
 const probeJobs = new Map<string, Promise<MediaFileMeta | null>>();
 const compatJobs = new Map<string, Promise<string | null>>();
+
+function makeStreamKey(sourceClientId: string, deviceId: string): string {
+  return `${sourceClientId}::${deviceId}`;
+}
+
+function sendToClientId(clientId: string, payload: unknown): boolean {
+  let delivered = false;
+  for (const c of clients.values()) {
+    if (c.clientId === clientId && c.ws.readyState === WebSocket.OPEN) {
+      sendWs(c.ws, payload);
+      delivered = true;
+    }
+  }
+  return delivered;
+}
+
+function sanitizeDeviceSnapshot(
+  raw: unknown,
+  fallback: { clientId: string; label: string; mode: AppMode }
+): ServerDeviceSnapshot | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawDevices = Array.isArray(obj.devices) ? obj.devices : [];
+  const devices: ServerDeviceInfo[] = [];
+  for (const d of rawDevices.slice(0, 64)) {
+    if (!d || typeof d !== 'object') continue;
+    const item = d as Record<string, unknown>;
+    const kind =
+      item.kind === 'videoinput' || item.kind === 'audioinput' || item.kind === 'audiooutput'
+        ? item.kind
+        : null;
+    const deviceId = typeof item.deviceId === 'string' ? item.deviceId.slice(0, 180) : '';
+    if (!kind || !deviceId) continue;
+    devices.push({
+      deviceId,
+      kind,
+      label:
+        typeof item.label === 'string' && item.label.trim()
+          ? item.label.trim().slice(0, 96)
+          : kind === 'videoinput'
+            ? '摄像头'
+            : kind === 'audioinput'
+              ? '麦克风'
+              : '扬声器',
+      groupId: typeof item.groupId === 'string' ? item.groupId.slice(0, 128) : undefined,
+      permissionGranted: Boolean(item.permissionGranted),
+      isDefault: Boolean(item.isDefault),
+    });
+  }
+  const perm = (v: unknown): 'granted' | 'prompt' | 'denied' | 'unknown' =>
+    v === 'granted' || v === 'prompt' || v === 'denied' ? v : 'unknown';
+
+  return {
+    clientId: fallback.clientId,
+    label: fallback.label,
+    mode: fallback.mode,
+    devices,
+    supportsSetSinkId: Boolean(obj.supportsSetSinkId),
+    videoPermission: perm(obj.videoPermission),
+    audioPermission: perm(obj.audioPermission),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function getScreenReportsRecord(): Record<string, Record<string, unknown>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [k, v] of screenReportsByClient.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function getScreenAudioRoutesRecord(): Record<string, ServerScreenAudioRoute> {
+  const out: Record<string, ServerScreenAudioRoute> = {};
+  for (const [k, v] of screenAudioRoutesByClient.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function cleanupClientMediaRoutes(clientId: string): void {
+  for (const [key, route] of mediaRelayRoutes.entries()) {
+    if (route.sourceClientId === clientId) {
+      for (const subId of route.subscribers) {
+        if (subId !== clientId) {
+          sendToClientId(subId, {
+            type: 'media_stream:source_offline',
+            sourceClientId: clientId,
+            deviceId: route.deviceId,
+          });
+        }
+      }
+      mediaRelayRoutes.delete(key);
+      continue;
+    }
+    const hadSub = route.subscribers.delete(clientId);
+    const hadRelay = route.relaySubscribers.delete(clientId);
+    if (hadSub && route.subscribers.size === 0) {
+      sendToClientId(route.sourceClientId, {
+        type: 'media_stream:demand',
+        deviceId: route.deviceId,
+        kind: route.kind,
+        active: false,
+        relayActive: false,
+        subscriberIds: [],
+        relaySubscriberIds: [],
+      });
+      mediaRelayRoutes.delete(key);
+    } else if (hadSub || hadRelay) {
+      sendToClientId(route.sourceClientId, {
+        type: 'media_stream:demand',
+        deviceId: route.deviceId,
+        kind: route.kind,
+        active: route.subscribers.size > 0,
+        relayActive: route.relaySubscribers.size > 0,
+        subscriberIds: Array.from(route.subscribers),
+        relaySubscriberIds: Array.from(route.relaySubscribers),
+      });
+    }
+  }
+}
 
 function computeNeedsTranscode(meta: MediaFileMeta): boolean {
   const ext = path.extname(meta.storedName || '').toLowerCase();
@@ -1351,6 +1537,8 @@ function getPeerList() {
     label: c.label,
     connectedAt: c.connectedAt,
     capabilities: c.capabilities,
+    deviceSnapshot: c.deviceSnapshot,
+    audioRoute: screenAudioRoutesByClient.get(c.clientId),
   }));
 }
 
@@ -2395,7 +2583,7 @@ async function startServer() {
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id, X-Model-Purpose, X-Upload-Id, X-Offset, X-Task-Id'
+      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id, X-Model-Purpose, X-Upload-Id, X-Offset, X-Task-Id, X-Service-Name, X-Service-Slug, X-Service-Mode, X-Service-Port, X-Enable-Hooks'
     );
     res.setHeader(
       'Access-Control-Expose-Headers',
@@ -2421,6 +2609,25 @@ async function startServer() {
       remotesCount: peers.filter((p) => p.mode === 'remote').length,
       bluetoothConnected: Boolean(btBridgeStream),
     });
+  });
+
+  // WebRTC ICE Server Configuration Endpoint
+  app.get('/api/rtc/config', (_req: Request, res: Response) => {
+    let iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+    ];
+    const rawEnv = process.env.RTC_ICE_SERVERS_JSON;
+    if (rawEnv) {
+      try {
+        const parsed = JSON.parse(rawEnv);
+        if (Array.isArray(parsed)) {
+          iceServers = parsed;
+        }
+      } catch {
+        // Fallback to default STUN config
+      }
+    }
+    res.json({ iceServers });
   });
 
   // Server Bluetooth RFCOMM / Serial Port Bridge
@@ -2907,6 +3114,8 @@ try {
       revisions: store.revisions,
       peers: getPeerList(),
       lastScreenReport,
+      screenReports: getScreenReportsRecord(),
+      screenAudioRoutes: getScreenAudioRoutesRecord(),
     });
   });
 
@@ -2958,6 +3167,7 @@ try {
     const MAX_BYTES = 512 * 1024 * 1024;
     let totalBytes = 0;
     let aborted = false;
+    const hash = crypto.createHash('sha256');
     const writeStream = fs.createWriteStream(targetPath);
 
     req.on('data', (chunk: Buffer) => {
@@ -2967,7 +3177,9 @@ try {
         writeStream.destroy();
         fs.unlink(targetPath, () => {});
         res.status(413).json({ error: 'File exceeds 512MB limit' });
+        return;
       }
+      hash.update(chunk);
     });
 
     req.pipe(writeStream);
@@ -2982,6 +3194,7 @@ try {
         storedName,
         mimeType: resolvedMime,
         sizeBytes: totalBytes,
+        sha256: hash.digest('hex'),
         uploadedAt: new Date().toISOString(),
       };
       store.mediaFiles[mediaId] = newMeta;
@@ -3194,9 +3407,520 @@ try {
     }
 
     const mime = resolveMediaMime(targetPath);
+    if (
+      /\.html?$/i.test(targetPath) &&
+      String(req.query.xytHooks || '') === '1'
+    ) {
+      const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+      const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).split(',')[0].trim();
+      const htmlText = fs.readFileSync(targetPath, 'utf8');
+      const injected = injectBridgeSdkIntoHtml(htmlText, {
+        serverBaseUrl: `${protoHeader}://${hostHeader}`,
+        enableHooks: true,
+      });
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(injected);
+      return;
+    }
     res.setHeader('Content-Type', mime);
     res.setHeader('Cache-Control', 'public, max-age=3600');
     fs.createReadStream(targetPath).pipe(res);
+  });
+
+  // --- HTML Service Registry (/h/:slug + optional dedicated port) ---
+  const RESERVED_HTML_SLUGS = new Set(['api', 'ws', 'assets', 'h', 'ort-wasm', 'src', 'node_modules']);
+
+  const readHtmlServices = (): Record<string, ServerHtmlServiceRecord> => {
+    return readJsonSafe<Record<string, ServerHtmlServiceRecord>>(HTML_SERVICES_FILE, {});
+  };
+
+  const writeHtmlServices = (services: Record<string, ServerHtmlServiceRecord>): void => {
+    writeJsonAtomic(HTML_SERVICES_FILE, services);
+  };
+
+  const resolveUniqueHtmlSlug = (
+    desired: string,
+    services: Record<string, ServerHtmlServiceRecord>,
+    ignoreBundleId?: string
+  ): string => {
+    let base = sanitizeHtmlSlug(desired) || `html-${Math.random().toString(36).slice(2, 6)}`;
+    if (RESERVED_HTML_SLUGS.has(base)) {
+      base = `app-${base}`;
+    }
+    let candidate = base;
+    let suffix = 2;
+    const isTaken = (s: string) =>
+      RESERVED_HTML_SLUGS.has(s) ||
+      Object.values(services).some((rec) => rec.bundleId !== ignoreBundleId && rec.slug === s);
+    while (isTaken(candidate)) {
+      candidate = `${base.slice(0, 40)}-${suffix++}`;
+    }
+    return candidate;
+  };
+
+  const serveHtmlBundleAsset = (
+    req: Request,
+    res: Response,
+    bundleId: string,
+    relPathRaw: string,
+    options: { slug?: string; enableHooks: boolean; mainServerOrigin: string }
+  ): void => {
+    const bundleDir = path.resolve(HTML_BUNDLES_DIR, bundleId);
+    if (!bundleDir.startsWith(HTML_BUNDLES_DIR + path.sep) || !fs.existsSync(bundleDir)) {
+      res.status(404).send('HTML service bundle not found');
+      return;
+    }
+
+    let relPath = relPathRaw;
+    try {
+      relPath = decodeURIComponent(relPathRaw);
+    } catch {
+      relPath = relPathRaw;
+    }
+    relPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!relPath) relPath = 'index.html';
+
+    let targetPath = path.resolve(bundleDir, relPath);
+    if (!targetPath.startsWith(bundleDir + path.sep) && targetPath !== bundleDir) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+      targetPath = path.join(targetPath, 'index.html');
+    }
+
+    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+      res.status(404).send('File not found');
+      return;
+    }
+
+    const isHtmlDoc = /\.html?$/i.test(targetPath);
+    if (isHtmlDoc && options.enableHooks) {
+      const rawHtml = fs.readFileSync(targetPath, 'utf8');
+      const injected = injectBridgeSdkIntoHtml(rawHtml, {
+        slug: options.slug,
+        serverBaseUrl: options.mainServerOrigin,
+        enableHooks: true,
+      });
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(injected);
+      return;
+    }
+
+    res.setHeader('Content-Type', resolveMediaMime(targetPath));
+    res.setHeader('Cache-Control', isHtmlDoc ? 'no-cache' : 'public, max-age=3600');
+    fs.createReadStream(targetPath).pipe(res);
+  };
+
+  const stopDedicatedHtmlPort = async (bundleId: string): Promise<void> => {
+    const active = dedicatedHtmlServers.get(bundleId);
+    if (!active) return;
+    dedicatedHtmlServers.delete(bundleId);
+    await new Promise<void>((resolve) => {
+      try {
+        active.server.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  };
+
+  const reconcileDedicatedHtmlPort = async (
+    svc: ServerHtmlServiceRecord,
+    servicesMap: Record<string, ServerHtmlServiceRecord>
+  ): Promise<ServerHtmlServiceRecord> => {
+    const requestedPort = Number(svc.port || 0);
+    const existing = dedicatedHtmlServers.get(svc.bundleId);
+
+    if (!svc.enabled || !Number.isInteger(requestedPort) || requestedPort <= 0) {
+      await stopDedicatedHtmlPort(svc.bundleId);
+      return {
+        ...svc,
+        port: requestedPort > 0 ? requestedPort : undefined,
+        portActive: false,
+        portError: undefined,
+      };
+    }
+
+    if (requestedPort < 1024 || requestedPort > 65535 || requestedPort === PORT) {
+      await stopDedicatedHtmlPort(svc.bundleId);
+      return {
+        ...svc,
+        port: requestedPort,
+        portActive: false,
+        portError: requestedPort === PORT ? `不能与主服务端口 ${PORT} 相同` : '端口须在 1024-65535 之间',
+      };
+    }
+
+    const conflict = Object.values(servicesMap).find(
+      (other) =>
+        other.bundleId !== svc.bundleId &&
+        other.enabled &&
+        other.port === requestedPort &&
+        dedicatedHtmlServers.has(other.bundleId)
+    );
+    if (conflict) {
+      await stopDedicatedHtmlPort(svc.bundleId);
+      return {
+        ...svc,
+        port: requestedPort,
+        portActive: false,
+        portError: `端口 ${requestedPort} 已被「${conflict.name}」占用`,
+      };
+    }
+
+    if (existing && existing.port === requestedPort) {
+      return { ...svc, port: requestedPort, portActive: true, portError: undefined };
+    }
+
+    await stopDedicatedHtmlPort(svc.bundleId);
+
+    return new Promise((resolve) => {
+      const subApp = express();
+      subApp.use((req: Request, res: Response, next: NextFunction) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+        next();
+      });
+
+      subApp.get('*', (req: Request, res: Response) => {
+        const latestMap = readHtmlServices();
+        const currentSvc = latestMap[svc.bundleId];
+        if (!currentSvc || !currentSvc.enabled) {
+          res.status(404).send('HTML service stopped');
+          return;
+        }
+        const hostOnly = String(req.headers.host || '127.0.0.1').split(':')[0];
+        const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+        const mainOrigin = `${proto}://${hostOnly}:${PORT}`;
+        const rawPath = req.path.replace(/^\/+/, '');
+        const rel = rawPath || currentSvc.entryPath || 'index.html';
+        serveHtmlBundleAsset(req, res, currentSvc.bundleId, rel, {
+          slug: currentSvc.slug,
+          enableHooks: currentSvc.enableHooks !== false,
+          mainServerOrigin: mainOrigin,
+        });
+      });
+
+      const subServer = http.createServer(subApp);
+      let settled = false;
+
+      subServer.once('error', (err: NodeJS.ErrnoException) => {
+        if (!settled) {
+          settled = true;
+          dedicatedHtmlServers.delete(svc.bundleId);
+          resolve({
+            ...svc,
+            port: requestedPort,
+            portActive: false,
+            portError:
+              err.code === 'EADDRINUSE'
+                ? `端口 ${requestedPort} 已被占用`
+                : err.message || '独立端口启动失败',
+          });
+        }
+      });
+
+      subServer.listen(requestedPort, '0.0.0.0', () => {
+        if (!settled) {
+          settled = true;
+          dedicatedHtmlServers.set(svc.bundleId, { port: requestedPort, server: subServer });
+          console.log(`[新艺通服务端] HTML dedicated port :${requestedPort} -> /h/${svc.slug}`);
+          resolve({
+            ...svc,
+            port: requestedPort,
+            portActive: true,
+            portError: undefined,
+          });
+        }
+      });
+    });
+  };
+
+  // Boot persisted HTML services with dedicated ports
+  void (async () => {
+    const initialMap = readHtmlServices();
+    let changed = false;
+    for (const [bId, rec] of Object.entries(initialMap)) {
+      if (rec.enabled && rec.port && rec.port > 0) {
+        const updated = await reconcileDedicatedHtmlPort(rec, initialMap);
+        initialMap[bId] = updated;
+        changed = true;
+      }
+    }
+    if (changed) writeHtmlServices(initialMap);
+  })();
+
+  // List managed HTML services
+  app.get('/api/html/services', (_req: Request, res: Response) => {
+    const map = readHtmlServices();
+    const list = Object.values(map).map((s) => ({
+      ...s,
+      portActive: dedicatedHtmlServers.has(s.bundleId),
+    }));
+    res.json({ ok: true, services: list });
+  });
+
+  // Publish single .html or .zip bundle as a mounted server HTML service
+  app.post('/api/html/services/publish', (req: Request, res: Response) => {
+    const rawId = String(req.headers['x-bundle-id'] || req.query.bundleId || '');
+    const bundleId = sanitizeMediaId(rawId);
+    if (!bundleId) {
+      res.status(400).json({ error: '无效的服务标识 bundleId' });
+      return;
+    }
+
+    const decodeHeader = (val: unknown, fallback: string) => {
+      const s = String(val || '').trim();
+      if (!s) return fallback;
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    };
+
+    const fileName = path.basename(decodeHeader(req.headers['x-file-name'], 'index.html')) || 'index.html';
+    const serviceName = decodeHeader(req.headers['x-service-name'], fileName.replace(/\.[^.]+$/, '')).slice(0, 64);
+    const desiredSlug = decodeHeader(req.headers['x-service-slug'], serviceName || bundleId);
+    const mode = String(req.headers['x-service-mode'] || '') === 'zip' ? 'zip' : 'file';
+    const parsedPort = Number(req.headers['x-service-port'] || 0);
+    const requestedPort = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : undefined;
+    const enableHooks = String(req.headers['x-enable-hooks'] ?? '1') !== '0';
+
+    const MAX_BUNDLE_BYTES = 200 * 1024 * 1024;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let aborted = false;
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BUNDLE_BYTES) {
+        aborted = true;
+        res.status(413).json({ error: 'HTML 服务包超过 200MB 限制' });
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', async () => {
+      if (aborted) return;
+      try {
+        const buf = Buffer.concat(chunks);
+        const bundleDir = path.resolve(HTML_BUNDLES_DIR, bundleId);
+        if (!bundleDir.startsWith(HTML_BUNDLES_DIR + path.sep)) {
+          res.status(400).json({ error: 'Invalid bundle directory' });
+          return;
+        }
+        if (fs.existsSync(bundleDir)) {
+          fs.rmSync(bundleDir, { recursive: true, force: true });
+        }
+        fs.mkdirSync(bundleDir, { recursive: true });
+
+        let entryPath = 'index.html';
+        if (mode === 'zip') {
+          const zip = await JSZip.loadAsync(buf);
+          const extractedHtmlPaths: string[] = [];
+          for (const [rawEntryName, zipEntry] of Object.entries(zip.files)) {
+            if (zipEntry.dir) continue;
+            const relClean = rawEntryName.replace(/\\/g, '/').replace(/^\/+/, '');
+            if (!relClean || relClean.startsWith('__MACOSX/') || relClean.includes('/__MACOSX/')) {
+              continue;
+            }
+            const destPath = path.resolve(bundleDir, relClean);
+            if (!destPath.startsWith(bundleDir + path.sep)) {
+              fs.rmSync(bundleDir, { recursive: true, force: true });
+              res.status(400).json({ error: `非法压缩包路径: ${rawEntryName}` });
+              return;
+            }
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            const content = await zipEntry.async('nodebuffer');
+            fs.writeFileSync(destPath, content);
+            if (/\.html?$/i.test(relClean)) {
+              extractedHtmlPaths.push(relClean);
+            }
+          }
+          if (extractedHtmlPaths.length === 0) {
+            fs.rmSync(bundleDir, { recursive: true, force: true });
+            res.status(400).json({ error: '压缩包内未找到 HTML 入口文件' });
+            return;
+          }
+          extractedHtmlPaths.sort((a, b) => {
+            const dA = a.split('/').length;
+            const dB = b.split('/').length;
+            if (dA !== dB) return dA - dB;
+            const bA = path.basename(a).toLowerCase();
+            const bB = path.basename(b).toLowerCase();
+            const idxA = bA === 'index.html' || bA === 'index.htm';
+            const idxB = bB === 'index.html' || bB === 'index.htm';
+            if (idxA && !idxB) return -1;
+            if (!idxA && idxB) return 1;
+            return a.localeCompare(b);
+          });
+          entryPath = extractedHtmlPaths[0];
+        } else {
+          const destPath = path.resolve(bundleDir, 'index.html');
+          fs.writeFileSync(destPath, buf);
+          entryPath = 'index.html';
+        }
+
+        // Also mirror raw archive/html in mediaFiles so screen pre-caching / offline fallback works
+        const storedName = `${bundleId}.${mode === 'zip' ? 'zip' : 'html'}`;
+        const rawPath = resolveSafeMediaPath(storedName);
+        if (rawPath) {
+          fs.writeFileSync(rawPath, buf);
+          store.mediaFiles[bundleId] = {
+            mediaId: bundleId,
+            fileName,
+            storedName,
+            mimeType: mode === 'zip' ? 'application/zip' : 'text/html; charset=utf-8',
+            sizeBytes: buf.length,
+            uploadedAt: new Date().toISOString(),
+          };
+          writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+        }
+
+        const servicesMap = readHtmlServices();
+        const slug = resolveUniqueHtmlSlug(desiredSlug, servicesMap, bundleId);
+        const now = new Date().toISOString();
+        const prev = servicesMap[bundleId];
+        const baseRec: ServerHtmlServiceRecord = {
+          serviceId: prev?.serviceId || `hsvc_${bundleId}`,
+          slug,
+          name: serviceName || slug,
+          mode,
+          bundleId,
+          entryPath,
+          port: requestedPort,
+          enableHooks,
+          enabled: true,
+          mountPath: `/h/${slug}/`,
+          createdAt: prev?.createdAt || now,
+          updatedAt: now,
+        };
+
+        const reconciled = await reconcileDedicatedHtmlPort(baseRec, servicesMap);
+        servicesMap[bundleId] = reconciled;
+        writeHtmlServices(servicesMap);
+
+        res.json({ ok: true, service: reconciled });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : '发布服务端 HTML 失败',
+        });
+      }
+    });
+
+    req.on('error', () => {
+      if (!aborted) {
+        res.status(500).json({ error: '读取上传数据失败' });
+      }
+    });
+  });
+
+  // Update HTML service slug / port / hook injection / enabled status
+  app.patch('/api/html/services/:bundleId', async (req: Request, res: Response) => {
+    const bundleId = sanitizeMediaId(String(req.params.bundleId || ''));
+    if (!bundleId) {
+      res.status(400).json({ error: 'Invalid bundleId' });
+      return;
+    }
+    const servicesMap = readHtmlServices();
+    const existing = servicesMap[bundleId];
+    if (!existing) {
+      res.status(404).json({ error: '未找到对应的 HTML 托管服务' });
+      return;
+    }
+
+    const nextSlug =
+      typeof req.body?.slug === 'string' && req.body.slug.trim()
+        ? resolveUniqueHtmlSlug(req.body.slug, servicesMap, bundleId)
+        : existing.slug;
+    const nextPortRaw = req.body?.port;
+    const nextPort =
+      nextPortRaw === undefined
+        ? existing.port
+        : Number.isInteger(Number(nextPortRaw)) && Number(nextPortRaw) > 0
+          ? Number(nextPortRaw)
+          : undefined;
+
+    const draft: ServerHtmlServiceRecord = {
+      ...existing,
+      name:
+        typeof req.body?.name === 'string' && req.body.name.trim()
+          ? req.body.name.trim().slice(0, 64)
+          : existing.name,
+      slug: nextSlug,
+      mountPath: `/h/${nextSlug}/`,
+      port: nextPort,
+      enableHooks:
+        typeof req.body?.enableHooks === 'boolean' ? req.body.enableHooks : existing.enableHooks,
+      enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : existing.enabled,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const reconciled = await reconcileDedicatedHtmlPort(draft, servicesMap);
+    servicesMap[bundleId] = reconciled;
+    writeHtmlServices(servicesMap);
+    res.json({ ok: true, service: reconciled });
+  });
+
+  // Stop & remove HTML service
+  app.delete('/api/html/services/:bundleId', async (req: Request, res: Response) => {
+    const bundleId = sanitizeMediaId(String(req.params.bundleId || ''));
+    if (!bundleId) {
+      res.status(400).json({ error: 'Invalid bundleId' });
+      return;
+    }
+    await stopDedicatedHtmlPort(bundleId);
+    const servicesMap = readHtmlServices();
+    if (servicesMap[bundleId]) {
+      delete servicesMap[bundleId];
+      writeHtmlServices(servicesMap);
+    }
+    res.json({ ok: true });
+  });
+
+  // Serve mounted HTML services on main server at /h/:slug/*
+  app.get('/h/:slug', (req: Request, res: Response) => {
+    const slug = sanitizeHtmlSlug(String(req.params.slug || ''));
+    if (!slug) {
+      res.status(404).send('HTML service not found');
+      return;
+    }
+    const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+    res.redirect(302, `/h/${encodeURIComponent(slug)}/${qs}`);
+  });
+
+  app.get('/h/:slug/*', (req: Request, res: Response) => {
+    const slug = sanitizeHtmlSlug(String(req.params.slug || ''));
+    if (!slug) {
+      res.status(404).send('HTML service not found');
+      return;
+    }
+    const servicesMap = readHtmlServices();
+    const svc = Object.values(servicesMap).find((s) => s.slug === slug && s.enabled);
+    if (!svc) {
+      res.status(404).send('HTML service not found or stopped');
+      return;
+    }
+    const wildcard = String((req.params as Record<string, string>)[0] || '');
+    const relPath = wildcard || svc.entryPath || 'index.html';
+    const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).split(',')[0].trim();
+
+    serveHtmlBundleAsset(req, res, svc.bundleId, relPath, {
+      slug: svc.slug,
+      enableHooks: svc.enableHooks !== false,
+      mainServerOrigin: `${protoHeader}://${hostHeader}`,
+    });
   });
 
   const streamFileWithRange = (
@@ -3267,7 +3991,95 @@ try {
       needsTranscode: Boolean(meta.needsTranscode),
       compatReady: Boolean(compatPath && fs.existsSync(compatPath)),
       ffmpegAvailable,
+      sha256: meta.sha256,
     });
+  });
+
+  // Batch media existence & SHA-256 deduplication check
+  app.post('/api/media/check-batch', async (req: Request, res: Response) => {
+    const body = req.body as { items?: Array<{ id?: string; sha256?: string }> };
+    const reqItems = Array.isArray(body?.items) ? body.items.slice(0, 500) : [];
+
+    const ensureFileSha256 = async (meta: MediaFileMeta): Promise<string> => {
+      if (meta.sha256) return meta.sha256;
+      const fp = resolveSafeMediaPath(meta.storedName);
+      if (!fp || !fs.existsSync(fp)) return '';
+      const digest = await new Promise<string>((resolve) => {
+        const h = crypto.createHash('sha256');
+        const stream = fs.createReadStream(fp);
+        stream.on('data', (c) => h.update(c));
+        stream.on('end', () => resolve(h.digest('hex')));
+        stream.on('error', () => resolve(''));
+      });
+      if (digest) {
+        meta.sha256 = digest;
+      }
+      return digest;
+    };
+
+    const shaToMediaId = new Map<string, string>();
+    let indexMutated = false;
+
+    for (const meta of Object.values(store.mediaFiles)) {
+      const fp = resolveSafeMediaPath(meta.storedName);
+      if (!fp || !fs.existsSync(fp)) continue;
+      if (!meta.sha256) {
+        const computed = await ensureFileSha256(meta);
+        if (computed) indexMutated = true;
+      }
+      if (meta.sha256 && !shaToMediaId.has(meta.sha256)) {
+        shaToMediaId.set(meta.sha256, meta.mediaId);
+      }
+    }
+
+    if (indexMutated) {
+      writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+    }
+
+    const results: Record<
+      string,
+      {
+        existsSameId: boolean;
+        sameContent: boolean;
+        matchedMediaId?: string;
+        sha256?: string;
+        sizeBytes?: number;
+      }
+    > = {};
+
+    for (const entry of reqItems) {
+      const rawId = sanitizeMediaId(String(entry?.id || ''));
+      if (!rawId) continue;
+      const incomingSha = typeof entry?.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : '';
+      const existingById = store.mediaFiles[rawId];
+      const existingPath = existingById ? resolveSafeMediaPath(existingById.storedName) : null;
+      const idExistsOnDisk = Boolean(existingById && existingPath && fs.existsSync(existingPath));
+
+      if (idExistsOnDisk && existingById) {
+        const existingSha = existingById.sha256 || (await ensureFileSha256(existingById));
+        const sameContent = Boolean(incomingSha && existingSha && incomingSha === existingSha);
+        results[rawId] = {
+          existsSameId: true,
+          sameContent,
+          matchedMediaId: sameContent
+            ? rawId
+            : incomingSha
+              ? shaToMediaId.get(incomingSha)
+              : undefined,
+          sha256: existingSha || undefined,
+          sizeBytes: existingById.sizeBytes,
+        };
+      } else {
+        const matchedBySha = incomingSha ? shaToMediaId.get(incomingSha) : undefined;
+        results[rawId] = {
+          existsSameId: false,
+          sameContent: false,
+          matchedMediaId: matchedBySha,
+        };
+      }
+    }
+
+    res.json({ ok: true, results });
   });
 
   // Stream Media File with Range Support (HEAD + GET)
@@ -4346,7 +5158,7 @@ try {
     res.json({ ok: true });
   });
 
-  app.delete('/api/media/:mediaId', (req: Request, res: Response) => {
+  app.delete('/api/media/:mediaId', async (req: Request, res: Response) => {
     const mediaId = sanitizeMediaId(String(req.params.mediaId || ''));
     if (!mediaId) {
       res.status(400).json({ error: 'Invalid mediaId' });
@@ -4370,6 +5182,12 @@ try {
     const bundleDir = path.resolve(HTML_BUNDLES_DIR, mediaId);
     if (bundleDir.startsWith(HTML_BUNDLES_DIR + path.sep) && fs.existsSync(bundleDir)) {
       fs.rmSync(bundleDir, { recursive: true, force: true });
+    }
+    await stopDedicatedHtmlPort(mediaId);
+    const servicesMap = readHtmlServices();
+    if (servicesMap[mediaId]) {
+      delete servicesMap[mediaId];
+      writeHtmlServices(servicesMap);
     }
     res.json({ ok: true });
   });
@@ -4945,6 +5763,14 @@ try {
           });
         }
 
+        if (msg.deviceSnapshot) {
+          conn.deviceSnapshot = sanitizeDeviceSnapshot(msg.deviceSnapshot, {
+            clientId: conn.clientId,
+            label: conn.label,
+            mode: conn.mode,
+          });
+        }
+
         sendWs(ws, {
           type: 'init:state',
           projects: store.projects,
@@ -4958,6 +5784,9 @@ try {
           peers: getPeerList(),
           tasks: distributedTasks,
           lastScreenReport,
+          screenReports: getScreenReportsRecord(),
+          screenAudioRoutes: getScreenAudioRoutesRecord(),
+          htmlSharedState,
         });
         broadcast({ type: 'peers:update', peers: getPeerList() });
         return;
@@ -5091,17 +5920,72 @@ try {
         return;
       }
 
+      if (type === 'html:custom_event' && typeof msg.eventName === 'string' && msg.eventName.trim()) {
+        broadcast(
+          {
+            type: 'html:custom_event',
+            eventName: msg.eventName.trim().slice(0, 128),
+            payload: msg.payload ?? null,
+            senderId: conn.clientId,
+            ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+          },
+          conn.clientId
+        );
+        return;
+      }
+
+      if (type === 'html:shared_state_patch' && msg.patch && typeof msg.patch === 'object') {
+        const incomingPatch = msg.patch as Record<string, unknown>;
+        const nextShared: Record<string, unknown> = { ...htmlSharedState };
+        for (const [k, v] of Object.entries(incomingPatch)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          if (v === undefined) {
+            delete nextShared[k];
+          } else {
+            nextShared[k] = v;
+          }
+        }
+        // Keep shared state bounded cleanly
+        const keys = Object.keys(nextShared);
+        if (keys.length > 256) {
+          for (const oldKey of keys.slice(0, keys.length - 256)) {
+            delete nextShared[oldKey];
+          }
+        }
+        htmlSharedState = nextShared;
+        broadcast(
+          {
+            type: 'html:shared_state',
+            sharedState: htmlSharedState,
+            senderId: conn.clientId,
+          },
+          conn.clientId
+        );
+        return;
+      }
+
       if (type === 'screen:report' && typeof msg.report === 'object' && msg.report) {
-        lastScreenReport = msg.report;
+        const repObj = msg.report as Record<string, unknown>;
+        const repClientId =
+          typeof repObj.clientId === 'string' && repObj.clientId
+            ? repObj.clientId
+            : conn.clientId;
+        const enriched = {
+          ...repObj,
+          clientId: repClientId,
+          label: conn.label,
+        };
+        lastScreenReport = enriched;
+        screenReportsByClient.set(repClientId, enriched);
         broadcastToMode('director', {
           type: 'screen:telemetry',
-          report: msg.report,
+          report: enriched,
         });
         broadcastToMode('remote', {
           type: 'screen:telemetry',
-          report: msg.report,
+          report: enriched,
         });
-        sendServerBtFrame('screen:telemetry', { report: msg.report });
+        sendServerBtFrame('screen:telemetry', { report: enriched });
         return;
       }
 
@@ -5112,6 +5996,246 @@ try {
           mode: conn.mode,
         });
         broadcast({ type: 'peers:update', peers: getPeerList() });
+        return;
+      }
+
+      if (type === 'node:devices' && msg.deviceSnapshot) {
+        conn.deviceSnapshot = sanitizeDeviceSnapshot(msg.deviceSnapshot, {
+          clientId: conn.clientId,
+          label: conn.label,
+          mode: conn.mode,
+        });
+        broadcast({ type: 'peers:update', peers: getPeerList() });
+        return;
+      }
+
+      if (type === 'node:rename') {
+        const targetClientId =
+          typeof msg.targetClientId === 'string' && msg.targetClientId
+            ? msg.targetClientId.slice(0, 64)
+            : conn.clientId;
+        const nextLabel =
+          typeof msg.label === 'string' && msg.label.trim() ? msg.label.trim().slice(0, 48) : '';
+        if (!nextLabel) return;
+        for (const c of clients.values()) {
+          if (c.clientId === targetClientId) {
+            c.label = nextLabel;
+            if (c.capabilities) {
+              c.capabilities.label = nextLabel;
+            }
+            if (c.deviceSnapshot) {
+              c.deviceSnapshot.label = nextLabel;
+            }
+            sendWs(c.ws, {
+              type: 'node:renamed',
+              clientId: targetClientId,
+              label: nextLabel,
+            });
+          }
+        }
+        const rep = screenReportsByClient.get(targetClientId);
+        if (rep) {
+          rep.label = nextLabel;
+        }
+        broadcast({ type: 'peers:update', peers: getPeerList() });
+        return;
+      }
+
+      if (type === 'node:identify' && typeof msg.targetClientId === 'string') {
+        const targetId = msg.targetClientId.slice(0, 64);
+        const durationMs = Math.max(
+          1500,
+          Math.min(10000, typeof msg.durationMs === 'number' ? msg.durationMs : 4000)
+        );
+        sendToClientId(targetId, {
+          type: 'node:identify',
+          targetClientId: targetId,
+          label: typeof msg.label === 'string' ? msg.label.slice(0, 48) : undefined,
+          indexNumber: typeof msg.indexNumber === 'number' ? msg.indexNumber : undefined,
+          durationMs,
+        });
+        return;
+      }
+
+      if (type === 'node:probe_devices' && typeof msg.targetClientId === 'string') {
+        const targetId = msg.targetClientId.slice(0, 64);
+        const kind =
+          msg.kind === 'video' || msg.kind === 'audio' || msg.kind === 'both' ? msg.kind : 'both';
+        sendToClientId(targetId, {
+          type: 'node:probe_devices',
+          targetClientId: targetId,
+          kind,
+          requestedBy: conn.label,
+        });
+        return;
+      }
+
+      if (type === 'node:precache_trigger') {
+        const targetId = typeof msg.targetClientId === 'string' ? msg.targetClientId : '';
+        if (targetId) {
+          sendToClientId(targetId, { type: 'node:precache_trigger', requestedBy: conn.label });
+        } else {
+          broadcastToMode('screen', { type: 'node:precache_trigger', requestedBy: conn.label });
+        }
+        return;
+      }
+
+      if (type === 'node:audio_route' && typeof msg.targetClientId === 'string') {
+        const targetId = msg.targetClientId.slice(0, 64);
+        const prev = screenAudioRoutesByClient.get(targetId);
+        const nextRoute: ServerScreenAudioRoute = {
+          clientId: targetId,
+          muted: typeof msg.muted === 'boolean' ? msg.muted : prev?.muted ?? false,
+          outputDeviceId:
+            typeof msg.outputDeviceId === 'string'
+              ? msg.outputDeviceId.slice(0, 180)
+              : prev?.outputDeviceId ?? '',
+          outputLabel:
+            typeof msg.outputLabel === 'string'
+              ? msg.outputLabel.slice(0, 96)
+              : prev?.outputLabel,
+          updatedAt: new Date().toISOString(),
+        };
+        screenAudioRoutesByClient.set(targetId, nextRoute);
+        sendToClientId(targetId, {
+          type: 'node:audio_route',
+          audioRoute: nextRoute,
+        });
+        broadcast({
+          type: 'screen:audio_route_update',
+          audioRoute: nextRoute,
+        });
+        broadcast({ type: 'peers:update', peers: getPeerList() });
+        return;
+      }
+
+      if (type === 'media_stream:subscribe' && typeof msg.sourceClientId === 'string' && typeof msg.deviceId === 'string') {
+        const sourceClientId = msg.sourceClientId.slice(0, 64);
+        const deviceId = msg.deviceId.slice(0, 180);
+        const kind: 'videoinput' | 'audioinput' = msg.kind === 'audioinput' ? 'audioinput' : 'videoinput';
+        const wantRelay = Boolean(msg.preferRelay);
+        const key = makeStreamKey(sourceClientId, deviceId);
+        let route = mediaRelayRoutes.get(key);
+        if (!route) {
+          route = {
+            sourceClientId,
+            deviceId,
+            kind,
+            subscribers: new Set<string>(),
+            relaySubscribers: new Set<string>(),
+          };
+          mediaRelayRoutes.set(key, route);
+        }
+        route.kind = kind;
+        route.subscribers.add(conn.clientId);
+        if (wantRelay) {
+          route.relaySubscribers.add(conn.clientId);
+        }
+        sendToClientId(sourceClientId, {
+          type: 'media_stream:demand',
+          deviceId,
+          kind,
+          active: true,
+          relayActive: route.relaySubscribers.size > 0,
+          subscriberIds: Array.from(route.subscribers),
+          relaySubscriberIds: Array.from(route.relaySubscribers),
+        });
+        return;
+      }
+
+      if (type === 'media_stream:unsubscribe' && typeof msg.sourceClientId === 'string' && typeof msg.deviceId === 'string') {
+        const sourceClientId = msg.sourceClientId.slice(0, 64);
+        const deviceId = msg.deviceId.slice(0, 180);
+        const key = makeStreamKey(sourceClientId, deviceId);
+        const route = mediaRelayRoutes.get(key);
+        if (!route) return;
+        route.subscribers.delete(conn.clientId);
+        route.relaySubscribers.delete(conn.clientId);
+        if (route.subscribers.size === 0) {
+          mediaRelayRoutes.delete(key);
+          sendToClientId(sourceClientId, {
+            type: 'media_stream:demand',
+            deviceId,
+            kind: route.kind,
+            active: false,
+            relayActive: false,
+            subscriberIds: [],
+            relaySubscriberIds: [],
+          });
+        } else {
+          sendToClientId(sourceClientId, {
+            type: 'media_stream:demand',
+            deviceId,
+            kind: route.kind,
+            active: true,
+            relayActive: route.relaySubscribers.size > 0,
+            subscriberIds: Array.from(route.subscribers),
+            relaySubscriberIds: Array.from(route.relaySubscribers),
+          });
+        }
+        return;
+      }
+
+      if (type === 'media_stream:relay_control' && typeof msg.sourceClientId === 'string' && typeof msg.deviceId === 'string') {
+        const sourceClientId = msg.sourceClientId.slice(0, 64);
+        const deviceId = msg.deviceId.slice(0, 180);
+        const enabled = Boolean(msg.enabled);
+        const key = makeStreamKey(sourceClientId, deviceId);
+        let route = mediaRelayRoutes.get(key);
+        if (!route && enabled) {
+          route = {
+            sourceClientId,
+            deviceId,
+            kind: msg.kind === 'audioinput' ? 'audioinput' : 'videoinput',
+            subscribers: new Set<string>([conn.clientId]),
+            relaySubscribers: new Set<string>(),
+          };
+          mediaRelayRoutes.set(key, route);
+        }
+        if (!route) return;
+        const prevRelayCount = route.relaySubscribers.size;
+        if (enabled) {
+          route.subscribers.add(conn.clientId);
+          route.relaySubscribers.add(conn.clientId);
+        } else {
+          route.relaySubscribers.delete(conn.clientId);
+        }
+        if (route.relaySubscribers.size !== prevRelayCount) {
+          sendToClientId(sourceClientId, {
+            type: 'media_stream:demand',
+            deviceId,
+            kind: route.kind,
+            active: route.subscribers.size > 0,
+            relayActive: route.relaySubscribers.size > 0,
+            subscriberIds: Array.from(route.subscribers),
+            relaySubscriberIds: Array.from(route.relaySubscribers),
+          });
+        }
+        return;
+      }
+
+      if (type === 'media_stream:relay_frame' && typeof msg.deviceId === 'string') {
+        const deviceId = msg.deviceId.slice(0, 180);
+        const key = makeStreamKey(conn.clientId, deviceId);
+        const route = mediaRelayRoutes.get(key);
+        // Zero-broadcast rule: drop silently if no active relay subscribers exist
+        if (!route || route.relaySubscribers.size === 0) return;
+        const payload = {
+          type: 'media_stream:relay_frame',
+          sourceClientId: conn.clientId,
+          deviceId,
+          kind: msg.kind === 'audio' ? 'audio' : 'video',
+          data: msg.data,
+          sampleRate: msg.sampleRate,
+          width: msg.width,
+          height: msg.height,
+          ts: msg.ts,
+        };
+        for (const subId of route.relaySubscribers) {
+          if (subId !== conn.clientId) {
+            sendToClientId(subId, payload);
+          }
+        }
         return;
       }
 
@@ -5307,6 +6431,8 @@ try {
 
     ws.on('close', () => {
       clients.delete(ws);
+      cleanupClientMediaRoutes(conn.clientId);
+      screenReportsByClient.delete(conn.clientId);
       const nowIso = new Date().toISOString();
       let tasksChanged = false;
       for (const t of distributedTasks) {
@@ -5356,11 +6482,14 @@ try {
     }
   }
 
-  const shutdownBle = () => {
+  const shutdownServerExtras = () => {
     void blePeripheral.stop();
+    for (const bundleId of Array.from(dedicatedHtmlServers.keys())) {
+      void stopDedicatedHtmlPort(bundleId);
+    }
   };
-  process.once('SIGTERM', shutdownBle);
-  process.once('SIGINT', shutdownBle);
+  process.once('SIGTERM', shutdownServerExtras);
+  process.once('SIGINT', shutdownServerExtras);
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[新艺通服务端] listening on http://0.0.0.0:${PORT}`);

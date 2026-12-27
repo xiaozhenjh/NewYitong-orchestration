@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bluetooth,
   Check,
@@ -34,9 +34,16 @@ import {
   ScreenRuntimeReport,
   formatTimecode,
   getEffectiveCueDuration,
+  getPptSlideNotes,
   getProgramTypeLabel,
   resolveActiveCueLyricSong,
 } from '../types/program';
+import {
+  buildPptStepPatch,
+  getCurrentPptCoords,
+} from '../services/pptControl';
+import { extractActiveHtmlRemoteControls } from '../services/htmlBridgeHost';
+import { HtmlRemoteControlsDeck } from './HtmlRemoteControlsDeck';
 import { ThemeMode } from '../services/projectStore';
 import { findActivePositionAtTime } from '../services/lyricCodec';
 import { subscribeLyricSongs, subscribeLyricSyncSnapshot } from '../services/lyricStore';
@@ -84,6 +91,7 @@ export function RemoteControlPage({
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [pptDirSheetOpen, setPptDirSheetOpen] = useState(false);
 
   // Smooth local slider values while dragging
   const [draftVolume, setDraftVolume] = useState<number | null>(null);
@@ -91,6 +99,9 @@ export function RemoteControlPage({
   const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
   const [lyricSnap, setLyricSnap] = useState<LyricSyncSnapshot | null>(null);
   const [lyricCmdSeq, setLyricCmdSeq] = useState(1);
+  const [htmlSharedState, setHtmlSharedState] = useState<Record<string, unknown>>(() =>
+    syncClient.getHtmlSharedState()
+  );
   const sliderSendTsRef = useRef<number>(0);
 
   const modeMenuRef = useRef<HTMLDivElement>(null);
@@ -98,9 +109,11 @@ export function RemoteControlPage({
   useEffect(() => {
     const unsubSongs = subscribeLyricSongs(setLyricSongs);
     const unsubSnap = subscribeLyricSyncSnapshot(setLyricSnap);
+    const unsubShared = syncClient.subscribeHtmlSharedState(setHtmlSharedState);
     return () => {
       unsubSongs();
       unsubSnap();
+      unsubShared();
     };
   }, []);
 
@@ -279,6 +292,11 @@ export function RemoteControlPage({
       onSendLivePatch({ seekTime: extra.targetSec, seekSeq: Date.now() });
     }
   };
+
+  const htmlControlGroups = useMemo(
+    () => extractActiveHtmlRemoteControls(htmlSharedState, isStandby ? null : currentItem, isStandby),
+    [htmlSharedState, isStandby, currentItem]
+  );
 
   return (
     <div className="min-h-[100dvh] w-full flex flex-col bg-[#F1F5F9] dark:bg-[#0F1216] text-[#0F172A] dark:text-[#F3F4F6] select-none">
@@ -542,6 +560,143 @@ export function RemoteControlPage({
             </div>
           </section>
 
+          {/* PPT-ONLY Mobile Presenter Remote Deck */}
+          {!isStandby && currentItem?.type === 'ppt' && (() => {
+            const pptCoords = getCurrentPptCoords(currentItem, liveState);
+            const notes = getPptSlideNotes(currentItem, pptCoords.slideIndex);
+            return (
+              <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#181C22] border border-[#E2E8F0] dark:border-[#2D3542] p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-mono-tabular font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                    PPT {pptCoords.slideIndex + 1}/{pptCoords.totalSlides}
+                    {pptCoords.totalSteps > 0 ? ` · 步 ${pptCoords.stepIndex}/${pptCoords.totalSteps}` : ''}
+                  </span>
+                  {pptCoords.isDeck && currentItem.pptDeck && (
+                    <button
+                      type="button"
+                      onClick={() => setPptDirSheetOpen(true)}
+                      className="h-7 px-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      目录跳转
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const patch = buildPptStepPatch({
+                        items,
+                        cueIndex: safeCueIndex,
+                        liveState,
+                        direction: 'prev',
+                        updatedBy: 'remote',
+                      });
+                      if (patch) onSendLivePatch(patch);
+                    }}
+                    className="min-h-[48px] px-2 rounded-xl border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] active:scale-[0.98] text-sm font-medium flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4 shrink-0" />
+                    <span>上一步</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const patch = buildPptStepPatch({
+                        items,
+                        cueIndex: safeCueIndex,
+                        liveState,
+                        direction: 'next',
+                        updatedBy: 'remote',
+                      });
+                      if (patch) onSendLivePatch(patch);
+                    }}
+                    className="min-h-[48px] px-2 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] active:scale-[0.98] text-white text-sm font-semibold flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <span>下一步</span>
+                    <ChevronRight className="w-4 h-4 shrink-0" />
+                  </button>
+                </div>
+
+                {notes && (
+                  <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#2D3542] text-xs text-[#475569] dark:text-[#CBD5E1] whitespace-pre-wrap max-h-32 overflow-y-auto leading-relaxed">
+                    {notes}
+                  </div>
+                )}
+
+                {pptDirSheetOpen && pptCoords.isDeck && currentItem.pptDeck && (
+                  <div
+                    className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55"
+                    onMouseDown={(e) => {
+                      if (e.target === e.currentTarget) setPptDirSheetOpen(false);
+                    }}
+                  >
+                    <div className="w-full sm:max-w-lg max-h-[70vh] flex flex-col bg-[#FFFFFF] dark:bg-[#181C22] border-t sm:border border-[#E2E8F0] dark:border-[#2D3542] rounded-t-xl sm:rounded-lg overflow-hidden">
+                      <div className="h-12 px-4 border-b border-[#E2E8F0] dark:border-[#2D3542] flex items-center justify-between">
+                        <span className="text-sm font-semibold">目录跳转</span>
+                        <button
+                          type="button"
+                          onClick={() => setPptDirSheetOpen(false)}
+                          className="w-8 h-8 rounded flex items-center justify-center cursor-pointer"
+                          aria-label="关闭"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div className="p-3 overflow-y-auto grid grid-cols-3 gap-2">
+                        {currentItem.pptDeck.slides.map((s, idx) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => {
+                              onSendLivePatch({
+                                pptState: {
+                                  cueId: currentItem.id,
+                                  slideIndex: idx,
+                                  stepIndex: 0,
+                                  jumpSeq: (liveState.pptState?.jumpSeq || 0) + 1,
+                                  history: [
+                                    ...(liveState.pptState?.history || []).slice(-19),
+                                    pptCoords.slideIndex,
+                                  ],
+                                  updatedBy: 'remote',
+                                },
+                              });
+                              setPptDirSheetOpen(false);
+                            }}
+                            className={`rounded border overflow-hidden cursor-pointer ${
+                              idx === pptCoords.slideIndex
+                                ? 'border-[#2563EB] ring-1 ring-[#2563EB]'
+                                : 'border-[#E2E8F0] dark:border-[#2D3542]'
+                            }`}
+                          >
+                            <div className="aspect-video bg-[#0A0C10]">
+                              {s.thumbnailDataUrl ? (
+                                <img
+                                  src={s.thumbnailDataUrl}
+                                  alt={s.title}
+                                  className="w-full h-full object-contain"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-xs font-mono-tabular text-[#64748B]">
+                                  {idx + 1}
+                                </div>
+                              )}
+                            </div>
+                            <div className="px-1 py-1 text-[11px] font-mono-tabular text-center truncate">
+                              {idx + 1}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
           {/* Volume & Brightness Sliders */}
           <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#181C22] border border-[#E2E8F0] dark:border-[#2D3542] p-4 space-y-4">
             {/* Master Volume */}
@@ -740,6 +895,8 @@ export function RemoteControlPage({
               )}
             </section>
           )}
+
+          <HtmlRemoteControlsDeck groups={htmlControlGroups} issuedBy="remote" variant="card" />
         </div>
 
         {/* Right / Bottom Cue Jump List */}

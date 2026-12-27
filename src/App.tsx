@@ -32,8 +32,6 @@ import {
   ThemeMode,
   cloneProject,
   createBlankProject,
-  exportProjectConfig,
-  importProjectConfig,
   loadLastActiveProjectId,
   loadProjects,
   loadTheme,
@@ -84,9 +82,14 @@ import { AssetPickerDrawer } from './components/AssetPickerDrawer';
 import { InputSourcePanel } from './components/InputSourcePanel';
 import { LyricTimelinePage } from './components/LyricTimelinePage';
 import { TaskQueuePage } from './components/TaskQueuePage';
+import { TerminalDevicesPage } from './components/TerminalDevicesPage';
 import { ModelManagerModal, ModelManagerTab } from './components/ModelManagerModal';
 import { distributedTaskWorker } from './services/distributedTaskWorker';
+import { distributedMediaRouter } from './services/distributedMediaRouter';
+import { requestLocalMediaPermissions } from './services/deviceRegistry';
 import { getMediaRecord } from './services/mediaStore';
+import { ShowPackageSheet } from './components/ShowPackageSheet';
+import type { ShowImportResult } from './services/showPackage';
 import {
   applyIncomingLyricSnapshot,
   deleteLyricSong,
@@ -158,7 +161,7 @@ export default function App() {
 
   // Start on Projects screen when no project is active
   const [viewMode, setViewMode] = useState<
-    'projects' | 'studio' | 'lyrics' | 'tasks' | 'rehearsal' | 'live'
+    'projects' | 'studio' | 'lyrics' | 'tasks' | 'devices' | 'rehearsal' | 'live'
   >('projects');
   const [rehearsalStartIndex, setRehearsalStartIndex] = useState(0);
 
@@ -184,6 +187,17 @@ export default function App() {
   const [serverUpdateModalOpen, setServerUpdateModalOpen] = useState(false);
   const [modelManagerOpen, setModelManagerOpen] = useState(false);
   const [modelManagerTab, setModelManagerTab] = useState<ModelManagerTab>('presets');
+  const [showPackageSheet, setShowPackageSheet] = useState<{
+    open: boolean;
+    mode: 'export' | 'import';
+    project: Project | null;
+    file: File | null;
+  }>({
+    open: false,
+    mode: 'export',
+    project: null,
+    file: null,
+  });
 
   // 20-step undo / redo stacks
   const [undoStack, setUndoStack] = useState<ProgramItem[][]>([]);
@@ -401,10 +415,21 @@ export default function App() {
       }
     });
     distributedTaskWorker.start(() => serverUrlRef.current);
+    distributedMediaRouter.init();
     return () => {
       unsubTasks();
       unsubTaskEvents();
     };
+  }, []);
+
+  useEffect(() => {
+    return syncClient.subscribeProbeDevices((ev) => {
+      if (appModeRef.current === 'screen') return;
+      void (async () => {
+        await requestLocalMediaPermissions(ev.kind);
+        await syncClient.publishLocalDevices();
+      })();
+    });
   }, []);
 
   useEffect(() => {
@@ -565,20 +590,48 @@ export default function App() {
     showToast('方案已删除');
   };
 
-  const handleImportProjectFile = async (file: File) => {
-    try {
-      const imported = await importProjectConfig(file);
-      setProjectsAndSync((prev) => [imported, ...prev]);
-      setActiveProjectId(imported.id);
-      setUndoStack([]);
-      setRedoStack([]);
-      setCheckedIds([]);
-      setViewMode('studio');
-      setManageProjectsModalOpen(false);
-      showToast(`已导入方案 ${imported.name}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '导入失败');
+  const handleOpenExportSheet = (project: Project) => {
+    setShowPackageSheet({
+      open: true,
+      mode: 'export',
+      project,
+      file: null,
+    });
+  };
+
+  const handleImportProjectFile = (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.show')) {
+      showToast('请选择有效的 .show 方案包');
+      return;
     }
+    setShowPackageSheet({
+      open: true,
+      mode: 'import',
+      project: null,
+      file,
+    });
+  };
+
+  const handleShowImportCommitted = (result: ShowImportResult) => {
+    setLyricSongs(result.mergedSongs, true);
+    setInputSources(result.mergedSources, true);
+    setAssetsAndSync((prev) => {
+      const songAssets = prev.filter((a) => a.type === 'song');
+      const nonSongMerged = result.mergedAssets.filter((a) => a.type !== 'song');
+      return [...nonSongMerged, ...songAssets];
+    });
+    if (result.restoredStandby) {
+      setStandbyConfig(result.restoredStandby);
+      syncClient.pushStandbyConfig(result.restoredStandby);
+    }
+    setProjectsAndSync((prev) => [result.project, ...prev]);
+    setMediaRefreshKey((k) => k + 1);
+    showToast(`已导入 ${result.project.name}`);
+  };
+
+  const handleOpenImportedProject = (projectId: string) => {
+    setShowPackageSheet((s) => ({ ...s, open: false }));
+    handleOpenProject(projectId);
   };
 
   const commitProjectItems = (nextItems: ProgramItem[]) => {
@@ -1006,10 +1059,11 @@ export default function App() {
       });
       if (accom) layers.push(accom);
     }
+    const isHtmlSource = source.type === 'html';
     const baseItem: ProgramItem = {
       id: createId('cue'),
       name: source.name,
-      type: isImageAsset ? 'image' : isTimedMedia ? 'video' : 'blank',
+      type: isHtmlSource ? 'html' : isImageAsset ? 'image' : isTimedMedia ? 'video' : 'blank',
       mediaId: source.mediaId || matchedSong?.mediaId,
       mediaName: source.fileName || matchedSong?.mediaName,
       thumbnailDataUrl: source.thumbnailDataUrl,
@@ -1018,7 +1072,7 @@ export default function App() {
       startTime: 0,
       endTime: isTimedMedia && resolvedDur > 0 ? resolvedDur : 0,
       loop: false,
-      autoNext: isTimedMedia,
+      autoNext: isHtmlSource ? false : isTimedMedia,
       volume: source.volume ?? activeProject.defaults.volume,
       muted: source.muted ?? false,
       fitMode: activeProject.defaults.fitMode,
@@ -1103,7 +1157,6 @@ export default function App() {
     }
 
     const existingLayers = getProgramLayers(targetItem);
-    const isBottomBar = song.stylePreset === 'bottom_bar';
     const songDur = getLyricSongDurationSec(song);
     const newLayer: ProgramLayer = {
       id: createId('lyr'),
@@ -1111,23 +1164,21 @@ export default function App() {
       type: 'lyric',
       mediaId: song.mediaId,
       mediaName: song.mediaName,
-      x: isBottomBar ? 6 : 8,
-      y: isBottomBar ? 74 : 18,
-      width: isBottomBar ? 88 : 84,
-      height: isBottomBar ? 20 : 64,
+      x: 8,
+      y: 18,
+      width: 84,
+      height: 64,
       opacity: 100,
       visible: true,
       locked: false,
       fitMode: activeProject.defaults.fitMode,
-      color:
-        song.colors.bgTransparent !== false ? 'transparent' : song.colors.bg,
+      color: 'transparent',
       lyricConfig: {
         songId: song.id,
-        stylePreset: song.stylePreset,
+        stylePreset: 'multi_scroll',
         fontSize: song.fontSize,
-        colors: { ...song.colors },
-        bgTransparent: song.colors.bgTransparent ?? true,
-        textStroke: song.colors.textStroke ?? true,
+        bgTransparent: true,
+        textStroke: true,
         songSnapshot: { ...song },
       },
       naturalDuration: songDur > 0 ? songDur : undefined,
@@ -1356,6 +1407,7 @@ export default function App() {
   const isStudioVisible = Boolean(activeProject && viewMode === 'studio');
   const isLyricsVisible = viewMode === 'lyrics';
   const isTasksVisible = viewMode === 'tasks';
+  const isDevicesVisible = viewMode === 'devices';
   const isRehearsalVisible = Boolean(activeProject && viewMode === 'rehearsal');
   const isLiveVisible = Boolean(activeProject && viewMode === 'live');
   const activeTaskCount = tasks.filter(
@@ -1416,11 +1468,11 @@ export default function App() {
       <input
         ref={configFileInputRef}
         type="file"
-        accept=".json"
+        accept=".show"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) void handleImportProjectFile(f);
+          if (f) handleImportProjectFile(f);
           e.target.value = '';
         }}
       />
@@ -1445,7 +1497,7 @@ export default function App() {
           onManageProjectsModal={() => setManageProjectsModalOpen(true)}
           onQuickSave={handleQuickSave}
           onSaveSnapshot={(tag) => activeProject && handleSaveSnapshot(activeProject, tag)}
-          onExportProject={() => activeProject && exportProjectConfig(activeProject)}
+          onExportProject={() => activeProject && handleOpenExportSheet(activeProject)}
           onTriggerImportConfig={() => configFileInputRef.current?.click()}
           onOpenDefaultsModal={() => setDefaultsModalOpen(true)}
           hasSelection={selectedIndex >= 0}
@@ -1523,10 +1575,21 @@ export default function App() {
             setModelManagerOpen(true);
           }}
           onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
+          onOpenTerminalDevices={() => setViewMode('devices')}
         />
       )}
 
-      {isTasksVisible ? (
+      {isDevicesVisible ? (
+        <TerminalDevicesPage
+          peers={peers}
+          hasActiveProgram={Boolean(activeProject && (selectedId || activeProject.items.length))}
+          onBack={() => setViewMode(activeProject ? 'studio' : 'projects')}
+          onAddSourceAsLayer={(src) => {
+            handleAddLayerFromInputSource(src);
+          }}
+          onShowToast={showToast}
+        />
+      ) : isTasksVisible ? (
         <TaskQueuePage
           tasks={tasks}
           peers={peers}
@@ -1573,6 +1636,7 @@ export default function App() {
             showToast('已同步最新方案至大屏幕');
           }}
           onBackToStudio={() => setViewMode('studio')}
+          onOpenTerminalDevices={() => setViewMode('devices')}
         />
       ) : isRehearsalVisible && activeProject ? (
         <RehearsalPage
@@ -1629,8 +1693,8 @@ export default function App() {
           onSaveSnapshot={handleSaveSnapshot}
           onDuplicateProject={handleDuplicateProject}
           onDeleteProject={handleDeleteProject}
-          onExportProject={exportProjectConfig}
-          onImportProjectFile={(f) => void handleImportProjectFile(f)}
+          onExportProject={handleOpenExportSheet}
+          onImportProjectFile={handleImportProjectFile}
         />
       )}
 
@@ -1655,8 +1719,8 @@ export default function App() {
           onSaveSnapshot={handleSaveSnapshot}
           onDuplicateProject={handleDuplicateProject}
           onDeleteProject={handleDeleteProject}
-          onExportProject={exportProjectConfig}
-          onImportProjectFile={(f) => void handleImportProjectFile(f)}
+          onExportProject={handleOpenExportSheet}
+          onImportProjectFile={handleImportProjectFile}
         />
       </Modal>
 
@@ -1688,11 +1752,16 @@ export default function App() {
         open={inputSourcePanelOpen}
         sources={inputSources}
         assets={mediaAssets}
+        peers={peers}
         hasActiveProgram={Boolean(isStudioVisible && selectedId)}
         onClose={() => setInputSourcePanelOpen(false)}
         onAddSourceAsLayer={handleAddLayerFromInputSource}
         onCreateProgramFromSource={handleCreateProgramFromInputSource}
         onUploadToLibrary={handleUploadToLibrary}
+        onOpenTerminalDevices={() => {
+          setInputSourcePanelOpen(false);
+          setViewMode('devices');
+        }}
       />
 
       {activeProject && (
@@ -1762,6 +1831,7 @@ export default function App() {
         }}
         onSwitchMode={handleSwitchMode}
         onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
+        onOpenTerminalDevices={() => setViewMode('devices')}
       />
 
       <StandbyConfigModal
@@ -1783,6 +1853,22 @@ export default function App() {
         serverUrl={serverUrl}
         onClose={() => setModelManagerOpen(false)}
         onShowToast={showToast}
+      />
+
+      <ShowPackageSheet
+        open={showPackageSheet.open}
+        mode={showPackageSheet.mode}
+        exportProject={showPackageSheet.project}
+        importFile={showPackageSheet.file}
+        allAssets={mediaAssets}
+        allSongs={loadLyricSongs()}
+        allSources={inputSources}
+        standbyConfig={standbyConfig}
+        appVersion="1.3.31"
+        serverUrl={serverUrl}
+        onClose={() => setShowPackageSheet((s) => ({ ...s, open: false }))}
+        onImportCommitted={handleShowImportCommitted}
+        onOpenImportedProject={handleOpenImportedProject}
       />
 
       {toastMsg && (

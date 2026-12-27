@@ -61,17 +61,31 @@ export function extractProjectMediaEntries(
   for (const item of project.items) {
     register(item.mediaId, item.mediaName || item.name, item.type === 'video');
     register(item.fallbackMediaId, item.fallbackMediaName, false);
-    const layers = getProgramLayers(item);
-    for (const lyr of layers) {
-      if (lyr.type !== 'color') {
-        register(lyr.mediaId, lyr.mediaName || lyr.name, lyr.type === 'video');
-      }
-      if (lyr.type === 'lyric' && lyr.lyricConfig) {
-        const song =
-          (lyr.lyricConfig.songId ? songById.get(lyr.lyricConfig.songId) : undefined) ||
-          lyr.lyricConfig.songSnapshot;
-        if (song?.mediaId) {
-          register(song.mediaId, song.mediaName || `${song.title} 伴奏`, false);
+    if (item.pptMeta?.bgMediaId) {
+      register(item.pptMeta.bgMediaId, `${item.name} 背景`, false);
+    }
+    const layerLists =
+      item.type === 'ppt' && item.pptDeck && item.pptDeck.slides.length > 0
+        ? item.pptDeck.slides.map((s) => {
+            if (s.bgMediaId) {
+              register(s.bgMediaId, `${s.title} 背景`, false);
+            }
+            return s.layers;
+          })
+        : [getProgramLayers(item)];
+
+    for (const layers of layerLists) {
+      for (const lyr of layers) {
+        if (lyr.type !== 'color' && lyr.type !== 'shape' && lyr.type !== 'table' && lyr.type !== 'chart') {
+          register(lyr.mediaId, lyr.mediaName || lyr.name, lyr.type === 'video');
+        }
+        if (lyr.type === 'lyric' && lyr.lyricConfig) {
+          const song =
+            (lyr.lyricConfig.songId ? songById.get(lyr.lyricConfig.songId) : undefined) ||
+            lyr.lyricConfig.songSnapshot;
+          if (song?.mediaId) {
+            register(song.mediaId, song.mediaName || `${song.title} 伴奏`, false);
+          }
         }
       }
     }

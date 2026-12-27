@@ -13,9 +13,16 @@ import {
   NodeComputeCapability,
   PeerInfo,
   Project,
+  ScreenAudioRoute,
   ScreenRuntimeReport,
   StandbyConfig,
+  TerminalDeviceSnapshot,
 } from '../types/program';
+import {
+  collectLocalDeviceSnapshot,
+  loadSavedNodeAlias,
+  saveNodeAlias,
+} from './deviceRegistry';
 import { getMediaRecord, saveMediaBlob, setMediaServerBaseUrl } from './mediaStore';
 import { getOrCreateClientId, normalizeServerUrl, toWebSocketUrl } from './startupConfig';
 import {
@@ -50,6 +57,8 @@ export interface SyncCallbacks {
     liveState: LiveControlState;
     peers: PeerInfo[];
     lastScreenReport: ScreenRuntimeReport | null;
+    screenReports?: Record<string, ScreenRuntimeReport>;
+    screenAudioRoutes?: Record<string, ScreenAudioRoute>;
     tasks?: DistributedTask[];
   }) => void;
   onProjectsSync?: (projects: Project[]) => void;
@@ -97,6 +106,59 @@ interface PeerRtcSession {
   dc: RTCDataChannel | null;
   incoming: IncomingBurstTransfer | null;
   incomingTask: IncomingTaskTransfer | null;
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  isSettingRemoteAnswerPending: boolean;
+  lastDcPongMs: number;
+  lastIceState: RTCIceConnectionState;
+  sendersByStreamKey: Map<string, RTCRtpSender>;
+}
+
+export interface MediaDemandEvent {
+  deviceId: string;
+  kind: 'videoinput' | 'audioinput';
+  active: boolean;
+  relayActive: boolean;
+  subscriberIds: string[];
+  relaySubscriberIds: string[];
+}
+
+export interface MediaRelayFrameEvent {
+  sourceClientId: string;
+  deviceId: string;
+  kind: 'video' | 'audio';
+  data: string;
+  sampleRate?: number;
+  width?: number;
+  height?: number;
+  ts?: number;
+}
+
+export interface RemoteTrackEvent {
+  peerId: string;
+  track: MediaStreamTrack;
+  streams: readonly MediaStream[];
+}
+
+export interface IdentifyEvent {
+  targetClientId: string;
+  label?: string;
+  indexNumber?: number;
+  durationMs: number;
+}
+
+export interface ProbeDevicesEvent {
+  targetClientId: string;
+  kind: 'video' | 'audio' | 'both';
+  requestedBy?: string;
+}
+
+export interface PeerLinkHealth {
+  p2pConnected: boolean;
+  iceState: RTCIceConnectionState | 'none';
+  connState: RTCPeerConnectionState | 'none';
+  lastPongAgeMs: number;
+  dcOpen: boolean;
 }
 
 export async function testServerConnection(serverUrl: string): Promise<{
@@ -223,9 +285,16 @@ export class XinyitongSyncClient {
   private btSeq = 0;
   private btPingTimer: number | null = null;
   private latestProjectsSnapshot: Project[] = [];
+  private latestAssetsSnapshot: MediaAsset[] = [];
   private latestLyricsSnapshot: LyricSong[] = [];
+  private latestLyricSyncSnapshot: LyricSyncSnapshot | null = null;
   private latestStandbySnapshot: StandbyConfig | null = null;
   private latestLiveSnapshot: LiveControlState | null = null;
+  private htmlSharedState: Record<string, unknown> = {};
+  private htmlSharedStateListeners = new Set<(state: Record<string, unknown>) => void>();
+  private htmlCustomEventListeners = new Set<
+    (ev: { eventName: string; payload: unknown; senderId?: string; ts?: number }) => void
+  >();
   private p2pChangeListeners = new Set<() => void>();
   private peers: PeerInfo[] = [];
   private tasks: DistributedTask[] = [];
@@ -238,8 +307,30 @@ export class XinyitongSyncClient {
   private taskListeners = new Set<(tasks: DistributedTask[]) => void>();
   private taskEventListeners = new Set<(ev: TaskLifecycleEvent) => void>();
   private incomingTaskBlobListeners = new Set<(data: IncomingTaskBlob) => void>();
+  private customLabel = loadSavedNodeAlias();
+  private iceServers: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+  private iceServersLoaded = false;
+  private localDeviceSnapshot: TerminalDeviceSnapshot | null = null;
+  private screenReports: Record<string, ScreenRuntimeReport> = {};
+  private screenAudioRoutes: Record<string, ScreenAudioRoute> = {};
+  private screenReportsListeners = new Set<(reports: Record<string, ScreenRuntimeReport>) => void>();
+  private screenAudioRouteListeners = new Set<(routes: Record<string, ScreenAudioRoute>) => void>();
+  private peersListeners = new Set<(peers: PeerInfo[]) => void>();
+  private localAudioRouteListeners = new Set<(route: ScreenAudioRoute) => void>();
+  private identifyListeners = new Set<(ev: IdentifyEvent) => void>();
+  private probeDevicesListeners = new Set<(ev: ProbeDevicesEvent) => void>();
+  private precacheTriggerListeners = new Set<(requestedBy?: string) => void>();
+  private mediaDemandListeners = new Set<(ev: MediaDemandEvent) => void>();
+  private mediaRelayFrameListeners = new Set<(ev: MediaRelayFrameEvent) => void>();
+  private mediaSourceOfflineListeners = new Set<(sourceClientId: string, deviceId: string) => void>();
+  private remoteTrackListeners = new Set<(ev: RemoteTrackEvent) => void>();
+  private deviceChangeBound = false;
+  private mediaPingTimer: number | null = null;
+  private mediaPingActivePeers = new Set<string>();
+  private iceRestartTimers = new Map<string, number>();
 
   constructor() {
+    this.setupDeviceChangeListener();
     bluetoothTransport.subscribeState((state) => {
       for (const listener of this.btStateListeners) {
         listener(state);
@@ -298,7 +389,13 @@ export class XinyitongSyncClient {
     if (!peerId || peerId === this.clientId) return 'connected';
     const session = this.rtcSessions.get(peerId);
     if (!session) return 'idle';
-    if (session.dc?.readyState === 'open') return 'connected';
+    if (
+      session.dc?.readyState === 'open' ||
+      session.pc.iceConnectionState === 'connected' ||
+      session.pc.iceConnectionState === 'completed'
+    ) {
+      return 'connected';
+    }
     if (
       session.pc.connectionState === 'connecting' ||
       session.pc.iceConnectionState === 'checking' ||
@@ -307,6 +404,455 @@ export class XinyitongSyncClient {
       return 'connecting';
     }
     return 'idle';
+  }
+
+  getPeerLinkHealth(peerId: string): PeerLinkHealth {
+    const session = this.rtcSessions.get(peerId);
+    if (!session) {
+      return {
+        p2pConnected: false,
+        iceState: 'none',
+        connState: 'none',
+        lastPongAgeMs: Number.POSITIVE_INFINITY,
+        dcOpen: false,
+      };
+    }
+    const dcOpen = session.dc?.readyState === 'open';
+    const iceState = session.pc.iceConnectionState;
+    const connState = session.pc.connectionState;
+    const p2pConnected =
+      (iceState === 'connected' || iceState === 'completed' || connState === 'connected') &&
+      connState !== 'failed' &&
+      connState !== 'closed' &&
+      connState !== 'disconnected';
+    return {
+      p2pConnected,
+      iceState,
+      connState,
+      lastPongAgeMs: session.lastDcPongMs > 0 ? Date.now() - session.lastDcPongMs : Number.POSITIVE_INFINITY,
+      dcOpen,
+    };
+  }
+
+  setPeerFastProbe(peerId: string, active: boolean): void {
+    if (!peerId || peerId === this.clientId) return;
+    if (active) {
+      this.mediaPingActivePeers.add(peerId);
+      if (this.mediaPingTimer === null) {
+        this.mediaPingTimer = window.setInterval(() => {
+          this.sendMediaPings();
+        }, 220);
+      }
+      this.sendMediaPings();
+    } else {
+      this.mediaPingActivePeers.delete(peerId);
+      if (this.mediaPingActivePeers.size === 0 && this.mediaPingTimer !== null) {
+        window.clearInterval(this.mediaPingTimer);
+        this.mediaPingTimer = null;
+      }
+    }
+  }
+
+  private sendMediaPings(): void {
+    const now = Date.now();
+    for (const peerId of this.mediaPingActivePeers) {
+      const session = this.rtcSessions.get(peerId);
+      if (session?.dc && session.dc.readyState === 'open') {
+        try {
+          session.dc.send(JSON.stringify({ kind: 'media:ping', ts: now }));
+        } catch {
+          // Ignore send failure
+        }
+      }
+    }
+  }
+
+  async ensureRtcIceConfig(): Promise<RTCIceServer[]> {
+    if (this.iceServersLoaded) return this.iceServers;
+    const base = normalizeServerUrl(this.serverUrl);
+    if (!base) return this.iceServers;
+    try {
+      const resp = await fetch(`${base}/api/rtc/config`);
+      if (resp.ok) {
+        const data = (await resp.json()) as { iceServers?: RTCIceServer[] };
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          this.iceServers = data.iceServers;
+        }
+      }
+    } catch {
+      // Keep default STUN server
+    } finally {
+      this.iceServersLoaded = true;
+    }
+    return this.iceServers;
+  }
+
+  getNodeDisplayName(): string {
+    if (this.customLabel) return this.customLabel;
+    return this.mode === 'screen'
+      ? '大屏幕端'
+      : this.mode === 'remote'
+        ? '遥控器'
+        : '导播台';
+  }
+
+  renameNode(targetClientId: string, label: string): void {
+    const clean = label.trim().slice(0, 48);
+    if (!clean) return;
+    if (!targetClientId || targetClientId === this.clientId) {
+      this.customLabel = clean;
+      saveNodeAlias(clean);
+    }
+    this.sendWs({
+      type: 'node:rename',
+      targetClientId: targetClientId || this.clientId,
+      label: clean,
+    });
+  }
+
+  identifyScreen(targetClientId: string, label?: string, indexNumber?: number): void {
+    this.sendWs({
+      type: 'node:identify',
+      targetClientId,
+      label,
+      indexNumber,
+      durationMs: 4000,
+    });
+  }
+
+  probeRemoteDevices(targetClientId: string, kind: 'video' | 'audio' | 'both' = 'both'): void {
+    this.sendWs({
+      type: 'node:probe_devices',
+      targetClientId,
+      kind,
+    });
+  }
+
+  triggerScreenPrecache(targetClientId?: string): void {
+    this.sendWs({
+      type: 'node:precache_trigger',
+      targetClientId: targetClientId || '',
+    });
+  }
+
+  setScreenAudioRoute(
+    targetClientId: string,
+    patch: { muted?: boolean; outputDeviceId?: string; outputLabel?: string }
+  ): void {
+    this.sendWs({
+      type: 'node:audio_route',
+      targetClientId,
+      muted: patch.muted,
+      outputDeviceId: patch.outputDeviceId,
+      outputLabel: patch.outputLabel,
+    });
+  }
+
+  getScreenReports(): Record<string, ScreenRuntimeReport> {
+    return this.screenReports;
+  }
+
+  getScreenAudioRoutes(): Record<string, ScreenAudioRoute> {
+    return this.screenAudioRoutes;
+  }
+
+  getLocalAudioRoute(): ScreenAudioRoute | null {
+    return this.screenAudioRoutes[this.clientId] || null;
+  }
+
+  getPeers(): PeerInfo[] {
+    return this.peers;
+  }
+
+  subscribePeers(listener: (peers: PeerInfo[]) => void): () => void {
+    this.peersListeners.add(listener);
+    listener(this.peers);
+    return () => {
+      this.peersListeners.delete(listener);
+    };
+  }
+
+  getLocalDeviceSnapshot(): TerminalDeviceSnapshot | null {
+    return this.localDeviceSnapshot;
+  }
+
+  subscribeScreenReports(listener: (reports: Record<string, ScreenRuntimeReport>) => void): () => void {
+    this.screenReportsListeners.add(listener);
+    listener(this.screenReports);
+    return () => {
+      this.screenReportsListeners.delete(listener);
+    };
+  }
+
+  subscribeScreenAudioRoutes(listener: (routes: Record<string, ScreenAudioRoute>) => void): () => void {
+    this.screenAudioRouteListeners.add(listener);
+    listener(this.screenAudioRoutes);
+    return () => {
+      this.screenAudioRouteListeners.delete(listener);
+    };
+  }
+
+  subscribeLocalAudioRoute(listener: (route: ScreenAudioRoute) => void): () => void {
+    this.localAudioRouteListeners.add(listener);
+    const cur = this.screenAudioRoutes[this.clientId];
+    if (cur) listener(cur);
+    return () => {
+      this.localAudioRouteListeners.delete(listener);
+    };
+  }
+
+  subscribeIdentify(listener: (ev: IdentifyEvent) => void): () => void {
+    this.identifyListeners.add(listener);
+    return () => {
+      this.identifyListeners.delete(listener);
+    };
+  }
+
+  subscribeProbeDevices(listener: (ev: ProbeDevicesEvent) => void): () => void {
+    this.probeDevicesListeners.add(listener);
+    return () => {
+      this.probeDevicesListeners.delete(listener);
+    };
+  }
+
+  subscribePrecacheTrigger(listener: (requestedBy?: string) => void): () => void {
+    this.precacheTriggerListeners.add(listener);
+    return () => {
+      this.precacheTriggerListeners.delete(listener);
+    };
+  }
+
+  subscribeMediaDemand(listener: (ev: MediaDemandEvent) => void): () => void {
+    this.mediaDemandListeners.add(listener);
+    return () => {
+      this.mediaDemandListeners.delete(listener);
+    };
+  }
+
+  subscribeMediaRelayFrame(listener: (ev: MediaRelayFrameEvent) => void): () => void {
+    this.mediaRelayFrameListeners.add(listener);
+    return () => {
+      this.mediaRelayFrameListeners.delete(listener);
+    };
+  }
+
+  subscribeMediaSourceOffline(
+    listener: (sourceClientId: string, deviceId: string) => void
+  ): () => void {
+    this.mediaSourceOfflineListeners.add(listener);
+    return () => {
+      this.mediaSourceOfflineListeners.delete(listener);
+    };
+  }
+
+  subscribeRemoteTrack(listener: (ev: RemoteTrackEvent) => void): () => void {
+    this.remoteTrackListeners.add(listener);
+    return () => {
+      this.remoteTrackListeners.delete(listener);
+    };
+  }
+
+  sendMediaSubscribe(
+    sourceClientId: string,
+    deviceId: string,
+    kind: 'videoinput' | 'audioinput',
+    preferRelay = false
+  ): void {
+    this.sendWs({
+      type: 'media_stream:subscribe',
+      sourceClientId,
+      deviceId,
+      kind,
+      preferRelay,
+    });
+  }
+
+  sendMediaUnsubscribe(sourceClientId: string, deviceId: string): void {
+    this.sendWs({
+      type: 'media_stream:unsubscribe',
+      sourceClientId,
+      deviceId,
+    });
+  }
+
+  sendMediaRelayControl(
+    sourceClientId: string,
+    deviceId: string,
+    kind: 'videoinput' | 'audioinput',
+    enabled: boolean
+  ): void {
+    this.sendWs({
+      type: 'media_stream:relay_control',
+      sourceClientId,
+      deviceId,
+      kind,
+      enabled,
+    });
+  }
+
+  sendMediaRelayFrame(payload: {
+    deviceId: string;
+    kind: 'video' | 'audio';
+    data: string;
+    sampleRate?: number;
+    width?: number;
+    height?: number;
+    ts: number;
+  }): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    // Backpressure guard to avoid queueing stale frames on slow links
+    if (this.ws.bufferedAmount > 512 * 1024) return;
+    this.sendWs({
+      type: 'media_stream:relay_frame',
+      ...payload,
+    });
+  }
+
+  private setupDeviceChangeListener(): void {
+    if (this.deviceChangeBound || typeof navigator === 'undefined' || !navigator.mediaDevices) {
+      return;
+    }
+    this.deviceChangeBound = true;
+    try {
+      navigator.mediaDevices.addEventListener?.('devicechange', () => {
+        void this.publishLocalDevices();
+      });
+    } catch {
+      // Ignore unsupported event
+    }
+  }
+
+  async publishLocalDevices(): Promise<TerminalDeviceSnapshot> {
+    const snap = await collectLocalDeviceSnapshot({
+      clientId: this.clientId,
+      label: this.getNodeDisplayName(),
+      mode: this.mode,
+    });
+    this.localDeviceSnapshot = snap;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.sendWs({
+        type: 'node:devices',
+        deviceSnapshot: snap,
+      });
+    }
+    return snap;
+  }
+
+  async attachStreamTrackToPeer(
+    peerId: string,
+    streamKey: string,
+    track: MediaStreamTrack,
+    stream: MediaStream
+  ): Promise<boolean> {
+    if (!peerId || peerId === this.clientId || typeof RTCPeerConnection === 'undefined') {
+      return false;
+    }
+    let session = this.rtcSessions.get(peerId);
+    if (!session) {
+      await this.createOfferForPeer(peerId);
+      session = this.rtcSessions.get(peerId);
+    }
+    if (!session) return false;
+    const prevSender = session.sendersByStreamKey.get(streamKey);
+    if (prevSender) {
+      try {
+        await prevSender.replaceTrack(track);
+        return true;
+      } catch {
+        try {
+          session.pc.removeTrack(prevSender);
+        } catch {
+          // Ignore
+        }
+        session.sendersByStreamKey.delete(streamKey);
+      }
+    }
+    try {
+      const sender = session.pc.addTrack(track, stream);
+      session.sendersByStreamKey.set(streamKey, sender);
+      // Explicitly renegotiate if not automatically fired or already stable
+      await this.triggerRenegotiation(peerId, session);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  detachStreamTrackFromPeer(peerId: string, streamKey: string): void {
+    const session = this.rtcSessions.get(peerId);
+    if (!session) return;
+    const sender = session.sendersByStreamKey.get(streamKey);
+    if (!sender) return;
+    session.sendersByStreamKey.delete(streamKey);
+    try {
+      session.pc.removeTrack(sender);
+      void this.triggerRenegotiation(peerId, session);
+    } catch {
+      // Ignore
+    }
+  }
+
+  detachAllStreamTracksByPrefix(streamKey: string): void {
+    for (const [peerId, session] of this.rtcSessions.entries()) {
+      const sender = session.sendersByStreamKey.get(streamKey);
+      if (sender) {
+        session.sendersByStreamKey.delete(streamKey);
+        try {
+          session.pc.removeTrack(sender);
+          void this.triggerRenegotiation(peerId, session);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+
+  restartIceForPeer(peerId: string): void {
+    const session = this.rtcSessions.get(peerId);
+    if (!session) {
+      void this.createOfferForPeer(peerId);
+      return;
+    }
+    if (session.pc.connectionState === 'closed') {
+      this.rtcSessions.delete(peerId);
+      void this.createOfferForPeer(peerId);
+      return;
+    }
+    try {
+      if (typeof session.pc.restartIce === 'function') {
+        session.pc.restartIce();
+      }
+      void this.triggerRenegotiation(peerId, session, true);
+    } catch {
+      // Ignore
+    }
+  }
+
+  private async triggerRenegotiation(
+    peerId: string,
+    session: PeerRtcSession,
+    iceRestart = false
+  ): Promise<void> {
+    if (session.makingOffer || session.pc.signalingState !== 'stable') return;
+    try {
+      session.makingOffer = true;
+      const offer = await session.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      if (session.pc.signalingState !== 'stable') return;
+      await session.pc.setLocalDescription(offer);
+      this.sendWs({
+        type: 'rtc:signal',
+        toClientId: peerId,
+        signal: { type: 'offer', sdp: session.pc.localDescription || offer },
+      });
+    } catch {
+      // Ignore transient negotiation error
+    } finally {
+      session.makingOffer = false;
+    }
+  }
+
+  private isPolitePeer(peerId: string): boolean {
+    return this.clientId > peerId;
   }
 
   async connectP2pPeer(peerId: string): Promise<boolean> {
@@ -402,10 +948,6 @@ export class XinyitongSyncClient {
     };
   }
 
-  getPeers(): PeerInfo[] {
-    return this.peers;
-  }
-
   getTasks(): DistributedTask[] {
     return this.tasks;
   }
@@ -443,12 +985,7 @@ export class XinyitongSyncClient {
     return {
       clientId: this.clientId,
       mode: this.mode,
-      label:
-        this.mode === 'screen'
-          ? '大屏幕端'
-          : this.mode === 'remote'
-            ? '遥控器'
-            : '导播台',
+      label: this.getNodeDisplayName(),
       modelsLoaded: this.localCapabilities.modelsLoaded,
       canTranscode: this.localCapabilities.canTranscode,
       activeTasks: this.localCapabilities.activeTasks,
@@ -470,6 +1007,7 @@ export class XinyitongSyncClient {
   }
 
   private emitLyricTick(snapshot: LyricSyncSnapshot): void {
+    this.latestLyricSyncSnapshot = snapshot;
     for (const listener of this.lyricTickListeners) {
       listener(snapshot);
     }
@@ -479,6 +1017,77 @@ export class XinyitongSyncClient {
     for (const listener of this.lyricCommandListeners) {
       listener(command);
     }
+  }
+
+  getHtmlSharedState(): Record<string, unknown> {
+    return { ...this.htmlSharedState };
+  }
+
+  subscribeHtmlSharedState(listener: (state: Record<string, unknown>) => void): () => void {
+    this.htmlSharedStateListeners.add(listener);
+    listener({ ...this.htmlSharedState });
+    return () => {
+      this.htmlSharedStateListeners.delete(listener);
+    };
+  }
+
+  patchHtmlSharedState(patch: Record<string, unknown>): void {
+    if (!patch || typeof patch !== 'object') return;
+    this.htmlSharedState = { ...this.htmlSharedState, ...patch };
+    const snap = { ...this.htmlSharedState };
+    for (const listener of this.htmlSharedStateListeners) {
+      listener(snap);
+    }
+    this.sendWs({
+      type: 'html:shared_state_patch',
+      patch,
+    });
+  }
+
+  subscribeHtmlCustomEvent(
+    listener: (ev: { eventName: string; payload: unknown; senderId?: string; ts?: number }) => void
+  ): () => void {
+    this.htmlCustomEventListeners.add(listener);
+    return () => {
+      this.htmlCustomEventListeners.delete(listener);
+    };
+  }
+
+  emitHtmlCustomEvent(eventName: string, payload: unknown): void {
+    if (!eventName) return;
+    const ev = {
+      eventName,
+      payload,
+      senderId: this.clientId,
+      ts: Date.now(),
+    };
+    for (const listener of this.htmlCustomEventListeners) {
+      listener(ev);
+    }
+    this.sendWs({
+      type: 'html:custom_event',
+      eventName,
+      payload,
+      ts: ev.ts,
+    });
+  }
+
+  getHtmlBridgeSnapshot(): {
+    projects: Project[];
+    assets: MediaAsset[];
+    lyrics: LyricSong[];
+    lyricSync: LyricSyncSnapshot | null;
+    liveState: LiveControlState | null;
+    sharedState: Record<string, unknown>;
+  } {
+    return {
+      projects: this.latestProjectsSnapshot,
+      assets: this.latestAssetsSnapshot,
+      lyrics: this.latestLyricsSnapshot,
+      lyricSync: this.latestLyricSyncSnapshot,
+      liveState: this.latestLiveSnapshot,
+      sharedState: { ...this.htmlSharedState },
+    };
   }
 
   getClientId(): string {
@@ -583,12 +1192,17 @@ export class XinyitongSyncClient {
     socket.onopen = () => {
       this.reconnectAttempt = 0;
       this.updateStatus('connected', this.rttMs);
+      void this.ensureRtcIceConfig();
+      const label = this.getNodeDisplayName();
       this.sendWs({
         type: 'hello',
         clientId: this.clientId,
         mode: this.mode,
+        label,
         capabilities: this.buildFullCapabilities(),
+        deviceSnapshot: this.localDeviceSnapshot || undefined,
       });
+      void this.publishLocalDevices();
       this.startPingLoop();
     };
 
@@ -689,11 +1303,37 @@ export class XinyitongSyncClient {
       const projects = Array.isArray(msg.projects) ? (msg.projects as Project[]) : [];
       const tasks = Array.isArray(msg.tasks) ? (msg.tasks as DistributedTask[]) : [];
       this.peers = peers;
+      for (const listener of this.peersListeners) listener(this.peers);
       this.tasks = tasks;
+      const assets = Array.isArray(msg.assets) ? (msg.assets as MediaAsset[]) : [];
       if (projects.length > 0) this.latestProjectsSnapshot = projects;
+      if (assets.length > 0) this.latestAssetsSnapshot = assets;
       if (lyrics.length > 0) this.latestLyricsSnapshot = lyrics;
+      if (lyricSync) this.latestLyricSyncSnapshot = lyricSync;
       if (msg.standbyConfig) this.latestStandbySnapshot = msg.standbyConfig as StandbyConfig;
       if (msg.liveState) this.latestLiveSnapshot = msg.liveState as LiveControlState;
+      if (msg.htmlSharedState && typeof msg.htmlSharedState === 'object') {
+        this.htmlSharedState = msg.htmlSharedState as Record<string, unknown>;
+        const snap = { ...this.htmlSharedState };
+        for (const listener of this.htmlSharedStateListeners) listener(snap);
+      }
+
+      const screenReports =
+        msg.screenReports && typeof msg.screenReports === 'object'
+          ? (msg.screenReports as Record<string, ScreenRuntimeReport>)
+          : {};
+      const screenAudioRoutes =
+        msg.screenAudioRoutes && typeof msg.screenAudioRoutes === 'object'
+          ? (msg.screenAudioRoutes as Record<string, ScreenAudioRoute>)
+          : {};
+      this.screenReports = screenReports;
+      this.screenAudioRoutes = screenAudioRoutes;
+      for (const listener of this.screenReportsListeners) listener(this.screenReports);
+      for (const listener of this.screenAudioRouteListeners) listener(this.screenAudioRoutes);
+      const selfRoute = this.screenAudioRoutes[this.clientId];
+      if (selfRoute) {
+        for (const listener of this.localAudioRouteListeners) listener(selfRoute);
+      }
 
       this.callbacks.onInitState?.({
         projects,
@@ -705,6 +1345,8 @@ export class XinyitongSyncClient {
         liveState: msg.liveState as LiveControlState,
         peers,
         lastScreenReport: (msg.lastScreenReport as ScreenRuntimeReport) || null,
+        screenReports,
+        screenAudioRoutes,
         tasks,
       });
       this.emitTasks('sync');
@@ -724,8 +1366,107 @@ export class XinyitongSyncClient {
     if (type === 'peers:update' && Array.isArray(msg.peers)) {
       const peers = msg.peers as PeerInfo[];
       this.peers = peers;
+      const aliveIds = new Set(peers.map((p) => p.clientId));
+      let repChanged = false;
+      const nextReports: Record<string, ScreenRuntimeReport> = {};
+      for (const [k, v] of Object.entries(this.screenReports)) {
+        if (aliveIds.has(k)) nextReports[k] = v;
+        else repChanged = true;
+      }
+      if (repChanged) {
+        this.screenReports = nextReports;
+        for (const listener of this.screenReportsListeners) listener(this.screenReports);
+      }
       this.callbacks.onPeersUpdate?.(peers);
+      for (const listener of this.peersListeners) listener(this.peers);
       this.reconcileRtcPeers(peers);
+      return;
+    }
+
+    if (type === 'node:renamed' && msg.clientId === this.clientId && typeof msg.label === 'string') {
+      this.customLabel = msg.label.trim().slice(0, 48);
+      saveNodeAlias(this.customLabel);
+      return;
+    }
+
+    if (type === 'node:identify') {
+      const ev: IdentifyEvent = {
+        targetClientId: String(msg.targetClientId || this.clientId),
+        label: typeof msg.label === 'string' ? msg.label : undefined,
+        indexNumber: typeof msg.indexNumber === 'number' ? msg.indexNumber : undefined,
+        durationMs: typeof msg.durationMs === 'number' ? msg.durationMs : 4000,
+      };
+      for (const listener of this.identifyListeners) listener(ev);
+      return;
+    }
+
+    if (type === 'node:probe_devices') {
+      const ev: ProbeDevicesEvent = {
+        targetClientId: String(msg.targetClientId || this.clientId),
+        kind: msg.kind === 'video' || msg.kind === 'audio' || msg.kind === 'both' ? msg.kind : 'both',
+        requestedBy: typeof msg.requestedBy === 'string' ? msg.requestedBy : undefined,
+      };
+      for (const listener of this.probeDevicesListeners) listener(ev);
+      return;
+    }
+
+    if (type === 'node:precache_trigger') {
+      const reqBy = typeof msg.requestedBy === 'string' ? msg.requestedBy : undefined;
+      for (const listener of this.precacheTriggerListeners) listener(reqBy);
+      return;
+    }
+
+    if (type === 'node:audio_route' && msg.audioRoute) {
+      const route = msg.audioRoute as ScreenAudioRoute;
+      this.screenAudioRoutes = { ...this.screenAudioRoutes, [route.clientId]: route };
+      for (const listener of this.screenAudioRouteListeners) listener(this.screenAudioRoutes);
+      if (route.clientId === this.clientId) {
+        for (const listener of this.localAudioRouteListeners) listener(route);
+      }
+      return;
+    }
+
+    if (type === 'screen:audio_route_update' && msg.audioRoute) {
+      const route = msg.audioRoute as ScreenAudioRoute;
+      this.screenAudioRoutes = { ...this.screenAudioRoutes, [route.clientId]: route };
+      for (const listener of this.screenAudioRouteListeners) listener(this.screenAudioRoutes);
+      return;
+    }
+
+    if (type === 'media_stream:demand' && typeof msg.deviceId === 'string') {
+      const ev: MediaDemandEvent = {
+        deviceId: msg.deviceId,
+        kind: msg.kind === 'audioinput' ? 'audioinput' : 'videoinput',
+        active: Boolean(msg.active),
+        relayActive: Boolean(msg.relayActive),
+        subscriberIds: Array.isArray(msg.subscriberIds) ? (msg.subscriberIds as string[]) : [],
+        relaySubscriberIds: Array.isArray(msg.relaySubscriberIds)
+          ? (msg.relaySubscriberIds as string[])
+          : [],
+      };
+      for (const listener of this.mediaDemandListeners) listener(ev);
+      return;
+    }
+
+    if (type === 'media_stream:relay_frame' && typeof msg.deviceId === 'string') {
+      const ev: MediaRelayFrameEvent = {
+        sourceClientId: String(msg.sourceClientId || ''),
+        deviceId: msg.deviceId,
+        kind: msg.kind === 'audio' ? 'audio' : 'video',
+        data: String(msg.data || ''),
+        sampleRate: typeof msg.sampleRate === 'number' ? msg.sampleRate : undefined,
+        width: typeof msg.width === 'number' ? msg.width : undefined,
+        height: typeof msg.height === 'number' ? msg.height : undefined,
+        ts: typeof msg.ts === 'number' ? msg.ts : undefined,
+      };
+      for (const listener of this.mediaRelayFrameListeners) listener(ev);
+      return;
+    }
+
+    if (type === 'media_stream:source_offline' && typeof msg.sourceClientId === 'string' && typeof msg.deviceId === 'string') {
+      for (const listener of this.mediaSourceOfflineListeners) {
+        listener(msg.sourceClientId, msg.deviceId);
+      }
       return;
     }
 
@@ -781,7 +1522,27 @@ export class XinyitongSyncClient {
     }
 
     if (type === 'sync:assets' && Array.isArray(msg.assets)) {
-      this.callbacks.onAssetsSync?.(msg.assets as MediaAsset[]);
+      const assets = msg.assets as MediaAsset[];
+      this.latestAssetsSnapshot = assets;
+      this.callbacks.onAssetsSync?.(assets);
+      return;
+    }
+
+    if (type === 'html:shared_state' && msg.sharedState && typeof msg.sharedState === 'object') {
+      this.htmlSharedState = msg.sharedState as Record<string, unknown>;
+      const snap = { ...this.htmlSharedState };
+      for (const listener of this.htmlSharedStateListeners) listener(snap);
+      return;
+    }
+
+    if (type === 'html:custom_event' && typeof msg.eventName === 'string') {
+      const ev = {
+        eventName: msg.eventName,
+        payload: msg.payload,
+        senderId: typeof msg.senderId === 'string' ? msg.senderId : undefined,
+        ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+      };
+      for (const listener of this.htmlCustomEventListeners) listener(ev);
       return;
     }
 
@@ -836,6 +1597,10 @@ export class XinyitongSyncClient {
 
     if (type === 'screen:telemetry' && msg.report) {
       const report = msg.report as ScreenRuntimeReport;
+      if (report.clientId) {
+        this.screenReports = { ...this.screenReports, [report.clientId]: report };
+        for (const listener of this.screenReportsListeners) listener(this.screenReports);
+      }
       this.callbacks.onScreenTelemetry?.(report);
       if (bluetoothTransport.isConnected()) {
         this.sendBtPacket('screen:telemetry', { report });
@@ -915,16 +1680,17 @@ export class XinyitongSyncClient {
   private reconcileRtcPeers(peers: PeerInfo[]): void {
     if (typeof RTCPeerConnection === 'undefined') return;
 
-    const validPeers = peers.filter(
-      (p) =>
-        p.clientId !== this.clientId &&
-        !(this.mode === 'screen' && p.mode === 'screen')
-    );
+    const validPeers = peers.filter((p) => p.clientId !== this.clientId);
     const validIds = new Set(validPeers.map((p) => p.clientId));
 
     // Close stale sessions
     for (const [peerId, session] of this.rtcSessions.entries()) {
       if (!validIds.has(peerId)) {
+        const restartTimer = this.iceRestartTimers.get(peerId);
+        if (restartTimer !== undefined) {
+          window.clearTimeout(restartTimer);
+          this.iceRestartTimers.delete(peerId);
+        }
         try {
           session.dc?.close();
           session.pc.close();
@@ -975,10 +1741,27 @@ export class XinyitongSyncClient {
       }
 
       const kind = String(msg.kind || '');
+      session.lastDcPongMs = Date.now();
+      if (kind === 'media:ping') {
+        try {
+          dc.send(JSON.stringify({ kind: 'media:pong', ts: msg.ts }));
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      if (kind === 'media:pong') {
+        return;
+      }
       if (kind === 'live:command' && msg.liveState) {
         this.callbacks.onLiveSync?.(msg.liveState as LiveControlState);
       } else if (kind === 'screen:telemetry' && msg.report) {
-        this.callbacks.onScreenTelemetry?.(msg.report as ScreenRuntimeReport);
+        const rep = msg.report as ScreenRuntimeReport;
+        if (rep.clientId) {
+          this.screenReports = { ...this.screenReports, [rep.clientId]: rep };
+          for (const listener of this.screenReportsListeners) listener(this.screenReports);
+        }
+        this.callbacks.onScreenTelemetry?.(rep);
       } else if (kind === 'standby:update' && msg.standbyConfig) {
         this.callbacks.onStandbySync?.(msg.standbyConfig as StandbyConfig);
       } else if (kind === 'lyric:tick' && msg.snapshot) {
@@ -1025,49 +1808,102 @@ export class XinyitongSyncClient {
     };
   }
 
-  private async createOfferForPeer(peerId: string): Promise<void> {
-    try {
-      const pc = new RTCPeerConnection({ iceServers: [] });
-      const session: PeerRtcSession = {
-        peerId,
-        pc,
-        dc: null,
-        incoming: null,
-        incomingTask: null,
-      };
-      this.rtcSessions.set(peerId, session);
+  private createPeerSessionObject(peerId: string): PeerRtcSession {
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    const session: PeerRtcSession = {
+      peerId,
+      pc,
+      dc: null,
+      incoming: null,
+      incomingTask: null,
+      makingOffer: false,
+      ignoreOffer: false,
+      isSettingRemoteAnswerPending: false,
+      lastDcPongMs: 0,
+      lastIceState: pc.iceConnectionState,
+      sendersByStreamKey: new Map<string, RTCRtpSender>(),
+    };
 
-      const dc = pc.createDataChannel('xinyitong-fast', { ordered: true });
-      this.setupDataChannel(session, dc);
+    pc.ondatachannel = (ev) => {
+      this.setupDataChannel(session, ev.channel);
+    };
 
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          if (this.rtcSessions.get(peerId) === session) {
-            this.rtcSessions.delete(peerId);
-            this.notifyP2pChange();
-          }
-        } else {
+    pc.ontrack = (ev) => {
+      session.lastDcPongMs = Date.now();
+      for (const listener of this.remoteTrackListeners) {
+        try {
+          listener({ peerId, track: ev.track, streams: ev.streams });
+        } catch {
+          // Ignore listener error
+        }
+      }
+      this.notifyP2pChange();
+    };
+
+    pc.onnegotiationneeded = () => {
+      void this.triggerRenegotiation(peerId, session);
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      session.lastIceState = pc.iceConnectionState;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        session.lastDcPongMs = Date.now();
+        const existingTimer = this.iceRestartTimers.get(peerId);
+        if (existingTimer !== undefined) {
+          window.clearTimeout(existingTimer);
+          this.iceRestartTimers.delete(peerId);
+        }
+      } else if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+        // Schedule rapid background ICE restart while relay carries media smoothly
+        if (!this.iceRestartTimers.has(peerId)) {
+          const timer = window.setTimeout(() => {
+            this.iceRestartTimers.delete(peerId);
+            const cur = this.rtcSessions.get(peerId);
+            if (cur === session && (cur.pc.iceConnectionState === 'disconnected' || cur.pc.iceConnectionState === 'failed')) {
+              this.restartIceForPeer(peerId);
+            }
+          }, 900);
+          this.iceRestartTimers.set(peerId, timer);
+        }
+      }
+      this.notifyP2pChange();
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        session.lastDcPongMs = Date.now();
+        this.notifyP2pChange();
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (this.rtcSessions.get(peerId) === session) {
+          this.rtcSessions.delete(peerId);
           this.notifyP2pChange();
         }
-      };
+      } else {
+        this.notifyP2pChange();
+      }
+    };
 
-      pc.onicecandidate = (e) => {
-        if (e.candidate) {
-          this.sendWs({
-            type: 'rtc:signal',
-            toClientId: peerId,
-            signal: { type: 'ice', candidate: e.candidate.toJSON() },
-          });
-        }
-      };
+    pc.onicecandidate = (e) => {
+      if (e.candidate) {
+        this.sendWs({
+          type: 'rtc:signal',
+          toClientId: peerId,
+          signal: { type: 'ice', candidate: e.candidate.toJSON() },
+        });
+      }
+    };
 
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      this.sendWs({
-        type: 'rtc:signal',
-        toClientId: peerId,
-        signal: { type: 'offer', sdp: offer },
-      });
+    this.rtcSessions.set(peerId, session);
+    return session;
+  }
+
+  private async createOfferForPeer(peerId: string): Promise<void> {
+    try {
+      await this.ensureRtcIceConfig();
+      const session = this.createPeerSessionObject(peerId);
+      const dc = session.pc.createDataChannel('xinyitong-fast', { ordered: true });
+      this.setupDataChannel(session, dc);
+      await this.triggerRenegotiation(peerId, session);
     } catch {
       this.rtcSessions.delete(peerId);
     }
@@ -1084,66 +1920,55 @@ export class XinyitongSyncClient {
     if (typeof RTCPeerConnection === 'undefined') return;
     try {
       let session = this.rtcSessions.get(fromClientId);
+      if (!session) {
+        await this.ensureRtcIceConfig();
+        session = this.createPeerSessionObject(fromClientId);
+      }
+
+      const pc = session.pc;
+      const polite = this.isPolitePeer(fromClientId);
 
       if (signal.type === 'offer' && signal.sdp) {
-        if (session) {
-          session.pc.close();
-        }
-        const pc = new RTCPeerConnection({ iceServers: [] });
-        session = {
-          peerId: fromClientId,
-          pc,
-          dc: null,
-          incoming: null,
-          incomingTask: null,
-        };
-        this.rtcSessions.set(fromClientId, session);
+        const readyForOffer =
+          !session.makingOffer &&
+          (pc.signalingState === 'stable' || session.isSettingRemoteAnswerPending);
+        const offerCollision = !readyForOffer;
+        session.ignoreOffer = !polite && offerCollision;
+        if (session.ignoreOffer) return;
 
-        pc.ondatachannel = (ev) => {
-          if (session) this.setupDataChannel(session, ev.channel);
-        };
-
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-            if (this.rtcSessions.get(fromClientId) === session) {
-              this.rtcSessions.delete(fromClientId);
-              this.notifyP2pChange();
-            }
-          } else {
-            this.notifyP2pChange();
-          }
-        };
-
-        pc.onicecandidate = (e) => {
-          if (e.candidate) {
-            this.sendWs({
-              type: 'rtc:signal',
-              toClientId: fromClientId,
-              signal: { type: 'ice', candidate: e.candidate.toJSON() },
-            });
-          }
-        };
-
+        session.isSettingRemoteAnswerPending = false;
         await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         this.sendWs({
           type: 'rtc:signal',
           toClientId: fromClientId,
-          signal: { type: 'answer', sdp: answer },
+          signal: { type: 'answer', sdp: pc.localDescription || answer },
         });
         return;
       }
 
-      if (!session) return;
-
       if (signal.type === 'answer' && signal.sdp) {
-        await session.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-      } else if (signal.type === 'ice' && signal.candidate) {
-        await session.pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+        session.isSettingRemoteAnswerPending = true;
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+        } finally {
+          session.isSettingRemoteAnswerPending = false;
+        }
+        return;
+      }
+
+      if (signal.type === 'ice' && signal.candidate) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+        } catch (err) {
+          if (!session.ignoreOffer) {
+            throw err;
+          }
+        }
       }
     } catch {
-      // Fallback cleanly to WebSocket if P2P ICE fails across subnets
+      // Relay failover in distributedMediaRouter keeps streams uninterrupted
     }
   }
 

@@ -2,7 +2,7 @@ const DB_NAME = 'xinyitong_media_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'media_blobs';
 
-interface StoredMediaRecord {
+export interface StoredMediaRecord {
   id: string;
   blob: Blob;
   name: string;
@@ -222,6 +222,17 @@ export async function getMediaRecord(id: string): Promise<StoredMediaRecord | nu
     const store = tx.objectStore(STORE_NAME);
     const req = store.get(id);
     req.onsuccess = () => resolve((req.result as StoredMediaRecord) || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function listAllMediaRecords(): Promise<StoredMediaRecord[]> {
+  const db = await openMediaDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.getAll();
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as StoredMediaRecord[]) : []);
     req.onerror = () => reject(req.error);
   });
 }

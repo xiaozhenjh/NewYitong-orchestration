@@ -166,12 +166,12 @@ export function ProjectsPage({
                 className="h-10 px-3.5 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] hover:bg-[#E2E8F0] dark:hover:bg-[#2D3542] text-sm font-medium text-[#0F172A] dark:text-[#F3F4F6] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Upload className="w-4 h-4" />
-                <span>导入配置</span>
+                <span>导入方案</span>
               </button>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".json"
+                accept=".show"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];

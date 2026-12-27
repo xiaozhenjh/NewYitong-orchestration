@@ -138,9 +138,16 @@ export function RehearsalPage({
     }
   };
 
-  // Auto countdown for image / ppt / blank items
+  // Auto countdown for image / ppt / blank items (skip manual HTML cues unless autoNext is set)
   useEffect(() => {
-    if (!isPlaying || !autoAdvance || globalFallback || !currentItem || hasTimedDriver) {
+    if (
+      !isPlaying ||
+      !autoAdvance ||
+      globalFallback ||
+      !currentItem ||
+      (currentItem.type === 'html' && !currentItem.autoNext) ||
+      hasTimedDriver
+    ) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -246,6 +253,50 @@ export function RehearsalPage({
               isPlaying={isPlaying}
               forceFallback={globalFallback}
               lyricSyncMode="timeline"
+              onHtmlHostCommand={(cmd) => {
+                switch (cmd.type) {
+                  case 'play':
+                    setIsPlaying(true);
+                    break;
+                  case 'pause':
+                    setIsPlaying(false);
+                    break;
+                  case 'standby':
+                    setIsPlaying(false);
+                    onBackToStudio();
+                    break;
+                  case 'nextCue':
+                    handleNext();
+                    break;
+                  case 'prevCue':
+                    handlePrev();
+                    break;
+                  case 'goToCue': {
+                    let targetIdx = -1;
+                    if (typeof cmd.target === 'number') {
+                      targetIdx = Math.max(0, Math.min(items.length - 1, cmd.target));
+                    } else {
+                      targetIdx = items.findIndex(
+                        (x) => x.id === cmd.target || x.name === cmd.target
+                      );
+                    }
+                    if (targetIdx >= 0) {
+                      jumpToIndex(targetIdx, 'HTML 跳转');
+                    }
+                    break;
+                  }
+                  case 'exit':
+                    if (cmd.action === 'next' && currentIndex < items.length - 1) {
+                      handleNext();
+                    } else {
+                      setIsPlaying(false);
+                      onBackToStudio();
+                    }
+                    break;
+                  default:
+                    break;
+                }
+              }}
               onTimeUpdate={(curr, effectiveDur) => {
                 if (!currentItem || !hasTimedDriver) return;
                 const start = primaryTimedDriver?.startTime || currentItem.startTime || 0;

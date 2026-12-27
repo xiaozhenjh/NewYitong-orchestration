@@ -1,4 +1,4 @@
-export type ProgramType = 'video' | 'image' | 'ppt' | 'blank';
+export type ProgramType = 'video' | 'image' | 'ppt' | 'html' | 'blank';
 
 export type TransitionType = 'fade' | 'slide' | 'dissolve' | 'none';
 
@@ -37,10 +37,21 @@ export interface LiveControlState {
   updatedBy: AppMode;
   updatedAt: string;
   revision: number;
+  pptState?: PptLiveState;
+}
+
+export interface PptLiveState {
+  cueId: string;
+  slideIndex: number;
+  stepIndex: number;
+  jumpSeq: number;
+  history?: number[];
+  updatedBy: AppMode;
 }
 
 export interface ScreenRuntimeReport {
   clientId: string;
+  label?: string;
   projectId: string | null;
   cueIndex: number;
   cueId: string | null;
@@ -52,7 +63,51 @@ export interface ScreenRuntimeReport {
   preloadReadyCount: number;
   preloadTotalCount: number;
   preloadCurrentFile?: string;
+  audioMuted?: boolean;
+  audioOutputDeviceId?: string;
+  audioOutputLabel?: string;
+  pptSlideIndex?: number;
+  pptTotalSlides?: number;
+  pptStepIndex?: number;
+  pptTotalSteps?: number;
   updatedAt: string;
+}
+
+export type UnifiedDeviceKind = 'videoinput' | 'audioinput' | 'audiooutput';
+
+export interface TerminalDeviceInfo {
+  deviceId: string;
+  kind: UnifiedDeviceKind;
+  label: string;
+  groupId?: string;
+  permissionGranted: boolean;
+  isDefault?: boolean;
+}
+
+export interface TerminalDeviceSnapshot {
+  clientId: string;
+  label: string;
+  mode: AppMode;
+  devices: TerminalDeviceInfo[];
+  supportsSetSinkId: boolean;
+  videoPermission: 'granted' | 'prompt' | 'denied' | 'unknown';
+  audioPermission: 'granted' | 'prompt' | 'denied' | 'unknown';
+  updatedAt: string;
+}
+
+export interface ScreenAudioRoute {
+  clientId: string;
+  muted: boolean;
+  outputDeviceId: string;
+  outputLabel?: string;
+  updatedAt: string;
+}
+
+export interface UnifiedAudioTarget {
+  ownerClientId: string;
+  ownerLabel?: string;
+  deviceId: string;
+  deviceLabel?: string;
 }
 
 export interface NodeComputeCapability {
@@ -71,6 +126,8 @@ export interface PeerInfo {
   label: string;
   connectedAt: string;
   capabilities?: NodeComputeCapability;
+  deviceSnapshot?: TerminalDeviceSnapshot;
+  audioRoute?: ScreenAudioRoute;
 }
 
 export type DistributedTaskType = 'align_offline' | 'transcode_compat';
@@ -175,6 +232,9 @@ export type LayerSourceType =
   | 'device'
   | 'stream'
   | 'text'
+  | 'shape'
+  | 'table'
+  | 'chart'
   | 'testpattern'
   | 'html'
   | 'lyric';
@@ -308,6 +368,8 @@ export interface LyricLayerConfig {
 }
 
 export type HtmlSourceMode = 'file' | 'zip' | 'url';
+export type HtmlHostingMode = 'local' | 'server';
+export type HtmlExitAction = 'standby' | 'next';
 
 export interface HtmlSourceConfig {
   mode: HtmlSourceMode;
@@ -317,6 +379,93 @@ export interface HtmlSourceConfig {
   scalePct?: number; // 25 - 200, default 100
   interactive?: boolean;
   reloadSeq?: number;
+  // Enhanced hosting, bridge hooks & forced exit overlay
+  hostingMode?: HtmlHostingMode;
+  serviceSlug?: string;
+  servicePort?: number;
+  enableHooks?: boolean;
+  forceExitButton?: boolean;
+  exitAction?: HtmlExitAction;
+}
+
+export interface HtmlServiceRecord {
+  serviceId: string;
+  slug: string;
+  name: string;
+  mode: 'file' | 'zip';
+  bundleId: string;
+  entryPath: string;
+  port?: number;
+  enableHooks: boolean;
+  enabled: boolean;
+  mountPath: string;
+  portActive?: boolean;
+  portError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type HtmlHostCommand =
+  | { type: 'play' }
+  | { type: 'pause' }
+  | { type: 'standby' }
+  | { type: 'nextCue' }
+  | { type: 'prevCue' }
+  | { type: 'goToCue'; target: number | string }
+  | { type: 'seek'; seconds: number }
+  | { type: 'pptNext' }
+  | { type: 'pptPrev' }
+  | { type: 'pptGoToSlide'; slide: number }
+  | { type: 'setVolume'; volume: number }
+  | { type: 'setMuted'; muted: boolean }
+  | { type: 'setBrightness'; brightness: number }
+  | { type: 'setBlackout'; blackout: boolean }
+  | { type: 'setFallback'; active: boolean }
+  | { type: 'setFitMode'; fitMode: 'auto' | 'contain' | 'cover' }
+  | { type: 'exit'; action?: HtmlExitAction };
+
+export type HtmlRemoteControlVariant = 'default' | 'primary' | 'danger' | 'success';
+export type HtmlRemoteControlType =
+  | 'button'
+  | 'toggle'
+  | 'slider'
+  | 'stepper'
+  | 'select'
+  | 'text'
+  | 'color';
+
+export interface HtmlRemoteControlOption {
+  value: string;
+  label: string;
+}
+
+export interface HtmlRemoteControlButton {
+  id: string;
+  type?: HtmlRemoteControlType;
+  label: string;
+  variant?: HtmlRemoteControlVariant;
+  active?: boolean;
+  disabled?: boolean;
+  value?: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+  options?: HtmlRemoteControlOption[];
+  placeholder?: string;
+  submitLabel?: string;
+  maxLength?: number;
+  presets?: string[];
+}
+
+export interface HtmlRemoteControlsGroup {
+  scopeKey: string;
+  cueId?: string | null;
+  layerId?: string | null;
+  sourceSig?: string;
+  title?: string;
+  controls: HtmlRemoteControlButton[];
+  updatedAt: number;
 }
 
 export interface LayerCropConfig {
@@ -338,6 +487,9 @@ export interface InputSource {
   duration?: number;
   deviceId?: string;
   deviceLabel?: string;
+  deviceKind?: 'videoinput' | 'audioinput';
+  ownerClientId?: string;
+  ownerLabel?: string;
   streamUrl?: string;
   streamProtocol?: 'hls' | 'webrtc' | 'http';
   textContent?: string;
@@ -355,6 +507,226 @@ export interface InputSource {
   muted: boolean;
   crop?: LayerCropConfig;
   createdAt: string;
+}
+
+export type ShapePresetKind =
+  | 'rect'
+  | 'roundRect'
+  | 'ellipse'
+  | 'triangle'
+  | 'rtTriangle'
+  | 'diamond'
+  | 'pentagon'
+  | 'hexagon'
+  | 'star5'
+  | 'rightArrow'
+  | 'leftArrow'
+  | 'upArrow'
+  | 'downArrow'
+  | 'callout'
+  | 'line'
+  | 'custom';
+
+export interface RichTextRun {
+  text: string;
+  color?: string;
+  fontSize?: number; // px relative to 1280px stage width
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  baseline?: number; // >0 superscript, <0 subscript
+  hlinkAction?: PptHyperlinkAction;
+}
+
+export interface RichTextParagraph {
+  runs: RichTextRun[];
+  align?: 'left' | 'center' | 'right' | 'justify';
+  bullet?: string;
+  lineHeight?: number;
+  spaceBefore?: number;
+  spaceAfter?: number;
+  level?: number;
+}
+
+export interface ShapeGradientStop {
+  pos: number; // 0-100
+  color: string;
+  alpha?: number; // 0-1
+}
+
+export interface ShapeConfig {
+  preset: ShapePresetKind;
+  svgPath?: string; // normalized to viewBox 0 0 pathW pathH
+  pathW?: number;
+  pathH?: number;
+  fillColor?: string;
+  fillOpacity?: number; // 0-1
+  fillGradient?: {
+    type: 'linear' | 'radial';
+    angleDeg: number;
+    stops: ShapeGradientStop[];
+  };
+  strokeColor?: string;
+  strokeWidth?: number; // px at 1280px stage width
+  strokeDash?: 'solid' | 'dash' | 'dot';
+  arrowStart?: boolean;
+  arrowEnd?: boolean;
+  shadow?: string;
+  roundRadius?: number; // 0-50 (%)
+  text?: string;
+  textColor?: string;
+  fontSize?: number;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  textAlign?: 'left' | 'center' | 'right';
+  verticalAlign?: 'top' | 'middle' | 'bottom';
+  paddingPx?: number;
+  richText?: RichTextParagraph[];
+}
+
+export interface TableCellData {
+  text: string;
+  richText?: RichTextParagraph[];
+  fillColor?: string;
+  textColor?: string;
+  fontSize?: number;
+  bold?: boolean;
+  align?: 'left' | 'center' | 'right';
+  colSpan?: number;
+  rowSpan?: number;
+  hidden?: boolean;
+  borderColor?: string;
+  borderWidth?: number;
+}
+
+export interface TableConfig {
+  rows: TableCellData[][];
+  colWidths?: number[]; // percentage summing to 100
+  rowHeights?: number[]; // percentage summing to 100
+  headerRow?: boolean;
+  borderColor?: string;
+  borderWidth?: number;
+  defaultFontSize?: number;
+}
+
+export type ChartKind = 'col' | 'bar' | 'line' | 'pie' | 'doughnut' | 'area';
+
+export interface ChartSeries {
+  name: string;
+  color: string;
+  values: number[];
+}
+
+export interface ChartConfig {
+  kind: ChartKind;
+  title?: string;
+  categories: string[];
+  series: ChartSeries[];
+  showLegend?: boolean;
+  textColor?: string;
+  bgColor?: string;
+}
+
+// --- PPT-Only Animation, Hyperlink & Deck Types ---
+export type PptAnimationEffect =
+  | 'none'
+  | 'appear'
+  | 'fade'
+  | 'fly_left'
+  | 'fly_right'
+  | 'fly_up'
+  | 'fly_down'
+  | 'wipe'
+  | 'zoom'
+  | 'pulse'
+  | 'bounce'
+  | 'fade_out'
+  | 'fly_out';
+
+export type PptAnimationTrigger = 'onClick' | 'withPrevious' | 'afterPrevious';
+
+export interface PptAnimationDef {
+  id: string;
+  effect: PptAnimationEffect;
+  trigger: PptAnimationTrigger;
+  durationMs: number;
+  delayMs: number;
+  order: number;
+  paragraphIndex?: number;
+}
+
+export type PptHyperlinkKind =
+  | 'none'
+  | 'slide'
+  | 'next'
+  | 'prev'
+  | 'first'
+  | 'last'
+  | 'last_viewed'
+  | 'end_show'
+  | 'url';
+
+export interface PptHyperlinkAction {
+  kind: PptHyperlinkKind;
+  targetSlideNumber?: number; // 1-based original slide number
+  url?: string;
+}
+
+export interface PptLayerBehavior {
+  spid?: string;
+  animations?: PptAnimationDef[];
+  hlinkAction?: PptHyperlinkAction;
+}
+
+export type PptTransitionType = 'none' | 'fade' | 'push' | 'wipe' | 'zoom' | 'dissolve';
+
+export interface PptSlideTransition {
+  type: PptTransitionType;
+  durationMs: number;
+}
+
+export interface PptSlideData {
+  id: string;
+  originalSlideNumber: number; // 1-based
+  title: string;
+  bgColor: string;
+  bgGradient?: {
+    type: 'linear' | 'radial';
+    angleDeg: number;
+    stops: ShapeGradientStop[];
+  };
+  bgMediaId?: string;
+  transition?: PptSlideTransition;
+  notes: string;
+  layers: ProgramLayer[];
+  thumbnailDataUrl?: string;
+}
+
+export interface PptDeckData {
+  deckGroupId: string;
+  sourceFileName: string;
+  widthEmu: number;
+  heightEmu: number;
+  aspectRatio: number; // width / height
+  slides: PptSlideData[];
+}
+
+export interface PptSplitMeta {
+  deckGroupId: string;
+  originalSlideNumber: number; // 1-based
+  totalSlides: number;
+  sourceFileName: string;
+  notes: string;
+  bgGradient?: {
+    type: 'linear' | 'radial';
+    angleDeg: number;
+    stops: ShapeGradientStop[];
+  };
+  bgMediaId?: string;
+  pptTransition?: PptSlideTransition;
+  aspectRatio?: number;
 }
 
 export interface ProgramLayer {
@@ -377,10 +749,22 @@ export interface ProgramLayer {
   fitMode: FitMode;
   color: string;
   crop?: LayerCropConfig;
+  // Universal transforms & styling (available on ALL normal & PPT cues)
+  rotation?: number; // degrees
+  flipH?: boolean;
+  flipV?: boolean;
+  borderColor?: string;
+  borderWidth?: number;
+  borderRadius?: number;
+  borderStyle?: 'solid' | 'dashed' | 'dotted';
+  shadow?: string;
   // Signal-specific properties
   deviceConfig?: {
     deviceId?: string;
     deviceLabel?: string;
+    deviceKind?: 'videoinput' | 'audioinput';
+    ownerClientId?: string;
+    ownerLabel?: string;
   };
   streamConfig?: {
     url: string;
@@ -393,7 +777,18 @@ export interface ProgramLayer {
     size: number;
     scroll: boolean;
     alignment: 'left' | 'center' | 'right';
+    verticalAlign?: 'top' | 'middle' | 'bottom';
+    bold?: boolean;
+    italic?: boolean;
+    underline?: boolean;
+    fontFamily?: string;
+    lineHeight?: number;
+    paddingPx?: number;
+    richText?: RichTextParagraph[];
   };
+  shapeConfig?: ShapeConfig;
+  tableConfig?: TableConfig;
+  chartConfig?: ChartConfig;
   testPatternConfig?: {
     standard?: 'smpte';
     enableTone: boolean;
@@ -401,6 +796,8 @@ export interface ProgramLayer {
   };
   htmlConfig?: HtmlSourceConfig;
   lyricConfig?: LyricLayerConfig;
+  // PPT-only behavior (animations & click actions; only used/edited on PPT cues)
+  pptBehavior?: PptLayerBehavior;
   // Video/audio playback properties
   naturalDuration?: number;
   startTime: number;
@@ -445,6 +842,9 @@ export interface ProgramItem {
   fallbackBgColor: string;
   notes: string;
   layers?: ProgramLayer[];
+  // PPT-only extensions (present strictly on type === 'ppt' cues)
+  pptDeck?: PptDeckData;
+  pptMeta?: PptSplitMeta;
 }
 
 export interface Project {
@@ -482,11 +882,103 @@ export function createId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+export function getPptSlideCount(item: ProgramItem | null | undefined): number {
+  if (!item || item.type !== 'ppt') return 0;
+  if (item.pptDeck && item.pptDeck.slides.length > 0) return item.pptDeck.slides.length;
+  return 1;
+}
+
+export function getPptSlideByIndex(
+  item: ProgramItem | null | undefined,
+  slideIndex = 0
+): PptSlideData | null {
+  if (!item || item.type !== 'ppt' || !item.pptDeck || item.pptDeck.slides.length === 0) {
+    return null;
+  }
+  const safe = Math.max(0, Math.min(item.pptDeck.slides.length - 1, slideIndex));
+  return item.pptDeck.slides[safe];
+}
+
+export function getActivePptSlideLayers(
+  item: ProgramItem,
+  slideIndex = 0
+): ProgramLayer[] {
+  const slide = getPptSlideByIndex(item, slideIndex);
+  if (slide) return slide.layers;
+  return item.layers || [];
+}
+
+export function getPptSlideNotes(
+  item: ProgramItem | null | undefined,
+  slideIndex = 0
+): string {
+  if (!item || item.type !== 'ppt') return '';
+  const slide = getPptSlideByIndex(item, slideIndex);
+  if (slide) return slide.notes || '';
+  return item.pptMeta?.notes || item.notes || '';
+}
+
+export interface PptStepEntry {
+  layerId: string;
+  anim: PptAnimationDef;
+}
+
+export function buildPptStepBatches(layers: ProgramLayer[]): PptStepEntry[][] {
+  const flat: PptStepEntry[] = [];
+  for (const lyr of layers) {
+    const anims = lyr.pptBehavior?.animations;
+    if (!anims || anims.length === 0) continue;
+    for (const anim of anims) {
+      if (anim.effect === 'none') continue;
+      flat.push({ layerId: lyr.id, anim });
+    }
+  }
+  flat.sort((a, b) => a.anim.order - b.anim.order);
+  const batches: PptStepEntry[][] = [];
+  for (const entry of flat) {
+    if (batches.length === 0 || entry.anim.trigger === 'onClick') {
+      batches.push([entry]);
+    } else {
+      batches[batches.length - 1].push(entry);
+    }
+  }
+  return batches;
+}
+
+export function compilePptStepCount(layers: ProgramLayer[]): number {
+  return buildPptStepBatches(layers).length;
+}
+
+export function isPptExitEffect(effect: PptAnimationEffect): boolean {
+  return effect === 'fade_out' || effect === 'fly_out';
+}
+
+export function isPptEmphasisEffect(effect: PptAnimationEffect): boolean {
+  return effect === 'pulse' || effect === 'bounce';
+}
+
+export function findSplitPptCueIndex(
+  items: ProgramItem[],
+  deckGroupId: string,
+  targetSlideNumber: number
+): number {
+  if (!deckGroupId) return -1;
+  return items.findIndex(
+    (it) =>
+      it.type === 'ppt' &&
+      it.pptMeta?.deckGroupId === deckGroupId &&
+      it.pptMeta.originalSlideNumber === targetSlideNumber
+  );
+}
+
 export function getProgramLayers(item: ProgramItem): ProgramLayer[] {
+  if (item.type === 'ppt' && item.pptDeck && item.pptDeck.slides.length > 0) {
+    return item.pptDeck.slides[0].layers;
+  }
   if (item.layers && item.layers.length > 0) {
     return item.layers;
   }
-  if (item.type === 'blank') {
+  if (item.type === 'blank' || item.type === 'ppt' || item.type === 'html') {
     return [];
   }
   return [
@@ -516,6 +1008,149 @@ export function getProgramLayers(item: ProgramItem): ProgramLayer[] {
   ];
 }
 
+export function createUniversalTextLayer(defaults: GlobalDefaults): ProgramLayer {
+  return {
+    id: createId('txt'),
+    name: '文字',
+    type: 'text',
+    x: 20,
+    y: 40,
+    width: 60,
+    height: 18,
+    opacity: 100,
+    visible: true,
+    locked: false,
+    fitMode: defaults.fitMode,
+    color: 'transparent',
+    rotation: 0,
+    textConfig: {
+      content: '双击输入文字',
+      color: '#FFFFFF',
+      bgColor: 'transparent',
+      size: 42,
+      scroll: false,
+      alignment: 'center',
+      verticalAlign: 'middle',
+      bold: true,
+      lineHeight: 1.25,
+    },
+    startTime: 0,
+    endTime: 0,
+    loop: false,
+    volume: defaults.volume,
+    muted: false,
+  };
+}
+
+export function createUniversalShapeLayer(
+  preset: ShapePresetKind,
+  defaults: GlobalDefaults
+): ProgramLayer {
+  const isLine = preset === 'line';
+  const labelMap: Record<ShapePresetKind, string> = {
+    rect: '矩形',
+    roundRect: '圆角矩形',
+    ellipse: '圆形',
+    triangle: '三角形',
+    rtTriangle: '直角三角',
+    diamond: '菱形',
+    pentagon: '五边形',
+    hexagon: '六边形',
+    star5: '星形',
+    rightArrow: '右箭头',
+    leftArrow: '左箭头',
+    upArrow: '上箭头',
+    downArrow: '下箭头',
+    callout: '标注框',
+    line: '直线',
+    custom: '图形',
+  };
+  return {
+    id: createId('shp'),
+    name: labelMap[preset] || '图形',
+    type: 'shape',
+    x: isLine ? 25 : 35,
+    y: isLine ? 48 : 30,
+    width: isLine ? 50 : 28,
+    height: isLine ? 4 : 32,
+    opacity: 100,
+    visible: true,
+    locked: false,
+    fitMode: defaults.fitMode,
+    color: 'transparent',
+    rotation: 0,
+    shapeConfig: {
+      preset,
+      fillColor: isLine ? 'transparent' : '#2563EB',
+      fillOpacity: 1,
+      strokeColor: '#FFFFFF',
+      strokeWidth: isLine ? 4 : 2,
+      strokeDash: 'solid',
+      arrowEnd: isLine ? false : undefined,
+      roundRadius: preset === 'roundRect' ? 12 : 0,
+      text: '',
+      textColor: '#FFFFFF',
+      fontSize: 28,
+      fontWeight: 'bold',
+      textAlign: 'center',
+      verticalAlign: 'middle',
+    },
+    startTime: 0,
+    endTime: 0,
+    loop: false,
+    volume: defaults.volume,
+    muted: false,
+  };
+}
+
+export function createUniversalTableLayer(defaults: GlobalDefaults): ProgramLayer {
+  return {
+    id: createId('tbl'),
+    name: '表格',
+    type: 'table',
+    x: 15,
+    y: 25,
+    width: 70,
+    height: 45,
+    opacity: 100,
+    visible: true,
+    locked: false,
+    fitMode: defaults.fitMode,
+    color: 'transparent',
+    rotation: 0,
+    tableConfig: {
+      headerRow: true,
+      borderColor: '#475569',
+      borderWidth: 1,
+      defaultFontSize: 20,
+      colWidths: [34, 33, 33],
+      rowHeights: [34, 33, 33],
+      rows: [
+        [
+          { text: '项目', fillColor: '#1E3A8A', textColor: '#FFFFFF', bold: true, align: 'center' },
+          { text: '指标', fillColor: '#1E3A8A', textColor: '#FFFFFF', bold: true, align: 'center' },
+          { text: '备注', fillColor: '#1E3A8A', textColor: '#FFFFFF', bold: true, align: 'center' },
+        ],
+        [
+          { text: '内容 A', fillColor: '#1E293B', textColor: '#F8FAFC', align: 'center' },
+          { text: '100', fillColor: '#1E293B', textColor: '#F8FAFC', align: 'center' },
+          { text: '正常', fillColor: '#1E293B', textColor: '#F8FAFC', align: 'center' },
+        ],
+        [
+          { text: '内容 B', fillColor: '#0F172A', textColor: '#F8FAFC', align: 'center' },
+          { text: '200', fillColor: '#0F172A', textColor: '#F8FAFC', align: 'center' },
+          { text: '待确认', fillColor: '#0F172A', textColor: '#F8FAFC', align: 'center' },
+        ],
+      ],
+    },
+    startTime: 0,
+    endTime: 0,
+    loop: false,
+    volume: defaults.volume,
+    muted: false,
+  };
+}
+
 export function createDefaultCropConfig(): LayerCropConfig {
   return { top: 0, right: 0, bottom: 0, left: 0 };
 }
@@ -527,7 +1162,6 @@ export function createLayerFromAsset(
 ): ProgramLayer {
   if (asset.type === 'song') {
     const song = asset.songData;
-    const isBottomBar = song?.stylePreset === 'bottom_bar';
     const dur = asset.duration || song?.durationSec || 180;
     return {
       id: createId('lyr'),
@@ -537,26 +1171,22 @@ export function createLayerFromAsset(
       mediaId: asset.mediaId,
       mediaName: asset.fileName,
       thumbnailDataUrl: asset.thumbnailDataUrl,
-      x: isFullscreen ? 0 : isBottomBar ? 6 : 8,
-      y: isFullscreen ? 0 : isBottomBar ? 74 : 18,
-      width: isFullscreen ? 100 : isBottomBar ? 88 : 84,
-      height: isFullscreen ? 100 : isBottomBar ? 20 : 64,
+      x: isFullscreen ? 0 : 8,
+      y: isFullscreen ? 0 : 18,
+      width: isFullscreen ? 100 : 84,
+      height: isFullscreen ? 100 : 64,
       opacity: 100,
       visible: true,
       locked: false,
       fitMode: defaults.fitMode,
-      color:
-        song?.colors?.bgTransparent !== false
-          ? 'transparent'
-          : song?.colors?.bg || defaults.bgColor,
+      color: 'transparent',
       crop: createDefaultCropConfig(),
       lyricConfig: {
         songId: asset.songId || song?.id || '',
-        stylePreset: song?.stylePreset || 'dual_line',
+        stylePreset: 'multi_scroll',
         fontSize: song?.fontSize || 42,
-        colors: song?.colors ? { ...song.colors } : undefined,
-        bgTransparent: song?.colors?.bgTransparent ?? true,
-        textStroke: song?.colors?.textStroke ?? true,
+        bgTransparent: true,
+        textStroke: true,
         songSnapshot: song ? { ...song } : undefined,
       },
       naturalDuration: dur,
@@ -685,7 +1315,13 @@ export function createLayerFromInputSource(
     crop: source.crop ? { ...source.crop } : createDefaultCropConfig(),
     deviceConfig:
       source.type === 'device'
-        ? { deviceId: source.deviceId, deviceLabel: source.deviceLabel }
+        ? {
+            deviceId: source.deviceId,
+            deviceLabel: source.deviceLabel,
+            deviceKind: source.deviceKind,
+            ownerClientId: source.ownerClientId,
+            ownerLabel: source.ownerLabel,
+          }
         : undefined,
     streamConfig:
       source.type === 'stream'
@@ -718,6 +1354,10 @@ export function createLayerFromInputSource(
             ...source.htmlConfig,
             scalePct: source.htmlConfig.scalePct ?? 100,
             interactive: source.htmlConfig.interactive ?? true,
+            hostingMode: source.htmlConfig.hostingMode ?? 'local',
+            enableHooks: source.htmlConfig.enableHooks ?? true,
+            forceExitButton: source.htmlConfig.forceExitButton ?? false,
+            exitAction: source.htmlConfig.exitAction ?? 'standby',
           }
         : undefined,
     lyricConfig:
@@ -960,7 +1600,8 @@ export function syncCueItemWithLayers(
     const hasVisualOrTimed = nextLayers.some(
       (l) => l.type === 'video' || l.type === 'audio' || l.type === 'lyric'
     );
-    nextBase.type = hasVisualOrTimed ? 'video' : 'image';
+    const hasHtml = nextLayers.some((l) => l.type === 'html');
+    nextBase.type = hasVisualOrTimed ? 'video' : hasHtml ? 'html' : 'image';
   }
 
   if (hasTimed) {
@@ -1035,6 +1676,11 @@ export function syncProjectsWithLyricSongs(
           (songDur > 0 && Math.abs((lyr.naturalDuration || 0) - songDur) > 0.5)
         ) {
           itemChanged = true;
+          const syncedFontSize =
+            !lyr.lyricConfig.fontSize ||
+            (prevSnapshot?.fontSize && lyr.lyricConfig.fontSize === prevSnapshot.fontSize)
+              ? song.fontSize
+              : lyr.lyricConfig.fontSize;
           updatedLayers[i] = {
             ...lyr,
             name: lyr.name.startsWith('歌词 ·') ? `歌词 · ${song.title}` : lyr.name,
@@ -1044,6 +1690,7 @@ export function syncProjectsWithLyricSongs(
             endTime: nextEndTime,
             lyricConfig: {
               ...lyr.lyricConfig,
+              fontSize: syncedFontSize,
               songSnapshot: { ...song },
             },
           };
@@ -1149,6 +1796,8 @@ export function getProgramTypeLabel(type: ProgramType): string {
       return '图片';
     case 'ppt':
       return '幻灯片';
+    case 'html':
+      return '网页';
     case 'blank':
       return '空白页';
   }
@@ -1195,6 +1844,12 @@ export function getLayerSourceTypeLabel(type: LayerSourceType): string {
       return '网络流';
     case 'text':
       return '图文字幕';
+    case 'shape':
+      return '矢量图形';
+    case 'table':
+      return '表格';
+    case 'chart':
+      return '图表';
     case 'testpattern':
       return '校色条';
     case 'html':

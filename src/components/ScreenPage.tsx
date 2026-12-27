@@ -28,6 +28,7 @@ import {
   LyricSong,
   MediaAsset,
   Project,
+  ScreenAudioRoute,
   ScreenRuntimeReport,
   StandbyConfig,
   formatTimecode,
@@ -36,12 +37,24 @@ import {
   hasTimedCueDriver,
   resolvePrimaryTimedLayer,
 } from '../types/program';
+import {
+  buildPptHyperlinkPatch,
+  buildPptStepPatch,
+  getCurrentPptCoords,
+} from '../services/pptControl';
+import { buildLivePatchFromHtmlCommand } from '../services/htmlBridgeHost';
 import { subscribeLyricSongs } from '../services/lyricStore';
 import {
   MediaPreloadProgress,
   preloadProjectMedia,
 } from '../services/screenCacheManager';
-import { ConnectionStatus } from '../services/syncClient';
+import {
+  ConnectionStatus,
+  IdentifyEvent,
+  ProbeDevicesEvent,
+  syncClient,
+} from '../services/syncClient';
+import { requestLocalMediaPermissions } from '../services/deviceRegistry';
 import { BluetoothLinkState } from '../services/bluetoothTransport';
 import { MediaStage } from './MediaStage';
 import { StandbyClockView } from './StandbyClockView';
@@ -103,11 +116,56 @@ export function ScreenPage({
   const [effectiveDur, setEffectiveDur] = useState(0);
   const [remainingImageSec, setRemainingImageSec] = useState(0);
   const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
+  const [precacheSeq, setPrecacheSeq] = useState(0);
+  const [localAudioRoute, setLocalAudioRoute] = useState<ScreenAudioRoute | null>(() =>
+    syncClient.getLocalAudioRoute()
+  );
+  const [identifyBanner, setIdentifyBanner] = useState<IdentifyEvent | null>(null);
+  const [probePrompt, setProbePrompt] = useState<ProbeDevicesEvent | null>(null);
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [externalUrlNotice, setExternalUrlNotice] = useState<string | null>(null);
+  const [pptTelemetry, setPptTelemetry] = useState<{
+    slideIndex: number;
+    totalSlides: number;
+    stepIndex: number;
+    totalSteps: number;
+  } | null>(null);
 
   const hideTimerRef = useRef<number | null>(null);
+  const identifyTimerRef = useRef<number | null>(null);
   const reportThrottleRef = useRef<number>(0);
 
   useEffect(() => subscribeLyricSongs(setLyricSongs), []);
+
+  useEffect(() => {
+    const unsubRoute = syncClient.subscribeLocalAudioRoute((route) => {
+      setLocalAudioRoute(route);
+    });
+    const unsubIdentify = syncClient.subscribeIdentify((ev) => {
+      setIdentifyBanner(ev);
+      if (identifyTimerRef.current !== null) {
+        window.clearTimeout(identifyTimerRef.current);
+      }
+      identifyTimerRef.current = window.setTimeout(() => {
+        setIdentifyBanner(null);
+      }, Math.max(1500, ev.durationMs || 4000));
+    });
+    const unsubPrecache = syncClient.subscribePrecacheTrigger(() => {
+      setPrecacheSeq((s) => s + 1);
+    });
+    const unsubProbe = syncClient.subscribeProbeDevices((ev) => {
+      setProbePrompt(ev);
+    });
+    return () => {
+      unsubRoute();
+      unsubIdentify();
+      unsubPrecache();
+      unsubProbe();
+      if (identifyTimerRef.current !== null) {
+        window.clearTimeout(identifyTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeProject =
     projects.find((p) => p.id === liveState.projectId) || projects[0] || null;
@@ -190,6 +248,7 @@ export function ScreenPage({
     lyricSongs.length,
     serverUrl,
     mediaRefreshKey,
+    precacheSeq,
   ]);
 
   // Reset image/stage timer when current cue changes
@@ -224,9 +283,16 @@ export function ScreenPage({
     }
   }, [currentItem, lyricSongs, activeProject?.defaults.imageStayDuration]);
 
-  // Image/slide/blank auto-advance countdown
+  // Image/slide/blank auto-advance countdown (disabled for PPT cues and manual HTML cues)
   useEffect(() => {
-    if (!isPlaying || !currentItem || hasTimedStageDriver || liveState.blackout) {
+    if (
+      !isPlaying ||
+      !currentItem ||
+      currentItem.type === 'ppt' ||
+      (currentItem.type === 'html' && !currentItem.autoNext) ||
+      hasTimedStageDriver ||
+      liveState.blackout
+    ) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -275,6 +341,13 @@ export function ScreenPage({
       preloadReadyCount: preloadInfo.readyCount,
       preloadTotalCount: preloadInfo.totalCount,
       preloadCurrentFile: preloadInfo.currentFileName,
+      audioMuted: Boolean(localAudioRoute?.muted),
+      audioOutputDeviceId: localAudioRoute?.outputDeviceId || '',
+      audioOutputLabel: localAudioRoute?.outputLabel || '',
+      pptSlideIndex: pptTelemetry?.slideIndex,
+      pptTotalSlides: pptTelemetry?.totalSlides,
+      pptStepIndex: pptTelemetry?.stepIndex,
+      pptTotalSteps: pptTelemetry?.totalSteps,
       updatedAt: new Date().toISOString(),
     });
   }, [
@@ -289,6 +362,11 @@ export function ScreenPage({
     preloadInfo.status,
     preloadInfo.progressPct,
     preloadInfo.readyCount,
+    localAudioRoute?.muted,
+    localAudioRoute?.outputDeviceId,
+    localAudioRoute?.outputLabel,
+    pptTelemetry?.slideIndex,
+    pptTelemetry?.stepIndex,
   ]);
 
   const toggleFullscreen = () => {
@@ -348,12 +426,51 @@ export function ScreenPage({
           forceFallback={liveState.fallbackActive}
           seekRequest={seekRequest}
           masterVolume={liveState.masterVolume}
-          masterMuted={liveState.muted}
+          masterMuted={liveState.muted || Boolean(localAudioRoute?.muted)}
+          audioOutputDeviceId={localAudioRoute?.outputDeviceId || ''}
           brightness={liveState.brightness}
           fitModeOverride={liveState.fitModeOverride}
           blackout={liveState.blackout}
           mediaRefreshKey={mediaRefreshKey}
           lyricSyncMode="live"
+          pptSlideIndex={getCurrentPptCoords(currentItem, liveState).slideIndex}
+          pptStepIndex={getCurrentPptCoords(currentItem, liveState).stepIndex}
+          onPptTelemetry={(info) => setPptTelemetry(info)}
+          onPptHyperlink={(action) => {
+            const res = buildPptHyperlinkPatch({
+              items,
+              cueIndex: safeCueIndex,
+              liveState,
+              action,
+              updatedBy: 'screen',
+            });
+            if (res.externalUrl) {
+              setExternalUrlNotice(res.externalUrl);
+            } else if (res.patch) {
+              onSendLivePatch(res.patch);
+            }
+          }}
+          onPptStageClickAdvance={() => {
+            const patch = buildPptStepPatch({
+              items,
+              cueIndex: safeCueIndex,
+              liveState,
+              direction: 'next',
+              updatedBy: 'screen',
+            });
+            if (patch) onSendLivePatch(patch);
+          }}
+          onHtmlHostCommand={(cmd) => {
+            const patch = buildLivePatchFromHtmlCommand({
+              cmd,
+              items,
+              cueIndex: safeCueIndex,
+              projectId: activeProject.id,
+              liveState,
+              updatedBy: 'screen',
+            });
+            if (patch) onSendLivePatch(patch);
+          }}
           onTimeUpdate={(curr, dur) => {
             if (!currentItem || !hasTimedStageDriver) return;
             const start = primaryTimedDriver?.startTime || currentItem.startTime || 0;
@@ -377,6 +494,29 @@ export function ScreenPage({
             }
           }}
         />
+      )}
+
+      {/* Non-blocking External URL Notice (triggered by PPT hyperlink) */}
+      {externalUrlNotice && (
+        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-md bg-[#181C22] border border-[#2563EB] text-[#F3F4F6] flex items-center gap-3 max-w-[90vw]">
+          <span className="text-xs truncate">外链：{externalUrlNotice}</span>
+          <a
+            href={externalUrlNotice}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="h-7 px-3 rounded bg-[#2563EB] text-white text-xs font-medium flex items-center whitespace-nowrap shrink-0"
+            onClick={() => setExternalUrlNotice(null)}
+          >
+            打开
+          </a>
+          <button
+            type="button"
+            onClick={() => setExternalUrlNotice(null)}
+            className="h-7 px-2.5 rounded border border-[#2D3542] text-xs whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            关闭
+          </button>
+        </div>
       )}
 
       {/* Pre-Show Media Download & Offline Verification Overlay */}
@@ -445,9 +585,57 @@ export function ScreenPage({
 
       {/* Burst P2P Media Ready Toast */}
       {burstNotice && (
-        <div className="absolute top-4 right-4 z-40 px-3.5 py-2 rounded-md bg-[#181C22] border border-[#16A34A] text-xs text-[#F3F4F6] flex items-center gap-2">
+        <div className="absolute bottom-4 right-4 z-40 px-3.5 py-2 rounded-md bg-[#181C22] border border-[#16A34A] text-xs text-[#F3F4F6] flex items-center gap-2">
           <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] shrink-0" />
           <span className="whitespace-nowrap">{burstNotice}</span>
+        </div>
+      )}
+
+      {/* Remote Device Authorization Request */}
+      {probePrompt && (
+        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-md bg-[#181C22] border border-[#2563EB] text-[#F3F4F6] flex items-center gap-3">
+          <span className="text-xs whitespace-nowrap">
+            导播端请求采集权限
+          </span>
+          <button
+            type="button"
+            disabled={probeBusy}
+            onClick={async () => {
+              setProbeBusy(true);
+              try {
+                await requestLocalMediaPermissions(probePrompt.kind);
+                await syncClient.publishLocalDevices();
+              } finally {
+                setProbeBusy(false);
+                setProbePrompt(null);
+              }
+            }}
+            className="h-7 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            允许采集
+          </button>
+          <button
+            type="button"
+            onClick={() => setProbePrompt(null)}
+            className="h-7 px-2.5 rounded border border-[#2D3542] bg-[#222832] text-xs whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            暂不
+          </button>
+        </div>
+      )}
+
+      {/* High-Contrast Screen Identify Flash Overlay */}
+      {identifyBanner && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-[#000000]/80 pointer-events-none">
+          <div className="px-10 py-8 border-4 border-[#FFFFFF] bg-[#000000] text-[#FFFFFF] text-center space-y-2">
+            <div className="text-sm tracking-[0.25em] font-semibold">屏幕识别</div>
+            <div className="text-6xl font-mono-tabular font-bold leading-none">
+              {identifyBanner.indexNumber ?? 1}
+            </div>
+            <div className="text-2xl font-semibold max-w-[70vw] truncate">
+              {identifyBanner.label || '大屏幕'}
+            </div>
+          </div>
         </div>
       )}
 

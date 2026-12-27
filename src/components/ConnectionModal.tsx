@@ -32,6 +32,7 @@ interface ConnectionModalProps {
   onSaveServerUrl: (url: string) => void;
   onSwitchMode: (mode: AppMode) => void;
   onOpenServerUpdateModal?: () => void;
+  onOpenTerminalDevices?: () => void;
 }
 
 type ConnectionTab = 'peers' | 'server' | 'bluetooth';
@@ -49,6 +50,7 @@ export function ConnectionModal({
   onSaveServerUrl,
   onSwitchMode,
   onOpenServerUpdateModal,
+  onOpenTerminalDevices,
 }: ConnectionModalProps) {
   const [activeTab, setActiveTab] = useState<ConnectionTab>('peers');
   const [inputUrl, setInputUrl] = useState(serverUrl);
@@ -421,19 +423,34 @@ export function ConnectionModal({
                 )}
               </div>
 
-              {onOpenServerUpdateModal && connectionStatus === 'connected' && (
-                <div className="pt-2 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenServerUpdateModal();
-                    }}
-                    className="h-8 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <ArrowUpCircle className="w-3.5 h-3.5 text-[#2563EB]" />
-                    <span>服务端更新</span>
-                  </button>
+              {(onOpenTerminalDevices || (onOpenServerUpdateModal && connectionStatus === 'connected')) && (
+                <div className="pt-2 flex items-center justify-end gap-2">
+                  {onOpenTerminalDevices && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenTerminalDevices();
+                      }}
+                      className="h-8 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Monitor className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>终端设备</span>
+                    </button>
+                  )}
+                  {onOpenServerUpdateModal && connectionStatus === 'connected' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenServerUpdateModal();
+                      }}
+                      className="h-8 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <ArrowUpCircle className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>服务端更新</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

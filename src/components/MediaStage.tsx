@@ -1,17 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import Hls from 'hls.js';
-import { CameraOff, Code2, Radio, Volume2 } from 'lucide-react';
+import { CameraOff, Code2, LogOut, Mic, Radio, Volume2 } from 'lucide-react';
 import {
   GlobalDefaults,
+  HtmlHostCommand,
   LyricSong,
+  PptHyperlinkAction,
   ProgramItem,
   ProgramLayer,
+  buildPptStepBatches,
   createAccompanimentLayerIfNeeded,
+  createId,
+  getActivePptSlideLayers,
   getEffectiveCueDuration,
   getLayerPlayEndTime,
   getLyricSongDurationSec,
+  getPptSlideByIndex,
+  getPptSlideCount,
   getProgramLayers,
+  isPptEmphasisEffect,
+  isPptExitEffect,
   resolveLayerLyricSong,
   resolvePrimaryTimedLayer,
 } from '../types/program';
@@ -19,6 +28,7 @@ import {
   fetchAndCacheCompatMedia,
   getMediaObjectUrl,
   getMediaRecord,
+  getMediaServerBaseUrl,
   getServerCompatMediaUrl,
   getServerHtmlBundleEntryUrl,
   getServerRawMediaUrl,
@@ -27,11 +37,29 @@ import {
 } from '../services/mediaStore';
 import { subscribeLyricSongs } from '../services/lyricStore';
 import {
+  buildLocalSingleHtmlSrcDoc,
   buildOfflineHtmlBundleSrcDoc,
+  getServerHtmlServiceEntryUrl,
   normalizeWebUrl,
 } from '../services/htmlBundleHelper';
+import {
+  triggerActiveHtmlBeforeExit,
+  useHtmlLayerBridgeHost,
+} from '../services/htmlBridgeHost';
 import { toneGenerator } from '../services/inputSourceStore';
+import {
+  StreamTransportState,
+  distributedMediaRouter,
+} from '../services/distributedMediaRouter';
+import { applyElementSinkId } from '../services/deviceRegistry';
 import { LyricLayerView } from './LyricLayerView';
+import {
+  ChartLayerView,
+  RichTextView,
+  ShapeLayerView,
+  TableLayerView,
+  formatGradientCss,
+} from './UniversalLayerElements';
 
 export interface LayerRect {
   x: number;
@@ -51,6 +79,7 @@ interface MediaStageProps {
   seekRequest?: { time: number; seq: number; layerId?: string } | null;
   masterVolume?: number;
   masterMuted?: boolean;
+  audioOutputDeviceId?: string;
   brightness?: number;
   fitModeOverride?: 'auto' | 'contain' | 'cover';
   blackout?: boolean;
@@ -70,17 +99,38 @@ interface MediaStageProps {
   onDropFilesOnStage?: (files: FileList, xPct: number, yPct: number) => void;
   onDropAssetIdOnStage?: (assetId: string, xPct: number, yPct: number) => void;
   onDropInputSourceOnStage?: (sourceId: string, xPct: number, yPct: number) => void;
+  // Universal inline editing & PPT playback props
+  pptSlideIndex?: number;
+  pptStepIndex?: number;
+  onUpdateLayerInlineText?: (layerId: string, nextText: string) => void;
+  onPptHyperlink?: (action: PptHyperlinkAction) => void;
+  onPptStageClickAdvance?: () => void;
+  onPptTelemetry?: (info: {
+    slideIndex: number;
+    totalSlides: number;
+    stepIndex: number;
+    totalSteps: number;
+  }) => void;
+  // HTML bridge & forced exit overlay props
+  onHtmlHostCommand?: (cmd: HtmlHostCommand) => void;
+  showForcedExitButton?: boolean;
 }
 
 interface LayerRendererProps {
+  item: ProgramItem | null;
   layer: ProgramLayer;
   editable: boolean;
+  inlineEditing?: boolean;
+  scaleFactor: number;
   isPlaying: boolean;
   isPrimaryTimeDriver: boolean;
   stageTimeSec: number;
   lyricSyncMode: 'live' | 'timeline';
   masterVolume: number;
   masterMuted: boolean;
+  brightness: number;
+  blackout: boolean;
+  audioOutputDeviceId?: string;
   fitModeOverride: 'auto' | 'contain' | 'cover';
   mediaRefreshKey: number;
   unlockSeq: number;
@@ -90,6 +140,10 @@ interface LayerRendererProps {
   onMediaError?: (reason: string) => void;
   onAutoplayBlocked?: (blocked: boolean) => void;
   onLayerMetadataDuration?: (layerId: string, naturalDuration: number) => void;
+  onCommitInlineText?: (nextText: string) => void;
+  onCancelInlineText?: () => void;
+  onPptHyperlink?: (action: PptHyperlinkAction) => void;
+  onHtmlHostCommand?: (cmd: HtmlHostCommand) => void;
 }
 
 type VideoRecoveryStage = 'default' | 'server_raw' | 'server_compat' | 'failed';
@@ -135,14 +189,20 @@ function SmpteBarsPattern() {
 }
 
 function LayerContent({
+  item,
   layer,
   editable,
+  inlineEditing = false,
+  scaleFactor = 1,
   isPlaying,
   isPrimaryTimeDriver,
   stageTimeSec,
   lyricSyncMode,
   masterVolume,
   masterMuted,
+  brightness,
+  blackout,
+  audioOutputDeviceId = '',
   fitModeOverride,
   mediaRefreshKey,
   unlockSeq,
@@ -152,11 +212,16 @@ function LayerContent({
   onMediaError,
   onAutoplayBlocked,
   onLayerMetadataDuration,
+  onCommitInlineText,
+  onCancelInlineText,
+  onPptHyperlink,
+  onHtmlHostCommand,
 }: LayerRendererProps) {
   const [url, setUrl] = useState<string | null>(null);
   const [stage, setStage] = useState<VideoRecoveryStage>('default');
   const [adapting, setAdapting] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [deviceTransport, setDeviceTransport] = useState<StreamTransportState>('connecting');
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'error'>('connecting');
   const [streamErrorMsg, setStreamErrorMsg] = useState<string | null>(null);
   const [htmlFrameSrc, setHtmlFrameSrc] = useState<string | null>(null);
@@ -166,7 +231,25 @@ function LayerContent({
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const deviceVideoRef = useRef<HTMLVideoElement>(null);
+  const deviceAudioRef = useRef<HTMLAudioElement>(null);
   const streamVideoRef = useRef<HTMLVideoElement>(null);
+  const htmlIframeRef = useRef<HTMLIFrameElement>(null);
+  const htmlChannelIdRef = useRef<string>(createId('xyt'));
+
+  useHtmlLayerBridgeHost({
+    enabled: layer.type === 'html',
+    channelId: htmlChannelIdRef.current,
+    iframeRef: htmlIframeRef,
+    layer,
+    item,
+    isPlaying,
+    masterVolume,
+    masterMuted,
+    brightness,
+    blackout,
+    fitModeOverride,
+    onHtmlHostCommand,
+  });
 
   // 1. Local file resolution (video / image / audio)
   useEffect(() => {
@@ -261,8 +344,23 @@ function LayerContent({
       const s = streamVideoRef.current;
       s.volume = effectiveVol;
       s.muted = isMuted;
+    } else if (layer.type === 'device' && layer.deviceConfig?.deviceKind === 'audioinput' && deviceAudioRef.current) {
+      const da = deviceAudioRef.current;
+      da.volume = effectiveVol;
+      da.muted = isMuted;
+      if (!isMuted && da.srcObject) {
+        da.play().catch(() => {});
+      }
     }
-  }, [isPlaying, layer.id, layer.type, layer.volume, layer.muted, masterVolume, masterMuted, url, unlockSeq]);
+  }, [isPlaying, layer.id, layer.type, layer.deviceConfig?.deviceKind, layer.volume, layer.muted, masterVolume, masterMuted, url, unlockSeq]);
+
+  // 2b. Apply selected speaker output device (setSinkId) for audio routing
+  useEffect(() => {
+    void applyElementSinkId(videoRef.current, audioOutputDeviceId);
+    void applyElementSinkId(audioRef.current, audioOutputDeviceId);
+    void applyElementSinkId(streamVideoRef.current, audioOutputDeviceId);
+    void applyElementSinkId(deviceAudioRef.current, audioOutputDeviceId);
+  }, [audioOutputDeviceId, url, layer.id, layer.type]);
 
   // 3. Seek synchronization for video / audio
   useEffect(() => {
@@ -287,54 +385,70 @@ function LayerContent({
     }
   }, [seekRequest?.seq]);
 
-  // 4. Device / Capture Card Stream
+  // 4. Unified local & remote device stream (videoinput / audioinput via distributedMediaRouter)
   useEffect(() => {
     if (layer.type !== 'device') return;
-    let cancelled = false;
-    let activeStream: MediaStream | null = null;
+    const deviceKind = layer.deviceConfig?.deviceKind || 'videoinput';
+    const deviceId = layer.deviceConfig?.deviceId || 'default';
+    const ownerClientId = layer.deviceConfig?.ownerClientId;
+
     setDeviceError(null);
+    setDeviceTransport('connecting');
 
-    const deviceId = layer.deviceConfig?.deviceId;
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setDeviceError('当前浏览器不支持采集设备接入');
-      return;
-    }
-
-    (async () => {
-      try {
-        const constraints: MediaStreamConstraints = {
-          video: deviceId
-            ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-            : { width: { ideal: 1920 }, height: { ideal: 1080 } },
-          audio: false,
-        };
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        activeStream = stream;
-        if (deviceVideoRef.current) {
-          deviceVideoRef.current.srcObject = stream;
-          deviceVideoRef.current.play().catch(() => {});
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setDeviceError(err instanceof Error ? err.message : '无法打开采集设备');
+    const unsub = distributedMediaRouter.subscribeStream(
+      {
+        ownerClientId,
+        deviceId,
+        kind: deviceKind,
+      },
+      (state) => {
+        setDeviceTransport(state.transport);
+        setDeviceError(state.error);
+        if (deviceKind === 'audioinput') {
+          const el = deviceAudioRef.current;
+          if (el) {
+            if (el.srcObject !== state.stream) {
+              el.srcObject = state.stream;
+            }
+            const effectiveVol = Math.max(0, Math.min(1, (layer.volume / 100) * (masterVolume / 100)));
+            const isMuted = layer.muted || masterMuted;
+            el.volume = effectiveVol;
+            el.muted = isMuted;
+            if (state.stream) {
+              el.play().catch(() => {});
+            }
+            void applyElementSinkId(el, audioOutputDeviceId);
+          }
+        } else {
+          const el = deviceVideoRef.current;
+          if (el) {
+            if (el.srcObject !== state.stream) {
+              el.srcObject = state.stream;
+            }
+            if (state.stream) {
+              el.play().catch(() => {});
+            }
+          }
         }
       }
-    })();
+    );
 
     return () => {
-      cancelled = true;
-      if (activeStream) {
-        activeStream.getTracks().forEach((t) => t.stop());
-      }
+      unsub();
       if (deviceVideoRef.current) {
         deviceVideoRef.current.srcObject = null;
       }
+      if (deviceAudioRef.current) {
+        deviceAudioRef.current.srcObject = null;
+      }
     };
-  }, [layer.id, layer.type, layer.deviceConfig?.deviceId]);
+  }, [
+    layer.id,
+    layer.type,
+    layer.deviceConfig?.deviceId,
+    layer.deviceConfig?.deviceKind,
+    layer.deviceConfig?.ownerClientId,
+  ]);
 
   // 5. Network Stream (HLS / WebRTC WHEP / Direct HTTP)
   useEffect(() => {
@@ -478,7 +592,7 @@ function LayerContent({
     isPlaying,
   ]);
 
-  // 7. HTML File / ZIP Bundle / Web URL resolution
+  // 7. HTML File / ZIP Bundle / Web URL / Server Service resolution
   useEffect(() => {
     if (layer.type !== 'html') return;
     let cancelled = false;
@@ -488,11 +602,26 @@ function LayerContent({
     setHtmlError(null);
 
     const cfg = layer.htmlConfig || { mode: 'url' as const };
+    const enableHooks = cfg.enableHooks !== false;
+    const channelId = htmlChannelIdRef.current;
+    const serverBase =
+      getMediaServerBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : '');
+    const hostingMode = cfg.hostingMode || 'local';
 
     if (cfg.mode === 'url') {
       const normalized = normalizeWebUrl(cfg.url || '');
       if (normalized) {
-        setHtmlFrameSrc(normalized);
+        if (enableHooks) {
+          try {
+            const parsed = new URL(normalized);
+            parsed.searchParams.set('xytChannel', channelId);
+            setHtmlFrameSrc(parsed.toString());
+          } catch {
+            setHtmlFrameSrc(normalized);
+          }
+        } else {
+          setHtmlFrameSrc(normalized);
+        }
       } else {
         setHtmlError('网页链接无效或未填写');
       }
@@ -500,18 +629,60 @@ function LayerContent({
     }
 
     if (cfg.mode === 'file') {
-      if (!layer.mediaId) {
+      if (!layer.mediaId && !(hostingMode === 'server' && cfg.serviceSlug)) {
         setHtmlError('缺少 HTML 文件');
         return;
       }
       (async () => {
-        const objUrl = await getMediaObjectUrl(layer.mediaId);
-        if (!cancelled) {
-          if (objUrl) {
-            setHtmlFrameSrc(objUrl);
-          } else {
-            setHtmlError(`HTML 素材未就绪：${layer.name}`);
+        if (hostingMode === 'server' && cfg.serviceSlug && serverBase) {
+          const svcEntry = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug, {
+            channelId: enableHooks ? channelId : undefined,
+          });
+          if (svcEntry) {
+            try {
+              const checkResp = await fetch(
+                getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug),
+                { method: 'HEAD' }
+              );
+              if (checkResp.ok && !cancelled) {
+                setHtmlFrameSrc(svcEntry);
+                return;
+              }
+            } catch {
+              // Fallback to local HTML blob when server is offline
+            }
           }
+        }
+
+        if (cancelled) return;
+        let blob: Blob | null = null;
+        if (layer.mediaId) {
+          const rec = await getMediaRecord(layer.mediaId);
+          if (rec?.blob) {
+            blob = rec.blob;
+          } else {
+            const remoteUrl = getServerRawMediaUrl(layer.mediaId);
+            if (remoteUrl) {
+              try {
+                const resp = await fetch(remoteUrl);
+                if (resp.ok) blob = await resp.blob();
+              } catch {
+                // Ignore fetch failure
+              }
+            }
+          }
+        }
+        if (cancelled) return;
+        if (blob) {
+          const doc = await buildLocalSingleHtmlSrcDoc(blob, {
+            channelId: enableHooks ? channelId : undefined,
+            serverBaseUrl: serverBase,
+            slug: cfg.serviceSlug,
+            enableHooks,
+          });
+          if (!cancelled) setHtmlSrcDoc(doc);
+        } else {
+          setHtmlError(`HTML 素材未就绪：${layer.name}`);
         }
       })();
       return () => {
@@ -522,35 +693,80 @@ function LayerContent({
     // cfg.mode === 'zip'
     const bundleId = cfg.bundleId || layer.mediaId;
     const entryPath = cfg.entryPath || 'index.html';
-    if (!bundleId) {
+    if (!bundleId && !(hostingMode === 'server' && cfg.serviceSlug)) {
       setHtmlError('缺少 HTML 压缩包标识');
       return;
     }
 
     (async () => {
-      const serverEntryUrl = getServerHtmlBundleEntryUrl(bundleId, entryPath);
-      if (serverEntryUrl) {
-        try {
-          const checkResp = await fetch(serverEntryUrl, { method: 'HEAD' });
-          if (checkResp.ok && !cancelled) {
-            setHtmlFrameSrc(serverEntryUrl);
-            return;
+      if (hostingMode === 'server' && cfg.serviceSlug && serverBase) {
+        const svcEntry = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug, {
+          channelId: enableHooks ? channelId : undefined,
+        });
+        if (svcEntry) {
+          try {
+            const checkResp = await fetch(
+              getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug),
+              { method: 'HEAD' }
+            );
+            if (checkResp.ok && !cancelled) {
+              setHtmlFrameSrc(svcEntry);
+              return;
+            }
+          } catch {
+            // Server unreachable, fallback cleanly
           }
-        } catch {
-          // Server unreachable or offline, fallback to IndexedDB ZIP extraction
+        }
+      }
+
+      if (hostingMode === 'server' && bundleId) {
+        const serverEntryUrl = getServerHtmlBundleEntryUrl(bundleId, entryPath);
+        if (serverEntryUrl) {
+          try {
+            const checkResp = await fetch(serverEntryUrl, { method: 'HEAD' });
+            if (checkResp.ok && !cancelled) {
+              const sep = serverEntryUrl.includes('?') ? '&' : '?';
+              const hookedUrl = enableHooks
+                ? `${serverEntryUrl}${sep}xytHooks=1&xytChannel=${encodeURIComponent(channelId)}`
+                : serverEntryUrl;
+              setHtmlFrameSrc(hookedUrl);
+              return;
+            }
+          } catch {
+            // Fallback to IndexedDB ZIP extraction
+          }
         }
       }
 
       if (cancelled) return;
       try {
-        const rec = await getMediaRecord(layer.mediaId || bundleId);
-        if (!rec?.blob) {
+        let zipBlob: Blob | null = null;
+        const rec = await getMediaRecord(layer.mediaId || bundleId || '');
+        if (rec?.blob) {
+          zipBlob = rec.blob;
+        } else if (bundleId) {
+          const remoteUrl = getServerRawMediaUrl(bundleId);
+          if (remoteUrl) {
+            try {
+              const resp = await fetch(remoteUrl);
+              if (resp.ok) zipBlob = await resp.blob();
+            } catch {
+              // Ignore remote fetch error
+            }
+          }
+        }
+        if (!zipBlob) {
           if (!cancelled) {
             setHtmlError('离线 ZIP 网页包尚未缓存');
           }
           return;
         }
-        const built = await buildOfflineHtmlBundleSrcDoc(rec.blob, entryPath);
+        const built = await buildOfflineHtmlBundleSrcDoc(zipBlob, entryPath, {
+          channelId: enableHooks ? channelId : undefined,
+          serverBaseUrl: serverBase,
+          slug: cfg.serviceSlug,
+          enableHooks,
+        });
         if (cancelled) {
           built.revokeUrls();
           return;
@@ -576,6 +792,9 @@ function LayerContent({
     layer.htmlConfig?.url,
     layer.htmlConfig?.bundleId,
     layer.htmlConfig?.entryPath,
+    layer.htmlConfig?.hostingMode,
+    layer.htmlConfig?.serviceSlug,
+    layer.htmlConfig?.enableHooks,
     mediaRefreshKey,
   ]);
 
@@ -680,7 +899,8 @@ function LayerContent({
     return (
       <div className="w-full h-full overflow-hidden relative bg-transparent">
         <iframe
-          key={`${layer.id}_${cfg.reloadSeq || 0}_${htmlFrameSrc || 'doc'}`}
+          ref={htmlIframeRef}
+          key={`${layer.id}_${cfg.reloadSeq || 0}_${htmlFrameSrc || (htmlSrcDoc ? 'doc' : '')}`}
           title={layer.name}
           src={htmlFrameSrc || undefined}
           srcDoc={!htmlFrameSrc && htmlSrcDoc !== null ? htmlSrcDoc : undefined}
@@ -699,6 +919,35 @@ function LayerContent({
     );
   }
 
+  if (layer.type === 'shape') {
+    return (
+      <ShapeLayerView
+        layer={layer}
+        scaleFactor={scaleFactor}
+        editable={editable}
+        inlineEditing={inlineEditing}
+        onCommitText={onCommitInlineText}
+        onCancelText={onCancelInlineText}
+        onHyperlink={onPptHyperlink}
+      />
+    );
+  }
+
+  if (layer.type === 'table' && layer.tableConfig) {
+    return (
+      <TableLayerView
+        config={layer.tableConfig}
+        scaleFactor={scaleFactor}
+        editable={editable}
+        onHyperlink={onPptHyperlink}
+      />
+    );
+  }
+
+  if (layer.type === 'chart' && layer.chartConfig) {
+    return <ChartLayerView config={layer.chartConfig} scaleFactor={scaleFactor} />;
+  }
+
   if (layer.type === 'text') {
     const cfg = layer.textConfig || {
       content: layer.name,
@@ -714,23 +963,84 @@ function LayerContent({
         : cfg.alignment === 'right'
           ? 'justify-end text-right'
           : 'justify-center text-center';
+    const vertCls =
+      cfg.verticalAlign === 'top'
+        ? 'items-start'
+        : cfg.verticalAlign === 'bottom'
+          ? 'items-end'
+          : 'items-center';
+    const padPx = (cfg.paddingPx ?? 12) * Math.max(0.25, scaleFactor);
+
+    if (inlineEditing) {
+      return (
+        <textarea
+          autoFocus
+          defaultValue={cfg.content || ''}
+          onBlur={(e) => onCommitInlineText?.(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Escape') {
+              onCancelInlineText?.();
+            } else if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              onCommitInlineText?.(e.currentTarget.value);
+            }
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="w-full h-full resize-none bg-black/50 outline-none border border-[#2563EB]"
+          style={{
+            color: cfg.color,
+            fontSize: `${Math.max(12, Math.min(96, cfg.size * Math.max(0.25, scaleFactor)))}px`,
+            textAlign: cfg.alignment || 'center',
+            fontWeight: cfg.bold ? 700 : 400,
+            padding: `${padPx}px`,
+          }}
+        />
+      );
+    }
 
     return (
       <div
-        className={`w-full h-full flex items-center px-4 overflow-hidden pointer-events-none ${
+        className={`w-full h-full flex overflow-hidden ${vertCls} ${
           cfg.scroll ? 'justify-start' : alignCls
-        }`}
-        style={{ backgroundColor: cfg.bgColor }}
+        } ${editable ? 'pointer-events-none' : ''}`}
+        style={{ backgroundColor: cfg.bgColor, padding: `0 ${padPx}px` }}
       >
-        <div
-          className={cfg.scroll ? 'animate-xyt-marquee font-semibold tracking-wide' : 'w-full font-semibold leading-snug'}
-          style={{
-            color: cfg.color,
-            fontSize: `${Math.max(12, Math.min(96, cfg.size))}px`,
-          }}
-        >
-          {cfg.content || '新艺通字幕条'}
-        </div>
+        {cfg.richText && cfg.richText.length > 0 ? (
+          <RichTextView
+            paragraphs={cfg.richText}
+            scaleFactor={scaleFactor}
+            defaultColor={cfg.color}
+            defaultFontSize={cfg.size}
+            defaultAlign={cfg.alignment}
+            defaultBold={cfg.bold}
+            defaultItalic={cfg.italic}
+            defaultUnderline={cfg.underline}
+            defaultFontFamily={cfg.fontFamily}
+            defaultLineHeight={cfg.lineHeight}
+            editable={editable}
+            onHyperlink={onPptHyperlink}
+          />
+        ) : (
+          <div
+            className={
+              cfg.scroll
+                ? 'animate-xyt-marquee font-semibold tracking-wide'
+                : 'w-full leading-snug whitespace-pre-wrap break-words'
+            }
+            style={{
+              color: cfg.color,
+              fontSize: `${Math.max(10, Math.min(120, cfg.size * Math.max(0.25, scaleFactor)))}px`,
+              fontWeight: cfg.bold === false ? 400 : 600,
+              fontStyle: cfg.italic ? 'italic' : 'normal',
+              textDecoration: cfg.underline ? 'underline' : 'none',
+              fontFamily: cfg.fontFamily || undefined,
+              lineHeight: cfg.lineHeight || 1.25,
+            }}
+          >
+            {cfg.content || '双击输入文字'}
+          </div>
+        )}
       </div>
     );
   }
@@ -832,6 +1142,31 @@ function LayerContent({
   }
 
   if (layer.type === 'device') {
+    const isAudioDevice = layer.deviceConfig?.deviceKind === 'audioinput';
+    if (isAudioDevice) {
+      return (
+        <div className="relative w-full h-full">
+          <audio ref={deviceAudioRef} autoPlay playsInline className="hidden" />
+          {editable && (
+            <div className="w-full h-full bg-[#131720]/80 border border-[#2D3542] rounded flex items-center gap-1.5 px-2.5">
+              <Mic className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+              <span className="text-[11px] font-medium text-[#E2E8F0] truncate">
+                {layer.name}
+              </span>
+              {deviceTransport === 'server_relay' && (
+                <span className="ml-auto text-[10px] text-[#F59E0B] shrink-0">中继</span>
+              )}
+              {deviceError && (
+                <span className="ml-auto text-[10px] text-[#EF4444] truncate max-w-[45%]">
+                  {deviceError}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div className="relative w-full h-full bg-[#0A0C10]">
         <video
@@ -841,6 +1176,18 @@ function LayerContent({
           muted
           className={`w-full h-full ${objectFitClass} pointer-events-none`}
         />
+        {!deviceError && deviceTransport === 'server_relay' && (
+          <div className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-[#F59E0B] pointer-events-none">
+            中继
+          </div>
+        )}
+        {!deviceError && deviceTransport === 'connecting' && (
+          <div className="absolute inset-0 bg-[#0B0E14]/85 flex flex-col items-center justify-center gap-1.5 p-3 text-center">
+            <Radio className="w-5 h-5 text-[#2563EB]" />
+            <span className="text-xs font-medium text-[#E2E8F0]">{layer.name}</span>
+            <span className="text-xs text-[#94A3B8]">连接中...</span>
+          </div>
+        )}
         {deviceError && (
           <div className="absolute inset-0 bg-[#0B0E14] flex flex-col items-center justify-center gap-1.5 p-3 text-center">
             <CameraOff className="w-5 h-5 text-[#94A3B8]" />
@@ -1011,6 +1358,7 @@ export function MediaStage({
   seekRequest,
   masterVolume = 100,
   masterMuted = false,
+  audioOutputDeviceId = '',
   brightness = 100,
   fitModeOverride = 'auto',
   blackout = false,
@@ -1029,10 +1377,21 @@ export function MediaStage({
   onDropFilesOnStage,
   onDropAssetIdOnStage,
   onDropInputSourceOnStage,
+  pptSlideIndex = 0,
+  pptStepIndex,
+  onUpdateLayerInlineText,
+  onPptHyperlink,
+  onPptStageClickAdvance,
+  onPptTelemetry,
+  onHtmlHostCommand,
+  showForcedExitButton = true,
 }: MediaStageProps) {
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
+  const [pptBgUrl, setPptBgUrl] = useState<string | null>(null);
   const [primaryFailed, setPrimaryFailed] = useState(false);
   const [stageTimeSec, setStageTimeSec] = useState(0);
+  const [stageWidthPx, setStageWidthPx] = useState(1280);
+  const [inlineEditLayerId, setInlineEditLayerId] = useState<string | null>(null);
   const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [unlockSeq, setUnlockSeq] = useState(0);
@@ -1058,7 +1417,23 @@ export function MediaStage({
     y: null,
   });
 
-  // Reset stage clock when active cue changes
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (w && w > 0) setStageWidthPx(w);
+    });
+    ro.observe(el);
+    setStageWidthPx(el.getBoundingClientRect().width || 1280);
+    return () => ro.disconnect();
+  }, []);
+
+  // Reset inline edit & stage clock when active cue or slide changes
+  useEffect(() => {
+    setInlineEditLayerId(null);
+  }, [item?.id, pptSlideIndex]);
+
   useEffect(() => {
     const startSec = item?.startTime && item.startTime > 0 ? item.startTime : 0;
     stageTimeRef.current = startSec;
@@ -1075,7 +1450,47 @@ export function MediaStage({
     setStageTimeSec(t);
   }, [seekRequest?.seq]);
 
-  const rawLayersSnapshot = item ? getProgramLayers(item) : [];
+  const isPptCue = item?.type === 'ppt';
+  const pptTotalSlides = isPptCue ? getPptSlideCount(item) : 0;
+  const safePptSlideIndex = isPptCue
+    ? Math.max(0, Math.min(Math.max(0, pptTotalSlides - 1), pptSlideIndex))
+    : 0;
+  const activePptSlide = isPptCue ? getPptSlideByIndex(item, safePptSlideIndex) : null;
+  const pptBgMediaId = activePptSlide?.bgMediaId || item?.pptMeta?.bgMediaId;
+
+  useEffect(() => {
+    let cancelled = false;
+    setPptBgUrl(null);
+    if (!pptBgMediaId) return;
+    (async () => {
+      const u = await getMediaObjectUrl(pptBgMediaId);
+      if (!cancelled && u) setPptBgUrl(u);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pptBgMediaId, mediaRefreshKey]);
+
+  const rawLayersSnapshot = item
+    ? isPptCue
+      ? getActivePptSlideLayers(item, safePptSlideIndex)
+      : getProgramLayers(item)
+    : [];
+
+  const pptStepBatches = isPptCue ? buildPptStepBatches(rawLayersSnapshot) : [];
+  const pptTotalSteps = pptStepBatches.length;
+  const activePptStep = pptStepIndex ?? 0;
+
+  useEffect(() => {
+    if (!isPptCue || !onPptTelemetry) return;
+    onPptTelemetry({
+      slideIndex: safePptSlideIndex,
+      totalSlides: pptTotalSlides,
+      stepIndex: activePptStep,
+      totalSteps: pptTotalSteps,
+    });
+  }, [isPptCue, safePptSlideIndex, pptTotalSlides, activePptStep, pptTotalSteps]);
+
   // Build implicit accompaniment layer when cue has a bound lyric song with audio but no explicit audio layer yet
   const implicitAccompanimentLayer = (() => {
     if (!item) return null;
@@ -1318,29 +1733,110 @@ export function MediaStage({
     );
   }
 
-  const transitionType = item.inheritGlobalTransition
-    ? defaults.transitionType
-    : item.transitionType;
+  const pptTrans = isPptCue
+    ? activePptSlide?.transition || item.pptMeta?.pptTransition
+    : undefined;
+  const transitionType = isPptCue && pptTrans
+    ? pptTrans.type
+    : item.inheritGlobalTransition
+      ? defaults.transitionType
+      : item.transitionType;
   const transitionDur =
     transitionType === 'none'
       ? 0
-      : item.inheritGlobalTransition
-        ? defaults.transitionDuration
-        : item.transitionDuration;
+      : isPptCue && pptTrans
+        ? Math.max(0.15, pptTrans.durationMs / 1000)
+        : item.inheritGlobalTransition
+          ? defaults.transitionDuration
+          : item.transitionDuration;
 
   const layers = layersSnapshot;
   const useFallback = forceFallback || primaryFailed;
-  const stageBg = useFallback ? item.fallbackBgColor || '#000000' : item.bgColor || defaults.bgColor;
+  const pptBgGradient = isPptCue
+    ? formatGradientCss(activePptSlide?.bgGradient || item.pptMeta?.bgGradient)
+    : undefined;
+  const stageBg = useFallback
+    ? item.fallbackBgColor || '#000000'
+    : isPptCue
+      ? activePptSlide?.bgColor || item.bgColor || '#0F172A'
+      : item.bgColor || defaults.bgColor;
 
   const primaryVideoLayer = primaryDriverSnapshot;
+  const scaleFactor = Math.max(0.18, stageWidthPx / 1280);
+  const runPptAnimations = isPptCue && (!editable || pptStepIndex !== undefined);
+
+  // Build per-layer animation state map from PPT step batches
+  const pptLayerAnimState = new Map<
+    string,
+    {
+      hidden: boolean;
+      effect: string;
+      durationSec: number;
+      delaySec: number;
+      triggeredAtStep: number;
+    }
+  >();
+  if (runPptAnimations && pptStepBatches.length > 0) {
+    for (const lyr of layers) {
+      const anims = (lyr.pptBehavior?.animations || []).filter((a) => a.effect !== 'none');
+      if (anims.length === 0) continue;
+      const firstIsEntrance =
+        !isPptExitEffect(anims[0].effect) && !isPptEmphasisEffect(anims[0].effect);
+      let state = {
+        hidden: firstIsEntrance,
+        effect: anims[0].effect,
+        durationSec: Math.max(0.1, anims[0].durationMs / 1000),
+        delaySec: Math.max(0, anims[0].delayMs / 1000),
+        triggeredAtStep: -1,
+      };
+      for (let bIdx = 0; bIdx < pptStepBatches.length; bIdx++) {
+        const batchNum = bIdx + 1;
+        if (batchNum > activePptStep) break;
+        const hits = pptStepBatches[bIdx].filter((e) => e.layerId === lyr.id);
+        for (const h of hits) {
+          if (isPptExitEffect(h.anim.effect)) {
+            state = {
+              hidden: true,
+              effect: h.anim.effect,
+              durationSec: Math.max(0.15, h.anim.durationMs / 1000),
+              delaySec: Math.max(0, h.anim.delayMs / 1000),
+              triggeredAtStep: batchNum,
+            };
+          } else {
+            state = {
+              hidden: false,
+              effect: h.anim.effect,
+              durationSec: Math.max(0.1, h.anim.durationMs / 1000),
+              delaySec: Math.max(0, h.anim.delayMs / 1000),
+              triggeredAtStep: batchNum,
+            };
+          }
+        }
+      }
+      pptLayerAnimState.set(lyr.id, state);
+    }
+  }
 
   const getMotionVariants = () => {
     switch (transitionType) {
       case 'slide':
+      case 'push':
         return {
           initial: { opacity: 0, x: 48 },
           animate: { opacity: 1, x: 0 },
           exit: { opacity: 0, x: -48 },
+        };
+      case 'wipe':
+        return {
+          initial: { clipPath: 'inset(0 100% 0 0)', opacity: 1 },
+          animate: { clipPath: 'inset(0 0% 0 0)', opacity: 1 },
+          exit: { opacity: 0 },
+        };
+      case 'zoom':
+        return {
+          initial: { opacity: 0, scale: 0.9 },
+          animate: { opacity: 1, scale: 1 },
+          exit: { opacity: 0, scale: 1.04 },
         };
       case 'dissolve':
         return {
@@ -1365,7 +1861,7 @@ export function MediaStage({
   };
 
   const variants = getMotionVariants();
-  const stageKey = `${item.id}_${transitionTrigger}_${useFallback ? 'fb' : 'pri'}`;
+  const stageKey = `${item.id}_${isPptCue ? safePptSlideIndex : 0}_${transitionTrigger}_${useFallback ? 'fb' : 'pri'}`;
 
   const renderHandles = (layer: ProgramLayer, rect: LayerRect) => {
     if (!editable || layer.id !== selectedLayerId || layer.locked || useFallback) return null;
@@ -1406,7 +1902,13 @@ export function MediaStage({
       className="relative w-full h-full overflow-hidden select-none"
       style={{
         backgroundColor: blackout ? '#000000' : stageBg,
+        backgroundImage: !blackout && !useFallback && pptBgGradient ? pptBgGradient : undefined,
         filter: !blackout && brightness !== 100 ? `brightness(${brightness}%)` : undefined,
+      }}
+      onClick={() => {
+        if (!editable && isPptCue && onPptStageClickAdvance) {
+          onPptStageClickAdvance();
+        }
       }}
       onDragOver={(e) => {
         if (editable) {
@@ -1449,6 +1951,13 @@ export function MediaStage({
           transition={{ duration: transitionDur, ease: [0.16, 1, 0.3, 1] }}
           className="relative w-full h-full"
         >
+          {!useFallback && pptBgUrl ? (
+            <img
+              src={pptBgUrl}
+              alt=""
+              className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+            />
+          ) : null}
           {useFallback ? (
             fallbackUrl ? (
               <img
@@ -1472,10 +1981,10 @@ export function MediaStage({
           ) : layers.length === 0 ? (
             <div
               className="w-full h-full flex flex-col items-center justify-center p-6 text-center"
-              style={{ backgroundColor: stageBg }}
+              style={{ backgroundColor: 'transparent' }}
             >
               <span className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                空白画布 · 可从素材库挑选或拖入素材
+                空白画布 · 可点击上方按钮添加元素或拖入素材
               </span>
             </div>
           ) : (
@@ -1491,7 +2000,8 @@ export function MediaStage({
                     height: layer.height,
                   };
               const isSelected = editable && layer.id === selectedLayerId;
-              const zIndex = layers.length - idx;
+              const isInlineEditing = editable && inlineEditLayerId === layer.id;
+              const zIndex = isPptCue ? idx + 1 : layers.length - idx;
 
               const crop = layer.crop;
               const clipStyle =
@@ -1501,7 +2011,71 @@ export function MediaStage({
                     }
                   : undefined;
 
-              return (
+              // Universal transforms & border/shadow
+              const transforms: string[] = [];
+              if (layer.rotation) transforms.push(`rotate(${layer.rotation}deg)`);
+              if (layer.flipH) transforms.push('scaleX(-1)');
+              if (layer.flipV) transforms.push('scaleY(-1)');
+              const transformCss = transforms.length > 0 ? transforms.join(' ') : undefined;
+              const borderStyleCss: React.CSSProperties = {};
+              if (layer.borderWidth && layer.borderWidth > 0 && layer.borderColor) {
+                borderStyleCss.border = `${layer.borderWidth}px ${layer.borderStyle || 'solid'} ${layer.borderColor}`;
+              }
+              if (layer.borderRadius && layer.borderRadius > 0) {
+                borderStyleCss.borderRadius = `${layer.borderRadius}px`;
+              }
+              if (layer.shadow) {
+                borderStyleCss.boxShadow = layer.shadow;
+              }
+
+              const layerAnim = pptLayerAnimState.get(layer.id);
+              const isAnimHidden = Boolean(layerAnim?.hidden);
+              const hasLayerLink =
+                !editable &&
+                Boolean(layer.pptBehavior?.hlinkAction && layer.pptBehavior.hlinkAction.kind !== 'none');
+
+              let animInitial: Record<string, number | string> = {};
+              let animTarget: Record<string, number | string> = {};
+              if (layerAnim) {
+                if (layerAnim.hidden) {
+                  animTarget = { opacity: 0 };
+                  animInitial = { opacity: 0 };
+                } else if (layerAnim.triggeredAtStep > 0) {
+                  if (layerAnim.effect === 'appear') {
+                    animInitial = { opacity: 0 };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)) };
+                  } else if (layerAnim.effect === 'fly_left') {
+                    animInitial = { opacity: 0, x: -60 };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)), x: 0 };
+                  } else if (layerAnim.effect === 'fly_right') {
+                    animInitial = { opacity: 0, x: 60 };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)), x: 0 };
+                  } else if (layerAnim.effect === 'fly_up') {
+                    animInitial = { opacity: 0, y: 50 };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)), y: 0 };
+                  } else if (layerAnim.effect === 'fly_down') {
+                    animInitial = { opacity: 0, y: -50 };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)), y: 0 };
+                  } else if (layerAnim.effect === 'zoom') {
+                    animInitial = { opacity: 0, scale: 0.55 };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)), scale: 1 };
+                  } else if (layerAnim.effect === 'wipe') {
+                    animInitial = { opacity: 1, clipPath: 'inset(0 100% 0 0)' };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)), clipPath: 'inset(0 0% 0 0)' };
+                  } else if (layerAnim.effect === 'pulse') {
+                    animInitial = { scale: 1 };
+                    animTarget = { scale: 1.06 };
+                  } else if (layerAnim.effect === 'bounce') {
+                    animInitial = { y: -18 };
+                    animTarget = { y: 0 };
+                  } else {
+                    animInitial = { opacity: 0 };
+                    animTarget = { opacity: Math.max(0, Math.min(1, layer.opacity / 100)) };
+                  }
+                }
+              }
+
+              const WrapperEl = (
                 <div
                   key={layer.id}
                   style={{
@@ -1509,11 +2083,13 @@ export function MediaStage({
                     top: `${rect.y}%`,
                     width: `${rect.width}%`,
                     height: `${rect.height}%`,
-                    opacity: Math.max(0, Math.min(1, layer.opacity / 100)),
+                    opacity: layerAnim ? undefined : Math.max(0, Math.min(1, layer.opacity / 100)),
+                    transform: transformCss,
                     zIndex,
+                    pointerEvents: isAnimHidden ? 'none' : undefined,
                   }}
                   onMouseDown={(e) => {
-                    if (!editable || e.button !== 0) return;
+                    if (!editable || e.button !== 0 || isInlineEditing) return;
                     e.stopPropagation();
                     onSelectLayer?.(layer.id);
                     if (layer.locked) return;
@@ -1527,6 +2103,20 @@ export function MediaStage({
                       aspectRatio: rect.height > 0 ? rect.width / rect.height : 1,
                     });
                   }}
+                  onDoubleClick={(e) => {
+                    if (!editable || layer.locked) return;
+                    if (layer.type === 'text' || layer.type === 'shape') {
+                      e.stopPropagation();
+                      onSelectLayer?.(layer.id);
+                      setInlineEditLayerId(layer.id);
+                    }
+                  }}
+                  onClick={(e) => {
+                    if (hasLayerLink && layer.pptBehavior?.hlinkAction) {
+                      e.stopPropagation();
+                      onPptHyperlink?.(layer.pptBehavior.hlinkAction);
+                    }
+                  }}
                   onContextMenu={(e) => {
                     if (!editable || !onLayerContextMenu) return;
                     e.preventDefault();
@@ -1539,7 +2129,9 @@ export function MediaStage({
                       ? layer.locked
                         ? 'cursor-not-allowed'
                         : 'cursor-move'
-                      : ''
+                      : hasLayerLink
+                        ? 'cursor-pointer'
+                        : ''
                   } ${
                     isSelected
                       ? layer.locked
@@ -1550,20 +2142,52 @@ export function MediaStage({
                         : ''
                   }`}
                 >
-                  <div className="w-full h-full overflow-hidden" style={clipStyle}>
+                  <motion.div
+                    key={`${layer.id}_st_${layerAnim?.triggeredAtStep ?? 0}_${isAnimHidden ? 'h' : 'v'}`}
+                    initial={layerAnim ? animInitial : false}
+                    animate={
+                      layerAnim
+                        ? animTarget
+                        : { opacity: Math.max(0, Math.min(1, layer.opacity / 100)) }
+                    }
+                    transition={
+                      layerAnim
+                        ? {
+                            duration: layerAnim.effect === 'appear' ? 0.01 : layerAnim.durationSec,
+                            delay: layerAnim.delaySec,
+                            ease: [0.16, 1, 0.3, 1],
+                          }
+                        : { duration: 0 }
+                    }
+                    className="w-full h-full overflow-hidden"
+                    style={{ ...clipStyle, ...borderStyleCss }}
+                  >
                     <LayerContent
+                      item={item}
                       layer={layer}
                       editable={editable && layer.id !== implicitAccompanimentLayer?.id}
+                      inlineEditing={isInlineEditing}
+                      scaleFactor={scaleFactor}
                       isPlaying={isPlaying}
                       isPrimaryTimeDriver={primaryVideoLayer?.id === layer.id}
                       stageTimeSec={stageTimeSec}
                       lyricSyncMode={lyricSyncMode}
                       masterVolume={masterVolume}
                       masterMuted={masterMuted || previewMuted || blackout}
+                      brightness={brightness}
+                      blackout={blackout}
+                      audioOutputDeviceId={audioOutputDeviceId}
                       fitModeOverride={fitModeOverride}
                       mediaRefreshKey={mediaRefreshKey}
                       unlockSeq={unlockSeq}
                       seekRequest={seekRequest}
+                      onCommitInlineText={(txt) => {
+                        setInlineEditLayerId(null);
+                        onUpdateLayerInlineText?.(layer.id, txt);
+                      }}
+                      onCancelInlineText={() => setInlineEditLayerId(null)}
+                      onPptHyperlink={onPptHyperlink}
+                      onHtmlHostCommand={onHtmlHostCommand}
                       onTimeUpdate={(t, dur) => {
                         lastMediaUpdateMsRef.current = performance.now();
                         stageTimeRef.current = t;
@@ -1582,10 +2206,11 @@ export function MediaStage({
                         onErrorFallback?.(msg);
                       }}
                     />
-                  </div>
+                  </motion.div>
                   {renderHandles(layer, rect)}
                 </div>
               );
+              return WrapperEl;
             })
           )}
         </motion.div>
@@ -1607,6 +2232,32 @@ export function MediaStage({
           </button>
         </div>
       )}
+
+      {(() => {
+        const forcedExitLayer =
+          !editable && showForcedExitButton && !useFallback && !blackout
+            ? layers.find((l) => l.visible && l.type === 'html' && l.htmlConfig?.forceExitButton)
+            : undefined;
+        if (!forcedExitLayer) return null;
+        const exitAction = forcedExitLayer.htmlConfig?.exitAction || 'standby';
+        return (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (forcedExitLayer.htmlConfig?.enableHooks !== false) {
+                triggerActiveHtmlBeforeExit(exitAction);
+              } else {
+                onHtmlHostCommand?.({ type: 'exit', action: exitAction });
+              }
+            }}
+            className="absolute top-3 right-3 z-30 h-8 px-3 rounded-md bg-[#0F1318]/90 hover:bg-[#1E293B] border border-[#334155] text-[#F8FAFC] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-lg transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5 shrink-0" />
+            <span>{exitAction === 'next' ? '下一节目' : '退出'}</span>
+          </button>
+        );
+      })()}
 
       {blackout && (
         <div className="absolute inset-0 bg-[#000000] z-40 pointer-events-none" />

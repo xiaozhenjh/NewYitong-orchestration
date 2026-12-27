@@ -20,7 +20,6 @@ import {
   InputSource,
   LyricLine,
   LyricSong,
-  LyricStylePreset,
   MediaAsset,
   PeerInfo,
   createId,
@@ -64,7 +63,7 @@ import {
 } from '../services/mediaStore';
 import { formatSpeed } from '../services/modelManagerService';
 import { syncClient, uploadMediaToServer } from '../services/syncClient';
-import { MultiScrollLyricView } from './LyricLayerView';
+import { MultiScrollLyricView, STAGE_LYRIC_COLORS } from './LyricLayerView';
 import { LyricVideoExportPage } from './LyricVideoExportPage';
 
 interface LyricTimelinePageProps {
@@ -82,13 +81,6 @@ interface LyricTimelinePageProps {
 }
 
 type MobileTab = 'library' | 'editor' | 'lyrics' | 'follow';
-
-const STYLE_PRESET_OPTIONS: Array<{ id: LyricStylePreset; label: string }> = [
-  { id: 'dual_line', label: '双行提词' },
-  { id: 'karaoke_center', label: '居中高亮' },
-  { id: 'bottom_bar', label: '底部字幕' },
-  { id: 'multi_scroll', label: '多行滚屏' },
-];
 
 const SECTION_TAGS = ['', '主歌', '副歌', '桥段', '间奏', '尾声'];
 
@@ -179,9 +171,15 @@ export function LyricTimelinePage({
     engine: 'builtin',
   });
 
-  // Audio Devices & Active Model Status
+  // Unified cross-terminal Audio Devices & Active Model Status
   const [mics, setMics] = useState<DiscoveredMediaDevice[]>([]);
-  const [selectedMicId, setSelectedMicId] = useState('');
+  const [selectedMicKey, setSelectedMicKey] = useState<string>(() => {
+    const saved = sharedLyricFollowEngine.getFollowMicTarget();
+    return saved?.ownerClientId && saved.deviceId
+      ? `${saved.ownerClientId}::${saved.deviceId}`
+      : '';
+  });
+  const [micTransport, setMicTransport] = useState<string>('idle');
   const [offlineStatus, setOfflineStatus] = useState<{ progress: number; message?: string } | null>(
     null
   );
@@ -634,7 +632,7 @@ export function LyricTimelinePage({
       id: createId('sng'),
       title: `新曲目 ${songs.length + 1}`,
       durationSec: 30,
-      stylePreset: 'dual_line',
+      stylePreset: 'multi_scroll',
       fontSize: 42,
       colors: createDefaultLyricColors(),
       playbackLagMs: 120,
@@ -1245,17 +1243,113 @@ export function LyricTimelinePage({
     sharedLyricFollowEngine.setPlaying(next);
   };
 
+  useEffect(() => {
+    return sharedLyricFollowEngine.subscribeFollowMicState((info) => {
+      setMicTransport(info.transport);
+      if (info.target?.ownerClientId && info.target.deviceId) {
+        setSelectedMicKey(`${info.target.ownerClientId}::${info.target.deviceId}`);
+      }
+    });
+  }, []);
+
+  const unifiedAudioInputs = (() => {
+    const selfId = syncClient.getClientId();
+    const list: Array<{
+      key: string;
+      ownerClientId: string;
+      ownerLabel: string;
+      deviceId: string;
+      label: string;
+      isLocal: boolean;
+    }> = [];
+    const seen = new Set<string>();
+
+    // Local devices first
+    for (const m of mics) {
+      const key = `${selfId}::${m.deviceId}`;
+      seen.add(key);
+      list.push({
+        key,
+        ownerClientId: selfId,
+        ownerLabel: '本机',
+        deviceId: m.deviceId,
+        label: m.label,
+        isLocal: true,
+      });
+    }
+
+    // All online peers' audio inputs (including self snapshot if mics wasn't scanned yet)
+    for (const p of peers) {
+      const isLocal = p.clientId === selfId;
+      const snapDevs = p.deviceSnapshot?.devices || [];
+      for (const d of snapDevs) {
+        if (d.kind !== 'audioinput') continue;
+        const key = `${p.clientId}::${d.deviceId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          key,
+          ownerClientId: p.clientId,
+          ownerLabel: isLocal ? '本机' : p.label,
+          deviceId: d.deviceId,
+          label: d.label,
+          isLocal,
+        });
+      }
+    }
+    list.sort((a, b) => Number(b.isLocal) - Number(a.isLocal));
+    return list;
+  })();
+
+  const handleSelectUnifiedMic = (key: string) => {
+    setSelectedMicKey(key);
+    if (!key) {
+      sharedLyricFollowEngine.setFollowMicTarget(null);
+      return;
+    }
+    const found = unifiedAudioInputs.find((x) => x.key === key);
+    if (found) {
+      sharedLyricFollowEngine.setFollowMicTarget({
+        ownerClientId: found.ownerClientId,
+        ownerLabel: found.ownerLabel,
+        deviceId: found.deviceId,
+        deviceLabel: found.label,
+      });
+    } else {
+      const idx = key.indexOf('::');
+      if (idx > 0) {
+        sharedLyricFollowEngine.setFollowMicTarget({
+          ownerClientId: key.slice(0, idx),
+          deviceId: key.slice(idx + 2),
+        });
+      }
+    }
+  };
+
   const handleToggleFollow = async () => {
     const next = !followEnabled;
     setFollowEnabled(next);
-    await sharedLyricFollowEngine.setFollowEnabled(next, selectedMicId);
+    const chosen = unifiedAudioInputs.find((x) => x.key === selectedMicKey);
+    await sharedLyricFollowEngine.setFollowEnabled(
+      next,
+      chosen
+        ? {
+            ownerClientId: chosen.ownerClientId,
+            ownerLabel: chosen.ownerLabel,
+            deviceId: chosen.deviceId,
+            deviceLabel: chosen.label,
+          }
+        : selectedMicKey || ''
+    );
   };
 
   const handleScanMics = async () => {
     const devs = await enumerateVideoAndAudioDevices();
     setMics(devs.audioInputs);
-    if (!selectedMicId && devs.audioInputs[0]) {
-      setSelectedMicId(devs.audioInputs[0].deviceId);
+    await syncClient.publishLocalDevices();
+    const selfId = syncClient.getClientId();
+    if (!selectedMicKey && devs.audioInputs[0]) {
+      setSelectedMicKey(`${selfId}::${devs.audioInputs[0].deviceId}`);
     }
   };
 
@@ -2150,14 +2244,9 @@ export function LyricTimelinePage({
                   activeCharIndex={activePos.charIndex}
                   activeCharProgress={activePos.charProgress}
                   currentTimeSec={displayTimeSec}
-                  colors={{
-                    upcoming: '#595959',
-                    active: '#FFFFFF',
-                    sung: '#FFFFFF',
-                    bg: '#000000',
-                  }}
+                  colors={STAGE_LYRIC_COLORS}
                   fontSizePx={18}
-                  backgroundColor="#000000"
+                  backgroundColor={STAGE_LYRIC_COLORS.bg}
                   padding="10px 16px"
                   rowGapPx={10}
                   onLineClick={(idx, line) => {
@@ -2665,57 +2754,6 @@ export function LyricTimelinePage({
               <h3 className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
                 大屏样式
               </h3>
-              <div className="grid grid-cols-2 gap-1.5">
-                {STYLE_PRESET_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() =>
-                      updateDraft((prev) => ({ ...prev, stylePreset: opt.id }), true)
-                    }
-                    className={`h-8 px-2 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
-                      draftSong.stylePreset === opt.id
-                        ? 'bg-[#2563EB] text-white'
-                        : 'bg-[#F1F5F9] dark:bg-[#222832] text-[#475569] dark:text-[#94A3B8]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                {(
-                  [
-                    { key: 'upcoming', label: '未唱' },
-                    { key: 'active', label: '演唱中' },
-                    { key: 'sung', label: '已唱' },
-                    { key: 'bg', label: '背景' },
-                  ] as const
-                ).map((c) => (
-                  <label
-                    key={c.key}
-                    className="flex items-center justify-between px-2 py-1.5 rounded border border-[#E2E8F0] dark:border-[#2D3542]"
-                  >
-                    <span>{c.label}</span>
-                    <input
-                      type="color"
-                      value={draftSong.colors[c.key]}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        updateDraft(
-                          (prev) => ({
-                            ...prev,
-                            colors: { ...prev.colors, [c.key]: val },
-                          }),
-                          true
-                        );
-                      }}
-                      className="w-6 h-6 rounded border-0 bg-transparent cursor-pointer"
-                    />
-                  </label>
-                ))}
-              </div>
 
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-xs">
@@ -2769,17 +2807,36 @@ export function LyricTimelinePage({
 
             <div className="flex items-center gap-1.5">
               <select
-                value={selectedMicId}
-                onChange={(e) => setSelectedMicId(e.target.value)}
+                value={selectedMicKey}
+                onChange={(e) => handleSelectUnifiedMic(e.target.value)}
                 className="flex-1 h-8 px-2 rounded bg-[#F8FAFC] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542] text-xs min-w-0"
               >
-                <option value="">默认麦克风</option>
-                {mics.map((m) => (
-                  <option key={m.deviceId} value={m.deviceId}>
-                    {m.label}
+                <option value="">本机默认麦克风</option>
+                {selectedMicKey &&
+                  !unifiedAudioInputs.some((m) => m.key === selectedMicKey) && (
+                    <option value={selectedMicKey}>
+                      {sharedLyricFollowEngine.getFollowMicTarget()?.deviceLabel || '已选远程麦克风'}
+                    </option>
+                  )}
+                {unifiedAudioInputs.map((m) => (
+                  <option key={m.key} value={m.key}>
+                    {`${m.ownerLabel} · ${m.label}`}
                   </option>
                 ))}
               </select>
+              {followEnabled && micTransport !== 'idle' && (
+                <span className="text-[11px] font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
+                  {micTransport === 'webrtc'
+                    ? '直连'
+                    : micTransport === 'server_relay'
+                      ? '中继'
+                      : micTransport === 'local'
+                        ? '本机'
+                        : micTransport === 'error'
+                          ? '异常'
+                          : '连接中'}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => void handleScanMics()}

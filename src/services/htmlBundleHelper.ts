@@ -1,4 +1,10 @@
 import JSZip from 'jszip';
+import {
+  HtmlBridgeInjectOptions,
+  injectBridgeSdkIntoHtml,
+  sanitizeHtmlSlug,
+} from './htmlBridgeScript';
+import type { HtmlServiceRecord } from '../types/program';
 
 const HTML_EXT_REGEX = /\.html?$/i;
 
@@ -165,7 +171,8 @@ function isLocalRelativeAssetRef(ref: string): boolean {
 
 export async function buildOfflineHtmlBundleSrcDoc(
   zipBlob: Blob,
-  preferredEntryPath?: string
+  preferredEntryPath?: string,
+  bridgeOptions?: HtmlBridgeInjectOptions
 ): Promise<{ srcDoc: string; revokeUrls: () => void }> {
   const zip = await JSZip.loadAsync(zipBlob);
   const fileMap = new Map<string, JSZip.JSZipObject>();
@@ -194,7 +201,6 @@ export async function buildOfflineHtmlBundleSrcDoc(
     ? entryPath.slice(0, entryPath.lastIndexOf('/'))
     : '';
 
-  // Pre-build Blob URLs for CSS (with nested url(...) rewriting) & binary/JS assets
   const entriesList = Array.from(fileMap.entries());
 
   // First pass: non-CSS, non-HTML assets
@@ -246,6 +252,10 @@ export async function buildOfflineHtmlBundleSrcDoc(
     return assetUrl ? `url(${quote}${assetUrl}${quote})` : full;
   });
 
+  if (bridgeOptions?.enableHooks !== false) {
+    htmlText = injectBridgeSdkIntoHtml(htmlText, bridgeOptions);
+  }
+
   return {
     srcDoc: htmlText,
     revokeUrls: () => {
@@ -255,3 +265,135 @@ export async function buildOfflineHtmlBundleSrcDoc(
     },
   };
 }
+
+export async function buildLocalSingleHtmlSrcDoc(
+  htmlBlob: Blob,
+  bridgeOptions?: HtmlBridgeInjectOptions
+): Promise<string> {
+  const htmlText = await htmlBlob.text();
+  if (bridgeOptions?.enableHooks === false) {
+    return htmlText;
+  }
+  return injectBridgeSdkIntoHtml(htmlText, bridgeOptions);
+}
+
+export function getServerHtmlServiceEntryUrl(
+  serverUrl: string,
+  slug: string,
+  options?: { channelId?: string; wsUrl?: string }
+): string {
+  const cleanSlug = sanitizeHtmlSlug(slug);
+  if (!cleanSlug) return '';
+  const base = serverUrl ? serverUrl.replace(/\/+$/, '') : '';
+  const pathUrl = `${base}/h/${encodeURIComponent(cleanSlug)}/`;
+  const qs = new URLSearchParams();
+  if (options?.channelId) qs.set('xytChannel', options.channelId);
+  if (options?.wsUrl) qs.set('xytWs', options.wsUrl);
+  const qStr = qs.toString();
+  return qStr ? `${pathUrl}?${qStr}` : pathUrl;
+}
+
+export async function publishHtmlServiceToServer(
+  serverUrl: string,
+  params: {
+    mode: 'file' | 'zip';
+    bundleId: string;
+    fileName: string;
+    name: string;
+    slug: string;
+    port?: number;
+    enableHooks: boolean;
+    blob: Blob;
+  }
+): Promise<{ ok: boolean; service?: HtmlServiceRecord; error?: string }> {
+  const base = (serverUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '');
+  if (!base) {
+    return { ok: false, error: '未配置服务器地址' };
+  }
+  try {
+    const resp = await fetch(`${base}/api/html/services/publish`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': params.mode === 'zip' ? 'application/zip' : 'text/html; charset=utf-8',
+        'X-Bundle-Id': params.bundleId,
+        'X-File-Name': encodeURIComponent(params.fileName),
+        'X-Service-Name': encodeURIComponent(params.name),
+        'X-Service-Slug': encodeURIComponent(params.slug),
+        'X-Service-Mode': params.mode,
+        'X-Service-Port': params.port && params.port > 0 ? String(params.port) : '0',
+        'X-Enable-Hooks': params.enableHooks ? '1' : '0',
+      },
+      body: params.blob,
+    });
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      service?: HtmlServiceRecord;
+      error?: string;
+    };
+    if (!resp.ok || !data?.ok || !data.service) {
+      return { ok: false, error: data?.error || `HTTP ${resp.status}` };
+    }
+    return { ok: true, service: data.service };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '连接服务器失败' };
+  }
+}
+
+export async function updateHtmlServiceConfigOnServer(
+  serverUrl: string,
+  bundleId: string,
+  patch: { slug?: string; port?: number; enableHooks?: boolean; enabled?: boolean; name?: string }
+): Promise<{ ok: boolean; service?: HtmlServiceRecord; error?: string }> {
+  const base = (serverUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '');
+  if (!base || !bundleId) return { ok: false, error: '缺少服务地址或标识' };
+  try {
+    const resp = await fetch(`${base}/api/html/services/${encodeURIComponent(bundleId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      service?: HtmlServiceRecord;
+      error?: string;
+    };
+    if (!resp.ok || !data?.ok || !data.service) {
+      return { ok: false, error: data?.error || `HTTP ${resp.status}` };
+    }
+    return { ok: true, service: data.service };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '更新服务端 HTML 配置失败' };
+  }
+}
+
+export async function listHtmlServicesOnServer(
+  serverUrl: string
+): Promise<HtmlServiceRecord[]> {
+  const base = (serverUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '');
+  if (!base) return [];
+  try {
+    const resp = await fetch(`${base}/api/html/services`);
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as { services?: HtmlServiceRecord[] };
+    return Array.isArray(data.services) ? data.services : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function stopHtmlServiceOnServer(
+  serverUrl: string,
+  bundleId: string
+): Promise<boolean> {
+  const base = (serverUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '');
+  if (!base || !bundleId) return false;
+  try {
+    const resp = await fetch(`${base}/api/html/services/${encodeURIComponent(bundleId)}`, {
+      method: 'DELETE',
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+

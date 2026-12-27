@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -26,13 +26,24 @@ import {
   StandbyConfig,
   formatTimecode,
   getEffectiveCueDuration,
+  getPptSlideNotes,
   getProgramTypeLabel,
   resolveActiveCueLyricSong,
   resolvePrimaryTimedLayer,
 } from '../types/program';
+import {
+  buildPptHyperlinkPatch,
+  buildPptStepPatch,
+  getCurrentPptCoords,
+} from '../services/pptControl';
+import {
+  buildLivePatchFromHtmlCommand,
+  extractActiveHtmlRemoteControls,
+} from '../services/htmlBridgeHost';
 import { syncClient, ConnectionStatus } from '../services/syncClient';
 import { subscribeLyricSongs, subscribeLyricSyncSnapshot } from '../services/lyricStore';
 import { sharedLyricFollowEngine } from '../services/lyricFollowEngine';
+import { HtmlRemoteControlsDeck } from './HtmlRemoteControlsDeck';
 import { MediaStage } from './MediaStage';
 import { StandbyClockView } from './StandbyClockView';
 
@@ -51,6 +62,7 @@ interface LiveControlPageProps {
   onOpenConnectionModal: () => void;
   onPushProjectSync: () => void;
   onBackToStudio: () => void;
+  onOpenTerminalDevices?: () => void;
 }
 
 export function LiveControlPage({
@@ -68,6 +80,7 @@ export function LiveControlPage({
   onOpenConnectionModal,
   onPushProjectSync,
   onBackToStudio,
+  onOpenTerminalDevices,
 }: LiveControlPageProps) {
   const items = project.items;
   const currentIdx =
@@ -102,10 +115,18 @@ export function LiveControlPage({
   const [lyricSongs, setLyricSongs] = useState<LyricSong[]>([]);
   const [localPgmSec, setLocalPgmSec] = useState(0);
   const [localPgmDur, setLocalPgmDur] = useState(0);
+  const [pptDirOpen, setPptDirOpen] = useState(false);
+
+  const isCurrentPpt = currentCue?.type === 'ppt';
+  const pptCoords = getCurrentPptCoords(currentCue, liveState);
+  const activePptNotes = isCurrentPpt
+    ? getPptSlideNotes(currentCue, pptCoords.slideIndex)
+    : '';
 
   useEffect(() => {
     setLocalPgmSec(0);
     setLocalPgmDur(0);
+    setPptDirOpen(false);
   }, [currentCue?.id]);
 
   const hasMatchingScreenReport = Boolean(
@@ -128,6 +149,9 @@ export function LiveControlPage({
   );
   const [liveEngineLabel, setLiveEngineLabel] = useState<string>('Qwen3');
   const [cmdSeq, setCmdSeq] = useState(1);
+  const [htmlSharedState, setHtmlSharedState] = useState<Record<string, unknown>>(() =>
+    syncClient.getHtmlSharedState()
+  );
 
   useEffect(() => {
     sharedLyricFollowEngine.autoBootstrapModel();
@@ -147,10 +171,12 @@ export function LiveControlPage({
         setLiveEngineLabel('内置');
       }
     });
+    const unsubShared = syncClient.subscribeHtmlSharedState(setHtmlSharedState);
     return () => {
       unsubSongs();
       unsubSnap();
       unsubModel();
+      unsubShared();
     };
   }, []);
 
@@ -197,6 +223,11 @@ export function LiveControlPage({
     void sharedLyricFollowEngine.setFollowEnabled(next);
   };
 
+  const htmlControlGroups = useMemo(
+    () => extractActiveHtmlRemoteControls(htmlSharedState, isStandby ? null : currentCue, isStandby),
+    [htmlSharedState, isStandby, currentCue]
+  );
+
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#F1F5F9] dark:bg-[#111418]">
       {/* Live Control Top Bar */}
@@ -205,9 +236,19 @@ export function LiveControlPage({
           <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F3F4F6] truncate">
             {project.name}
           </span>
-          <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
-            大屏 {screenCount} 台
-          </span>
+          {onOpenTerminalDevices ? (
+            <button
+              type="button"
+              onClick={onOpenTerminalDevices}
+              className="h-7 px-2 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-mono-tabular text-[#0F172A] dark:text-[#F3F4F6] hover:border-[#2563EB] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              大屏 {screenCount} 台
+            </button>
+          ) : (
+            <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
+              大屏 {screenCount} 台
+            </span>
+          )}
           <button
             type="button"
             onClick={onOpenConnectionModal}
@@ -282,6 +323,7 @@ export function LiveControlPage({
                     defaults={project.defaults}
                     isPlaying={false}
                     previewMuted
+                    showForcedExitButton={false}
                     mediaRefreshKey={mediaRefreshKey}
                     lyricSyncMode="timeline"
                   />
@@ -328,6 +370,29 @@ export function LiveControlPage({
                     previewMuted
                     mediaRefreshKey={mediaRefreshKey}
                     lyricSyncMode="live"
+                    pptSlideIndex={pptCoords.slideIndex}
+                    pptStepIndex={pptCoords.stepIndex}
+                    onPptHyperlink={(action) => {
+                      const res = buildPptHyperlinkPatch({
+                        items,
+                        cueIndex: currentIdx,
+                        liveState,
+                        action,
+                        updatedBy: 'director',
+                      });
+                      if (res.patch) onSendLivePatch(res.patch);
+                    }}
+                    onHtmlHostCommand={(cmd) => {
+                      const patch = buildLivePatchFromHtmlCommand({
+                        cmd,
+                        items,
+                        cueIndex: currentIdx,
+                        projectId: project.id,
+                        liveState,
+                        updatedBy: 'director',
+                      });
+                      if (patch) onSendLivePatch(patch);
+                    }}
                     onTimeUpdate={(curr, dur) => {
                       const driver = resolvePrimaryTimedLayer(currentCue);
                       const start = driver?.startTime || currentCue.startTime || 0;
@@ -339,6 +404,117 @@ export function LiveControlPage({
               </div>
             </div>
           </div>
+
+          {/* PPT-ONLY Live Presenter Deck (hidden on normal cues) */}
+          {!isStandby && isCurrentPpt && currentCue && (
+            <div className="bg-[#FFFFFF] dark:bg-[#181C22] border border-[#E2E8F0] dark:border-[#2D3542] rounded-lg p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const patch = buildPptStepPatch({
+                        items,
+                        cueIndex: currentIdx,
+                        liveState,
+                        direction: 'prev',
+                        updatedBy: 'director',
+                      });
+                      if (patch) onSendLivePatch(patch);
+                    }}
+                    className="h-9 px-3 rounded-md border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    <span>上一步</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const patch = buildPptStepPatch({
+                        items,
+                        cueIndex: currentIdx,
+                        liveState,
+                        direction: 'next',
+                        updatedBy: 'director',
+                      });
+                      if (patch) onSendLivePatch(patch);
+                    }}
+                    className="h-9 px-4 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <span>下一步</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-mono-tabular text-[#0F172A] dark:text-[#F3F4F6]">
+                    第 {String(pptCoords.slideIndex + 1).padStart(2, '0')} / {String(pptCoords.totalSlides).padStart(2, '0')} 页
+                    {pptCoords.totalSteps > 0 ? ` · 步 ${pptCoords.stepIndex}/${pptCoords.totalSteps}` : ''}
+                  </span>
+                  {pptCoords.isDeck && currentCue.pptDeck && (
+                    <button
+                      type="button"
+                      onClick={() => setPptDirOpen((v) => !v)}
+                      className="h-8 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] text-xs font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      目录跳转
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {pptDirOpen && pptCoords.isDeck && currentCue.pptDeck && (
+                <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-6 gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#2D3542]">
+                  {currentCue.pptDeck.slides.map((s, idx) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        onSendLivePatch({
+                          pptState: {
+                            cueId: currentCue.id,
+                            slideIndex: idx,
+                            stepIndex: 0,
+                            jumpSeq: (liveState.pptState?.jumpSeq || 0) + 1,
+                            history: [
+                              ...(liveState.pptState?.history || []).slice(-19),
+                              pptCoords.slideIndex,
+                            ],
+                            updatedBy: 'director',
+                          },
+                        });
+                        setPptDirOpen(false);
+                      }}
+                      className={`rounded border overflow-hidden cursor-pointer ${
+                        idx === pptCoords.slideIndex
+                          ? 'border-[#2563EB] ring-1 ring-[#2563EB]'
+                          : 'border-[#E2E8F0] dark:border-[#2D3542]'
+                      }`}
+                    >
+                      <div className="aspect-video bg-[#0A0C10]">
+                        {s.thumbnailDataUrl ? (
+                          <img src={s.thumbnailDataUrl} alt={s.title} className="w-full h-full object-contain" />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-[10px] font-mono-tabular text-[#64748B]">
+                            {idx + 1}
+                          </div>
+                        )}
+                      </div>
+                      <div className="px-1 py-0.5 text-[10px] font-mono-tabular text-center truncate">
+                        {idx + 1}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {activePptNotes && (
+                <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#2D3542] text-xs text-[#475569] dark:text-[#CBD5E1] whitespace-pre-wrap max-h-28 overflow-y-auto">
+                  {activePptNotes}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Big Screen Preload Progress Bar if active */}
           {screenReport && screenReport.preloadStatus === 'downloading' && (
@@ -639,6 +815,8 @@ export function LiveControlPage({
                 )}
               </div>
             )}
+
+            <HtmlRemoteControlsDeck groups={htmlControlGroups} issuedBy="director" variant="section" />
           </div>
         </div>
 
