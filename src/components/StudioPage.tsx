@@ -1093,6 +1093,16 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
           }, 40);
         },
       },
+      {
+        id: 'toggle-auto-next',
+        label: item.autoNext ? '设为不自动切换' : '设为播完自动切换',
+        onClick: () =>
+          onCommitItems(
+            items.map((it, i) =>
+              i === idx ? { ...it, autoNext: !item.autoNext } : it
+            )
+          ),
+      },
       { id: 'div-c', divider: true },
       {
         id: 'delete',
@@ -1499,6 +1509,12 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                             <>
                               <span aria-hidden="true">·</span>
                               <span>{layerCount}层</span>
+                            </>
+                          )}
+                          {!item.autoNext && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>手动切</span>
                             </>
                           )}
                         </div>
@@ -4193,18 +4209,34 @@ export const StudioPage = forwardRef<StudioHandle, StudioPageProps>(function Stu
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs text-[#0F172A] dark:text-[#F3F4F6]">
-                          播完切下条
-                        </span>
-                        <input
-                          type="checkbox"
-                          checked={selectedItem.autoNext}
-                          onChange={(e) =>
-                            updateSelectedItem({ autoNext: e.target.checked })
-                          }
-                          className="w-4 h-4 accent-[#2563EB]"
-                        />
+                      <div>
+                        <label className="block text-xs text-[#475569] dark:text-[#94A3B8] mb-1.5">
+                          切换方式
+                        </label>
+                        <div className="grid grid-cols-2 gap-1 p-1 rounded bg-[#F1F5F9] dark:bg-[#111418] border border-[#E2E8F0] dark:border-[#2D3542]">
+                          <button
+                            type="button"
+                            onClick={() => updateSelectedItem({ autoNext: true })}
+                            className={`h-7 px-2 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                              selectedItem.autoNext
+                                ? 'bg-[#2563EB] text-white'
+                                : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                            }`}
+                          >
+                            自动下一项
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateSelectedItem({ autoNext: false })}
+                            className={`h-7 px-2 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                              !selectedItem.autoNext
+                                ? 'bg-[#2563EB] text-white'
+                                : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F3F4F6]'
+                            }`}
+                          >
+                            不自动切换
+                          </button>
+                        </div>
                       </div>
 
                       <div className="flex items-center justify-between gap-2">

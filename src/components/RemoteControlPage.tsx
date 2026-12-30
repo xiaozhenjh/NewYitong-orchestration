@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Circle,
   Clock,
   EyeOff,
   FolderOpen,
@@ -49,6 +50,7 @@ import { findActivePositionAtTime } from '../services/lyricCodec';
 import { subscribeLyricSongs, subscribeLyricSyncSnapshot } from '../services/lyricStore';
 import { ConnectionStatus, syncClient } from '../services/syncClient';
 import { BluetoothLinkState } from '../services/bluetoothTransport';
+import { LocalRecorderSnapshot, screenRecorder } from '../services/screenRecorder';
 
 interface RemoteControlPageProps {
   projects: Project[];
@@ -102,6 +104,9 @@ export function RemoteControlPage({
   const [htmlSharedState, setHtmlSharedState] = useState<Record<string, unknown>>(() =>
     syncClient.getHtmlSharedState()
   );
+  const [recSnap, setRecSnap] = useState<LocalRecorderSnapshot>(() =>
+    screenRecorder.getSnapshot()
+  );
   const sliderSendTsRef = useRef<number>(0);
 
   const modeMenuRef = useRef<HTMLDivElement>(null);
@@ -110,10 +115,12 @@ export function RemoteControlPage({
     const unsubSongs = subscribeLyricSongs(setLyricSongs);
     const unsubSnap = subscribeLyricSyncSnapshot(setLyricSnap);
     const unsubShared = syncClient.subscribeHtmlSharedState(setHtmlSharedState);
+    const unsubRec = screenRecorder.subscribe(setRecSnap);
     return () => {
       unsubSongs();
       unsubSnap();
       unsubShared();
+      unsubRec();
     };
   }, []);
 
@@ -345,6 +352,39 @@ export function RemoteControlPage({
                   : connectionStatus === 'connecting'
                     ? '连接中'
                     : '离线'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (recSnap.isRecording) {
+                screenRecorder.stopCurrentRecording();
+              } else if (recSnap.isArmed) {
+                screenRecorder.disarmCapture();
+              } else {
+                void screenRecorder.armCapture(true);
+              }
+            }}
+            className={`h-9 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+              recSnap.isRecording
+                ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                : recSnap.isArmed
+                  ? 'border-[#16A34A] bg-[#16A34A] text-white'
+                  : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+            }`}
+          >
+            <Circle
+              className={`w-3 h-3 shrink-0 ${
+                recSnap.isRecording || recSnap.isArmed ? 'fill-current' : 'text-[#DC2626]'
+              }`}
+            />
+            <span className={recSnap.isRecording ? 'font-mono-tabular' : ''}>
+              {recSnap.isRecording
+                ? formatTimecode(recSnap.elapsedSec)
+                : recSnap.isArmed
+                  ? '已授权'
+                  : '录屏'}
             </span>
           </button>
 

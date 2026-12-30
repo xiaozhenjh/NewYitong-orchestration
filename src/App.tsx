@@ -15,6 +15,7 @@ import {
   Project,
   ProjectSnapshotTag,
   ProgramType,
+  RecordingSession,
   ScreenRuntimeReport,
   StandbyConfig,
   TransitionType,
@@ -88,7 +89,11 @@ import { distributedTaskWorker } from './services/distributedTaskWorker';
 import { distributedMediaRouter } from './services/distributedMediaRouter';
 import { requestLocalMediaPermissions } from './services/deviceRegistry';
 import { getMediaRecord } from './services/mediaStore';
+import { invalidateHtmlPreloadCache } from './services/htmlBundleHelper';
+import { warmProjectsMediaInBackground } from './services/screenCacheManager';
 import { ShowPackageSheet } from './components/ShowPackageSheet';
+import { RecordingsPage } from './components/RecordingsPage';
+import { RecordingConsentOverlay } from './components/RecordingConsentOverlay';
 import type { ShowImportResult } from './services/showPackage';
 import {
   applyIncomingLyricSnapshot,
@@ -153,6 +158,7 @@ export default function App() {
   );
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [tasks, setTasks] = useState<DistributedTask[]>([]);
+  const [recordings, setRecordings] = useState<RecordingSession[]>([]);
   const [standbyConfig, setStandbyConfig] = useState<StandbyConfig>(() => loadSavedStandby());
   const [liveState, setLiveState] = useState<LiveControlState>(DEFAULT_LIVE_CONTROL_STATE);
   const [screenReport, setScreenReport] = useState<ScreenRuntimeReport | null>(null);
@@ -161,8 +167,11 @@ export default function App() {
 
   // Start on Projects screen when no project is active
   const [viewMode, setViewMode] = useState<
-    'projects' | 'studio' | 'lyrics' | 'tasks' | 'devices' | 'rehearsal' | 'live'
+    'projects' | 'studio' | 'lyrics' | 'tasks' | 'devices' | 'recordings' | 'rehearsal' | 'live'
   >('projects');
+  const [recordingsReturnView, setRecordingsReturnView] = useState<
+    'projects' | 'studio' | 'live'
+  >('studio');
   const [rehearsalStartIndex, setRehearsalStartIndex] = useState(0);
 
   // Studio selection & multi-select state
@@ -356,6 +365,54 @@ export default function App() {
           syncClient.pushInputs(inputSourcesRef.current);
         }
 
+        // Proactively heal any HTML assets missing on server from local IndexedDB
+        {
+          const htmlEntries: Array<{ mediaId: string; fileName?: string; mimeType?: string }> = [];
+          const projList = payload.projects.length > 0 ? payload.projects : projectsRef.current;
+          for (const p of projList) {
+            for (const it of p.items || []) {
+              if (it.type === 'html' && it.mediaId) {
+                htmlEntries.push({ mediaId: it.mediaId, fileName: it.mediaName || it.name });
+              }
+              for (const lyr of it.layers || []) {
+                if (lyr.type === 'html') {
+                  if (lyr.mediaId) {
+                    htmlEntries.push({ mediaId: lyr.mediaId, fileName: lyr.mediaName || lyr.name });
+                  }
+                  if (lyr.htmlConfig?.bundleId && lyr.htmlConfig.bundleId !== lyr.mediaId) {
+                    htmlEntries.push({
+                      mediaId: lyr.htmlConfig.bundleId,
+                      fileName: lyr.mediaName || lyr.name,
+                    });
+                  }
+                }
+              }
+            }
+          }
+          const inpList = payload.inputs && payload.inputs.length > 0 ? payload.inputs : inputSourcesRef.current;
+          for (const inp of inpList) {
+            if (inp.type === 'html') {
+              if (inp.mediaId) {
+                htmlEntries.push({
+                  mediaId: inp.mediaId,
+                  fileName: inp.fileName || inp.name,
+                  mimeType: inp.mimeType,
+                });
+              }
+              if (inp.htmlConfig?.bundleId && inp.htmlConfig.bundleId !== inp.mediaId) {
+                htmlEntries.push({
+                  mediaId: inp.htmlConfig.bundleId,
+                  fileName: inp.fileName || inp.name,
+                  mimeType: inp.mimeType,
+                });
+              }
+            }
+          }
+          if (htmlEntries.length > 0) {
+            void syncClient.reconcileMissingServerMedia(htmlEntries);
+          }
+        }
+
         if (payload.lyrics && payload.lyrics.length > 0) {
           setLyricSongs(payload.lyrics, false);
         } else if (appModeRef.current === 'director') {
@@ -370,12 +427,53 @@ export default function App() {
       },
       onProjectsSync: (nextProjects) => {
         setProjects(syncProjectsWithLyricSongs(nextProjects, loadLyricSongs()));
+        const htmlEntries: Array<{ mediaId: string; fileName?: string }> = [];
+        for (const p of nextProjects) {
+          for (const it of p.items || []) {
+            if (it.type === 'html' && it.mediaId) {
+              htmlEntries.push({ mediaId: it.mediaId, fileName: it.mediaName || it.name });
+            }
+            for (const lyr of it.layers || []) {
+              if (lyr.type === 'html') {
+                if (lyr.mediaId) htmlEntries.push({ mediaId: lyr.mediaId, fileName: lyr.mediaName || lyr.name });
+                if (lyr.htmlConfig?.bundleId && lyr.htmlConfig.bundleId !== lyr.mediaId) {
+                  htmlEntries.push({ mediaId: lyr.htmlConfig.bundleId, fileName: lyr.mediaName || lyr.name });
+                }
+              }
+            }
+          }
+        }
+        if (htmlEntries.length > 0) {
+          void syncClient.reconcileMissingServerMedia(htmlEntries);
+        }
       },
       onAssetsSync: (nextAssets) => {
         setMediaAssets(nextAssets);
       },
       onInputsSync: (nextInputs) => {
         setInputSources(nextInputs, false);
+        const htmlEntries: Array<{ mediaId: string; fileName?: string; mimeType?: string }> = [];
+        for (const inp of nextInputs) {
+          if (inp.type === 'html') {
+            if (inp.mediaId) {
+              htmlEntries.push({
+                mediaId: inp.mediaId,
+                fileName: inp.fileName || inp.name,
+                mimeType: inp.mimeType,
+              });
+            }
+            if (inp.htmlConfig?.bundleId && inp.htmlConfig.bundleId !== inp.mediaId) {
+              htmlEntries.push({
+                mediaId: inp.htmlConfig.bundleId,
+                fileName: inp.fileName || inp.name,
+                mimeType: inp.mimeType,
+              });
+            }
+          }
+        }
+        if (htmlEntries.length > 0) {
+          void syncClient.reconcileMissingServerMedia(htmlEntries);
+        }
       },
       onLyricsSync: (nextLyrics) => {
         setLyricSongs(nextLyrics, false);
@@ -392,7 +490,8 @@ export default function App() {
       onScreenTelemetry: (report) => {
         setScreenReport(report);
       },
-      onBurstMediaReceived: (_mediaId, fileName) => {
+      onBurstMediaReceived: (mediaId, fileName) => {
+        invalidateHtmlPreloadCache(mediaId);
         setMediaRefreshKey((k) => k + 1);
         const msg = `新素材已就绪: ${fileName}`;
         setBurstNotice(msg);
@@ -409,6 +508,7 @@ export default function App() {
 
   useEffect(() => {
     const unsubTasks = syncClient.subscribeTasks(setTasks);
+    const unsubRecordings = syncClient.subscribeRecordings(setRecordings);
     const unsubTaskEvents = syncClient.subscribeTaskEvents((ev) => {
       if (ev.type === 'completed' && ev.task?.type === 'transcode_compat') {
         setMediaRefreshKey((k) => k + 1);
@@ -418,6 +518,7 @@ export default function App() {
     distributedMediaRouter.init();
     return () => {
       unsubTasks();
+      unsubRecordings();
       unsubTaskEvents();
     };
   }, []);
@@ -440,6 +541,20 @@ export default function App() {
       syncClient.disconnect();
     }
   }, [startupResolved, serverUrl, appMode]);
+
+  const appProjectsStamp = projects.map((p) => `${p.id}:${p.updatedAt}`).join('|');
+  useEffect(() => {
+    if (!startupResolved || projects.length === 0 || appMode === 'screen') return;
+    const controller = new AbortController();
+    void warmProjectsMediaInBackground(
+      projects,
+      mediaAssets,
+      serverUrl,
+      controller.signal,
+      loadLyricSongs()
+    );
+    return () => controller.abort();
+  }, [startupResolved, appMode, appProjectsStamp, mediaAssets.length, serverUrl, mediaRefreshKey]);
 
   useEffect(() => {
     if (!activeProject || activeProject.items.length === 0) {
@@ -1251,9 +1366,26 @@ export default function App() {
     showToast('已批量删除');
   };
 
+  const handleBatchAutoNext = (autoNext: boolean) => {
+    if (!activeProject || checkedIds.length === 0) return;
+    const set = new Set(checkedIds);
+    const next = activeProject.items.map((it) =>
+      set.has(it.id) ? { ...it, autoNext } : it
+    );
+    commitProjectItems(next);
+    showToast(
+      autoNext
+        ? `已设为播完自动切换（${checkedIds.length} 条）`
+        : `已设为不自动切换（${checkedIds.length} 条）`
+    );
+  };
+
   const selectedIndex = activeProject
     ? activeProject.items.findIndex((it) => it.id === selectedId)
     : -1;
+
+  const isLiveBroadcasting =
+    liveState.status === 'playing' || liveState.status === 'paused';
 
   const handleSendLivePatch = (patch: Partial<LiveControlState>, sourceMode?: AppMode) => {
     const modeUsed = sourceMode || appMode;
@@ -1271,6 +1403,19 @@ export default function App() {
   };
 
   const handleStartLiveBroadcast = () => {
+    if (isLiveBroadcasting) {
+      if (
+        liveState.projectId &&
+        liveState.projectId !== activeProjectId &&
+        projects.some((p) => p.id === liveState.projectId)
+      ) {
+        setActiveProjectId(liveState.projectId);
+      } else if (!activeProject && projects.length > 0) {
+        setActiveProjectId(projects[0].id);
+      }
+      setViewMode('live');
+      return;
+    }
     if (!activeProject || activeProject.items.length === 0) return;
     syncClient.pushProjects(projects);
     syncClient.pushLyrics(loadLyricSongs());
@@ -1351,6 +1496,8 @@ export default function App() {
           serverUrl={serverUrl}
           onClose={() => setServerUpdateModalOpen(false)}
         />
+
+        <RecordingConsentOverlay />
       </>
     );
   }
@@ -1400,6 +1547,8 @@ export default function App() {
           serverUrl={serverUrl}
           onClose={() => setServerUpdateModalOpen(false)}
         />
+
+        <RecordingConsentOverlay />
       </>
     );
   }
@@ -1408,11 +1557,25 @@ export default function App() {
   const isLyricsVisible = viewMode === 'lyrics';
   const isTasksVisible = viewMode === 'tasks';
   const isDevicesVisible = viewMode === 'devices';
+  const isRecordingsVisible = viewMode === 'recordings';
   const isRehearsalVisible = Boolean(activeProject && viewMode === 'rehearsal');
   const isLiveVisible = Boolean(activeProject && viewMode === 'live');
   const activeTaskCount = tasks.filter(
     (t) => t.status === 'pending' || t.status === 'transferring' || t.status === 'running'
   ).length;
+  const activeRecordings = recordings.filter(
+    (r) =>
+      r.status === 'awaiting_consent' ||
+      r.status === 'recording' ||
+      r.status === 'uploading' ||
+      r.status === 'processing'
+  );
+  const openRecordingsPage = (from?: 'projects' | 'studio' | 'live') => {
+    setRecordingsReturnView(
+      from || (viewMode === 'live' ? 'live' : activeProject ? 'studio' : 'projects')
+    );
+    setViewMode('recordings');
+  };
 
   const handleDispatchTranscodeAsset = async (asset: MediaAsset) => {
     if (!asset.mediaId) return;
@@ -1565,6 +1728,7 @@ export default function App() {
           onOpenConnectionModal={() => setConnectionModalOpen(true)}
           onSwitchMode={handleSwitchMode}
           onOpenStandbyModal={() => setStandbyModalOpen(true)}
+          isLiveBroadcasting={isLiveBroadcasting}
           onStartLiveBroadcast={handleStartLiveBroadcast}
           onPushScreenStandby={() => {
             handleSendLivePatch({ status: 'standby', blackout: false }, 'director');
@@ -1576,10 +1740,27 @@ export default function App() {
           }}
           onOpenServerUpdateModal={() => setServerUpdateModalOpen(true)}
           onOpenTerminalDevices={() => setViewMode('devices')}
+          activeRecordingCount={activeRecordings.length}
+          onOpenRecordings={() => openRecordingsPage(activeProject ? 'studio' : 'projects')}
         />
       )}
 
-      {isDevicesVisible ? (
+      {isRecordingsVisible ? (
+        <RecordingsPage
+          peers={peers}
+          recordings={recordings}
+          onBack={() => {
+            if (recordingsReturnView === 'live' && activeProject) {
+              setViewMode('live');
+            } else if (activeProject) {
+              setViewMode('studio');
+            } else {
+              setViewMode('projects');
+            }
+          }}
+          onShowToast={showToast}
+        />
+      ) : isDevicesVisible ? (
         <TerminalDevicesPage
           peers={peers}
           hasActiveProgram={Boolean(activeProject && (selectedId || activeProject.items.length))}
@@ -1637,6 +1818,12 @@ export default function App() {
           }}
           onBackToStudio={() => setViewMode('studio')}
           onOpenTerminalDevices={() => setViewMode('devices')}
+          activeRecordings={activeRecordings}
+          onOpenRecordings={() => openRecordingsPage('live')}
+          onStopRecording={(id) => {
+            syncClient.stopRecording(id);
+            showToast('正在停止并导出视频');
+          }}
         />
       ) : isRehearsalVisible && activeProject ? (
         <RehearsalPage
@@ -1810,6 +1997,7 @@ export default function App() {
             onClose={() => setBatchModalOpen(false)}
             onApplyTransition={handleBatchTransition}
             onApplyVolume={handleBatchVolume}
+            onApplyAutoNext={handleBatchAutoNext}
             onBatchDelete={handleBatchDelete}
           />
         </>
@@ -1864,7 +2052,7 @@ export default function App() {
         allSongs={loadLyricSongs()}
         allSources={inputSources}
         standbyConfig={standbyConfig}
-        appVersion="1.3.31"
+        appVersion="1.3.35"
         serverUrl={serverUrl}
         onClose={() => setShowPackageSheet((s) => ({ ...s, open: false }))}
         onImportCommitted={handleShowImportCommitted}

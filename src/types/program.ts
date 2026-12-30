@@ -128,6 +128,7 @@ export interface PeerInfo {
   capabilities?: NodeComputeCapability;
   deviceSnapshot?: TerminalDeviceSnapshot;
   audioRoute?: ScreenAudioRoute;
+  recordingArmed?: boolean;
 }
 
 export type DistributedTaskType = 'align_offline' | 'transcode_compat';
@@ -1882,3 +1883,46 @@ export function getSnapshotTagLabel(tag: ProjectSnapshotTag): string {
       return '正式版';
   }
 }
+
+export type RecordingStatus =
+  | 'awaiting_consent'
+  | 'recording'
+  | 'uploading'
+  | 'processing'
+  | 'ready'
+  | 'rejected'
+  | 'failed';
+
+export type RecordingFormat = 'auto' | 'mp4' | 'webm';
+
+export interface RecordingSession {
+  id: string;
+  targetClientId: string;
+  targetMode: AppMode;
+  targetLabel: string;
+  requestedByClientId: string;
+  requestedByLabel: string;
+  format: RecordingFormat;
+  fps: 30 | 60;
+  bitrateMbps: 2.5 | 6 | 10;
+  includeAudio: boolean;
+  status: RecordingStatus;
+  startedAt: string;
+  recordingStartedAt?: string;
+  stoppedAt?: string;
+  durationSec: number;
+  sizeBytes: number;
+  mimeType: string;
+  rawMimeType?: string;
+  fileName: string;
+  fileExt: 'mp4' | 'webm';
+  fileUrl?: string;
+  error?: string;
+  updatedAt: string;
+}
+
+export interface RecordingCommandEvent {
+  action: 'start' | 'stop' | 'cancel';
+  session: RecordingSession;
+}
+

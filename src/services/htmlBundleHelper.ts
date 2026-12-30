@@ -169,11 +169,105 @@ function isLocalRelativeAssetRef(ref: string): boolean {
   return true;
 }
 
-export async function buildOfflineHtmlBundleSrcDoc(
-  zipBlob: Blob,
-  preferredEntryPath?: string,
+interface PreloadedZipBase {
+  baseHtmlText: string;
+  revokeUrls: () => void;
+}
+
+const preloadedHtmlTextCache = new Map<string, string>();
+const preloadedZipBaseCache = new Map<string, PreloadedZipBase>();
+const preloadedServerUrlWarmMap = new Map<string, number>();
+const MAX_PRELOADED_HTML_TEXT = 64;
+const MAX_PRELOADED_ZIP_BUNDLES = 24;
+
+function makeZipCacheKey(bundleId: string, entryPath = 'index.html'): string {
+  return `${bundleId}::${entryPath.replace(/^\/+/, '') || 'index.html'}`;
+}
+
+export function invalidateHtmlPreloadCache(id?: string): void {
+  if (!id) {
+    preloadedHtmlTextCache.clear();
+    for (const entry of preloadedZipBaseCache.values()) {
+      try {
+        entry.revokeUrls();
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+    preloadedZipBaseCache.clear();
+    preloadedServerUrlWarmMap.clear();
+    return;
+  }
+  preloadedHtmlTextCache.delete(id);
+  const prefix = `${id}::`;
+  for (const [k, entry] of preloadedZipBaseCache.entries()) {
+    if (k.startsWith(prefix)) {
+      try {
+        entry.revokeUrls();
+      } catch {
+        // Ignore cleanup error
+      }
+      preloadedZipBaseCache.delete(k);
+    }
+  }
+}
+
+export function markServerHtmlUrlWarm(url: string): void {
+  if (!url) return;
+  preloadedServerUrlWarmMap.set(url, Date.now());
+}
+
+export function isServerHtmlUrlWarmSync(url: string, maxAgeMs = 120000): boolean {
+  if (!url) return false;
+  const ts = preloadedServerUrlWarmMap.get(url);
+  if (!ts) return false;
+  if (Date.now() - ts > maxAgeMs) {
+    preloadedServerUrlWarmMap.delete(url);
+    return false;
+  }
+  return true;
+}
+
+export function cachePreloadedSingleHtmlText(id: string, htmlText: string): void {
+  if (!id || !htmlText) return;
+  if (preloadedHtmlTextCache.size >= MAX_PRELOADED_HTML_TEXT && !preloadedHtmlTextCache.has(id)) {
+    const oldest = preloadedHtmlTextCache.keys().next().value;
+    if (oldest) preloadedHtmlTextCache.delete(oldest);
+  }
+  preloadedHtmlTextCache.set(id, htmlText);
+}
+
+export function getPreloadedSingleHtmlSrcDocSync(
+  id?: string,
   bridgeOptions?: HtmlBridgeInjectOptions
-): Promise<{ srcDoc: string; revokeUrls: () => void }> {
+): string | null {
+  if (!id) return null;
+  const raw = preloadedHtmlTextCache.get(id);
+  if (!raw) return null;
+  if (bridgeOptions?.enableHooks === false) {
+    return raw;
+  }
+  return injectBridgeSdkIntoHtml(raw, bridgeOptions);
+}
+
+export async function warmSingleHtmlFromBlob(
+  id: string,
+  htmlBlob: Blob
+): Promise<string | null> {
+  if (!id || !htmlBlob) return null;
+  const cached = preloadedHtmlTextCache.get(id);
+  if (cached) return cached;
+  const text = await htmlBlob.text();
+  if (text && text.trim()) {
+    cachePreloadedSingleHtmlText(id, text);
+  }
+  return text;
+}
+
+async function extractOfflineHtmlBundleBase(
+  zipBlob: Blob,
+  preferredEntryPath?: string
+): Promise<PreloadedZipBase> {
   const zip = await JSZip.loadAsync(zipBlob);
   const fileMap = new Map<string, JSZip.JSZipObject>();
 
@@ -252,12 +346,8 @@ export async function buildOfflineHtmlBundleSrcDoc(
     return assetUrl ? `url(${quote}${assetUrl}${quote})` : full;
   });
 
-  if (bridgeOptions?.enableHooks !== false) {
-    htmlText = injectBridgeSdkIntoHtml(htmlText, bridgeOptions);
-  }
-
   return {
-    srcDoc: htmlText,
+    baseHtmlText: htmlText,
     revokeUrls: () => {
       for (const u of createdUrls) {
         URL.revokeObjectURL(u);
@@ -266,11 +356,99 @@ export async function buildOfflineHtmlBundleSrcDoc(
   };
 }
 
+export function getPreloadedZipSrcDocSync(
+  bundleId?: string,
+  entryPath = 'index.html',
+  bridgeOptions?: HtmlBridgeInjectOptions
+): string | null {
+  if (!bundleId) return null;
+  const key = makeZipCacheKey(bundleId, entryPath);
+  const cached = preloadedZipBaseCache.get(key);
+  if (!cached) return null;
+  if (bridgeOptions?.enableHooks === false) {
+    return cached.baseHtmlText;
+  }
+  return injectBridgeSdkIntoHtml(cached.baseHtmlText, bridgeOptions);
+}
+
+export async function warmOfflineHtmlBundleFromBlob(
+  bundleId: string,
+  zipBlob: Blob,
+  preferredEntryPath = 'index.html'
+): Promise<PreloadedZipBase> {
+  const key = makeZipCacheKey(bundleId, preferredEntryPath);
+  const existing = preloadedZipBaseCache.get(key);
+  if (existing) return existing;
+
+  const built = await extractOfflineHtmlBundleBase(zipBlob, preferredEntryPath);
+  if (preloadedZipBaseCache.size >= MAX_PRELOADED_ZIP_BUNDLES) {
+    const oldestKey = preloadedZipBaseCache.keys().next().value;
+    if (oldestKey) {
+      const oldEntry = preloadedZipBaseCache.get(oldestKey);
+      try {
+        oldEntry?.revokeUrls();
+      } catch {
+        // Ignore cleanup error
+      }
+      preloadedZipBaseCache.delete(oldestKey);
+    }
+  }
+  preloadedZipBaseCache.set(key, built);
+  return built;
+}
+
+export async function buildOfflineHtmlBundleSrcDoc(
+  zipBlob: Blob,
+  preferredEntryPath?: string,
+  bridgeOptions?: HtmlBridgeInjectOptions,
+  cacheBundleId?: string
+): Promise<{ srcDoc: string; revokeUrls: () => void; persistentCached?: boolean }> {
+  if (cacheBundleId) {
+    const cached = await warmOfflineHtmlBundleFromBlob(
+      cacheBundleId,
+      zipBlob,
+      preferredEntryPath || 'index.html'
+    );
+    const finalHtml =
+      bridgeOptions?.enableHooks === false
+        ? cached.baseHtmlText
+        : injectBridgeSdkIntoHtml(cached.baseHtmlText, bridgeOptions);
+    return {
+      srcDoc: finalHtml,
+      revokeUrls: () => {},
+      persistentCached: true,
+    };
+  }
+
+  const built = await extractOfflineHtmlBundleBase(zipBlob, preferredEntryPath);
+  const finalHtml =
+    bridgeOptions?.enableHooks === false
+      ? built.baseHtmlText
+      : injectBridgeSdkIntoHtml(built.baseHtmlText, bridgeOptions);
+  return {
+    srcDoc: finalHtml,
+    revokeUrls: built.revokeUrls,
+  };
+}
+
+export async function isZipBlob(blob: Blob): Promise<boolean> {
+  try {
+    if (!blob || blob.size < 4) return false;
+    const header = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+    return header[0] === 0x50 && header[1] === 0x4b && (header[2] === 0x03 || header[2] === 0x05 || header[2] === 0x07);
+  } catch {
+    return false;
+  }
+}
+
 export async function buildLocalSingleHtmlSrcDoc(
   htmlBlob: Blob,
-  bridgeOptions?: HtmlBridgeInjectOptions
+  bridgeOptions?: HtmlBridgeInjectOptions,
+  cacheId?: string
 ): Promise<string> {
-  const htmlText = await htmlBlob.text();
+  const htmlText = cacheId
+    ? (await warmSingleHtmlFromBlob(cacheId, htmlBlob)) || (await htmlBlob.text())
+    : await htmlBlob.text();
   if (bridgeOptions?.enableHooks === false) {
     return htmlText;
   }

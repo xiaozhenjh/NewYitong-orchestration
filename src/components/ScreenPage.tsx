@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Circle,
   Clock,
   Download,
   FolderOpen,
@@ -46,7 +47,7 @@ import { buildLivePatchFromHtmlCommand } from '../services/htmlBridgeHost';
 import { subscribeLyricSongs } from '../services/lyricStore';
 import {
   MediaPreloadProgress,
-  preloadProjectMedia,
+  preloadAllProjectsMedia,
 } from '../services/screenCacheManager';
 import {
   ConnectionStatus,
@@ -56,6 +57,7 @@ import {
 } from '../services/syncClient';
 import { requestLocalMediaPermissions } from '../services/deviceRegistry';
 import { BluetoothLinkState } from '../services/bluetoothTransport';
+import { LocalRecorderSnapshot, screenRecorder } from '../services/screenRecorder';
 import { MediaStage } from './MediaStage';
 import { StandbyClockView } from './StandbyClockView';
 
@@ -123,6 +125,9 @@ export function ScreenPage({
   const [identifyBanner, setIdentifyBanner] = useState<IdentifyEvent | null>(null);
   const [probePrompt, setProbePrompt] = useState<ProbeDevicesEvent | null>(null);
   const [probeBusy, setProbeBusy] = useState(false);
+  const [recSnap, setRecSnap] = useState<LocalRecorderSnapshot>(() =>
+    screenRecorder.getSnapshot()
+  );
   const [externalUrlNotice, setExternalUrlNotice] = useState<string | null>(null);
   const [pptTelemetry, setPptTelemetry] = useState<{
     slideIndex: number;
@@ -136,6 +141,7 @@ export function ScreenPage({
   const reportThrottleRef = useRef<number>(0);
 
   useEffect(() => subscribeLyricSongs(setLyricSongs), []);
+  useEffect(() => screenRecorder.subscribe(setRecSnap), []);
 
   useEffect(() => {
     const unsubRoute = syncClient.subscribeLocalAudioRoute((route) => {
@@ -209,9 +215,11 @@ export function ScreenPage({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Auto-download all project media when activeProject or assets change
+  const projectsStamp = projects.map((p) => `${p.id}:${p.updatedAt}`).join('|');
+
+  // Auto-download and warm all projects' media (active project prioritized with progress overlay)
   useEffect(() => {
-    if (!activeProject) {
+    if (projects.length === 0) {
       setPreloadInfo({
         status: 'ready',
         progressPct: 100,
@@ -227,8 +235,9 @@ export function ScreenPage({
     const controller = new AbortController();
     setHideDownloadOverlay(false);
 
-    void preloadProjectMedia(
-      activeProject,
+    void preloadAllProjectsMedia(
+      projects,
+      activeProject?.id || null,
       assets,
       serverUrl,
       (info) => {
@@ -243,7 +252,7 @@ export function ScreenPage({
     };
   }, [
     activeProject?.id,
-    activeProject?.updatedAt,
+    projectsStamp,
     assets.length,
     lyricSongs.length,
     serverUrl,
@@ -283,13 +292,13 @@ export function ScreenPage({
     }
   }, [currentItem, lyricSongs, activeProject?.defaults.imageStayDuration]);
 
-  // Image/slide/blank auto-advance countdown (disabled for PPT cues and manual HTML cues)
+  // Image/slide/blank auto-advance countdown (disabled for PPT cues and manual cues with autoNext === false)
   useEffect(() => {
     if (
       !isPlaying ||
       !currentItem ||
       currentItem.type === 'ppt' ||
-      (currentItem.type === 'html' && !currentItem.autoNext) ||
+      !currentItem.autoNext ||
       hasTimedStageDriver ||
       liveState.blackout
     ) {
@@ -319,7 +328,16 @@ export function ScreenPage({
       });
     }, 200);
     return () => window.clearInterval(timer);
-  }, [isPlaying, currentItem?.id, hasTimedStageDriver, safeCueIndex, items.length, liveState.blackout]);
+  }, [
+    isPlaying,
+    currentItem?.id,
+    currentItem?.autoNext,
+    currentItem?.duration,
+    hasTimedStageDriver,
+    safeCueIndex,
+    items.length,
+    liveState.blackout,
+  ]);
 
   // Report live runtime telemetry back to Director
   useEffect(() => {
@@ -921,6 +939,39 @@ export function ScreenPage({
           )}
 
           <div className="h-5 w-px bg-[#2D3542] shrink-0" />
+
+          <button
+            type="button"
+            onClick={() => {
+              if (recSnap.isRecording) {
+                screenRecorder.stopCurrentRecording();
+              } else if (recSnap.isArmed) {
+                screenRecorder.disarmCapture();
+              } else {
+                void screenRecorder.armCapture(true);
+              }
+            }}
+            className={`h-8 px-2.5 rounded border text-xs flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+              recSnap.isRecording
+                ? 'bg-[#DC2626] border-[#DC2626] text-white'
+                : recSnap.isArmed
+                  ? 'bg-[#16A34A] border-[#16A34A] text-white'
+                  : 'bg-[#222832] border-[#2D3542]'
+            }`}
+          >
+            <Circle
+              className={`w-3 h-3 ${
+                recSnap.isRecording || recSnap.isArmed ? 'fill-current' : 'text-[#DC2626]'
+              }`}
+            />
+            <span>
+              {recSnap.isRecording
+                ? `停止 ${formatTimecode(recSnap.elapsedSec)}`
+                : recSnap.isArmed
+                  ? '已授权'
+                  : '允许录屏'}
+            </span>
+          </button>
 
           {inOs ? (
             <button

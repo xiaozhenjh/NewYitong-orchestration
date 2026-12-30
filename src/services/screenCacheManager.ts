@@ -4,12 +4,24 @@ import {
   RemoteMediaInfo,
   canBrowserDecodeMedia,
   getMediaCompatKey,
+  getMediaRecord,
   getMediaServerBaseUrl,
+  getServerHtmlBundleEntryUrl,
   hasMediaBlob,
   inferMediaMime,
   markPreferCompat,
   saveMediaBlob,
+  warmDecodedImage,
+  warmLocalMediaUrl,
+  warmMediaStreamBuffer,
 } from './mediaStore';
+import {
+  getServerHtmlServiceEntryUrl,
+  isZipBlob,
+  markServerHtmlUrlWarm,
+  warmOfflineHtmlBundleFromBlob,
+  warmSingleHtmlFromBlob,
+} from './htmlBundleHelper';
 
 export interface MediaPreloadProgress {
   status: 'idle' | 'downloading' | 'ready' | 'error';
@@ -22,12 +34,36 @@ export interface MediaPreloadProgress {
   errorMsg?: string;
 }
 
+export type PreloadAssetKind =
+  | 'video'
+  | 'audio'
+  | 'image'
+  | 'html_file'
+  | 'html_zip'
+  | 'other';
+
 export interface ProjectMediaEntry {
   mediaId: string;
   name: string;
   sizeBytes: number;
   isVideo: boolean;
+  assetKind: PreloadAssetKind;
+  htmlBundleId?: string;
+  htmlEntryPath?: string;
+  htmlHostingMode?: 'local' | 'server';
+  htmlServiceSlug?: string;
 }
+
+const SKIP_LAYER_TYPES = new Set([
+  'color',
+  'shape',
+  'table',
+  'chart',
+  'text',
+  'testpattern',
+  'device',
+  'stream',
+]);
 
 export function extractProjectMediaEntries(
   project: Project,
@@ -45,30 +81,81 @@ export function extractProjectMediaEntries(
   }
 
   const seen = new Map<string, ProjectMediaEntry>();
-  const register = (mediaId?: string, fallbackName?: string, isVideo = false) => {
-    if (!mediaId || seen.has(mediaId)) return;
+  const register = (
+    mediaId?: string,
+    fallbackName?: string,
+    explicitKind?: PreloadAssetKind,
+    htmlMeta?: {
+      bundleId?: string;
+      entryPath?: string;
+      hostingMode?: 'local' | 'server';
+      serviceSlug?: string;
+    }
+  ) => {
+    if (!mediaId) return;
+    const prev = seen.get(mediaId);
+    if (prev) {
+      if (htmlMeta) {
+        if (htmlMeta.bundleId && !prev.htmlBundleId) prev.htmlBundleId = htmlMeta.bundleId;
+        if (htmlMeta.entryPath && !prev.htmlEntryPath) prev.htmlEntryPath = htmlMeta.entryPath;
+        if (htmlMeta.hostingMode && !prev.htmlHostingMode) {
+          prev.htmlHostingMode = htmlMeta.hostingMode;
+        }
+        if (htmlMeta.serviceSlug && !prev.htmlServiceSlug) {
+          prev.htmlServiceSlug = htmlMeta.serviceSlug;
+        }
+      }
+      return;
+    }
     const asset = assetByMediaId.get(mediaId);
     const name = asset?.fileName || fallbackName || mediaId;
     const inferredMime = inferMediaMime(name, asset?.mimeType);
+
+    let assetKind: PreloadAssetKind = explicitKind || 'other';
+    if (!explicitKind) {
+      if (asset?.type === 'video' || inferredMime.startsWith('video/')) assetKind = 'video';
+      else if (asset?.type === 'audio' || inferredMime.startsWith('audio/')) assetKind = 'audio';
+      else if (asset?.type === 'image' || inferredMime.startsWith('image/')) assetKind = 'image';
+      else if (inferredMime.includes('zip')) assetKind = 'html_zip';
+      else if (inferredMime.includes('html')) assetKind = 'html_file';
+    }
+
     seen.set(mediaId, {
       mediaId,
       name,
       sizeBytes: asset?.sizeBytes || 0,
-      isVideo: isVideo || asset?.type === 'video' || inferredMime.startsWith('video/'),
+      isVideo: assetKind === 'video',
+      assetKind,
+      htmlBundleId: htmlMeta?.bundleId,
+      htmlEntryPath: htmlMeta?.entryPath,
+      htmlHostingMode: htmlMeta?.hostingMode,
+      htmlServiceSlug: htmlMeta?.serviceSlug,
     });
   };
 
   for (const item of project.items) {
-    register(item.mediaId, item.mediaName || item.name, item.type === 'video');
-    register(item.fallbackMediaId, item.fallbackMediaName, false);
-    if (item.pptMeta?.bgMediaId) {
-      register(item.pptMeta.bgMediaId, `${item.name} 背景`, false);
+    if (item.mediaId) {
+      const topKind: PreloadAssetKind | undefined =
+        item.type === 'video'
+          ? 'video'
+          : item.type === 'image'
+            ? 'image'
+            : item.type === 'html'
+              ? 'html_file'
+              : undefined;
+      register(item.mediaId, item.mediaName || item.name, topKind);
     }
+
+    register(item.fallbackMediaId, item.fallbackMediaName, 'image');
+    if (item.pptMeta?.bgMediaId) {
+      register(item.pptMeta.bgMediaId, `${item.name} 背景`, 'image');
+    }
+
     const layerLists =
       item.type === 'ppt' && item.pptDeck && item.pptDeck.slides.length > 0
         ? item.pptDeck.slides.map((s) => {
             if (s.bgMediaId) {
-              register(s.bgMediaId, `${s.title} 背景`, false);
+              register(s.bgMediaId, `${s.title} 背景`, 'image');
             }
             return s.layers;
           })
@@ -76,15 +163,45 @@ export function extractProjectMediaEntries(
 
     for (const layers of layerLists) {
       for (const lyr of layers) {
-        if (lyr.type !== 'color' && lyr.type !== 'shape' && lyr.type !== 'table' && lyr.type !== 'chart') {
-          register(lyr.mediaId, lyr.mediaName || lyr.name, lyr.type === 'video');
+        if (!SKIP_LAYER_TYPES.has(lyr.type)) {
+          if (lyr.type === 'html') {
+            const cfg = lyr.htmlConfig;
+            if (cfg?.mode !== 'url') {
+              const htmlKind: PreloadAssetKind = cfg?.mode === 'zip' ? 'html_zip' : 'html_file';
+              const primaryId = lyr.mediaId || cfg?.bundleId;
+              register(primaryId, lyr.mediaName || lyr.name, htmlKind, {
+                bundleId: cfg?.bundleId,
+                entryPath: cfg?.entryPath,
+                hostingMode: cfg?.hostingMode,
+                serviceSlug: cfg?.serviceSlug,
+              });
+              if (cfg?.bundleId && lyr.mediaId && cfg.bundleId !== lyr.mediaId) {
+                register(cfg.bundleId, lyr.mediaName || lyr.name, htmlKind, {
+                  bundleId: cfg.bundleId,
+                  entryPath: cfg.entryPath,
+                  hostingMode: cfg.hostingMode,
+                  serviceSlug: cfg.serviceSlug,
+                });
+              }
+            }
+          } else {
+            const layerKind: PreloadAssetKind | undefined =
+              lyr.type === 'video'
+                ? 'video'
+                : lyr.type === 'audio'
+                  ? 'audio'
+                  : lyr.type === 'image'
+                    ? 'image'
+                    : undefined;
+            register(lyr.mediaId, lyr.mediaName || lyr.name, layerKind);
+          }
         }
         if (lyr.type === 'lyric' && lyr.lyricConfig) {
           const song =
             (lyr.lyricConfig.songId ? songById.get(lyr.lyricConfig.songId) : undefined) ||
             lyr.lyricConfig.songSnapshot;
           if (song?.mediaId) {
-            register(song.mediaId, song.mediaName || `${song.title} 伴奏`, false);
+            register(song.mediaId, song.mediaName || `${song.title} 伴奏`, 'audio');
           }
         }
       }
@@ -100,15 +217,112 @@ async function fetchMediaCodecInfo(
   signal?: AbortSignal
 ): Promise<RemoteMediaInfo | null> {
   if (!baseUrl) return null;
+  const timeoutCtrl = new AbortController();
+  const onAbort = () => timeoutCtrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = window.setTimeout(() => timeoutCtrl.abort(), 5000);
   try {
     const resp = await fetch(`${baseUrl}/api/media/info/${encodeURIComponent(mediaId)}`, {
-      signal,
+      signal: timeoutCtrl.signal,
     });
     if (!resp.ok) return null;
     return (await resp.json()) as RemoteMediaInfo;
   } catch {
     return null;
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
+}
+
+async function probeServerUrlWithTimeout(url: string, signal?: AbortSignal): Promise<boolean> {
+  if (!url) return false;
+  const timeoutCtrl = new AbortController();
+  const onAbort = () => timeoutCtrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = window.setTimeout(() => timeoutCtrl.abort(), 3500);
+  try {
+    const resp = await fetch(url, { method: 'HEAD', cache: 'no-store', signal: timeoutCtrl.signal });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+async function warmMediaEntryIntoMemory(
+  entry: ProjectMediaEntry,
+  baseUrl: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) return;
+
+  try {
+    if (entry.assetKind === 'html_file' || entry.assetKind === 'html_zip') {
+      // Warm server HTML endpoints if configured
+      if (entry.htmlServiceSlug && baseUrl) {
+        const svcProbe = getServerHtmlServiceEntryUrl(baseUrl, entry.htmlServiceSlug);
+        if (svcProbe && (await probeServerUrlWithTimeout(svcProbe, signal))) {
+          markServerHtmlUrlWarm(svcProbe);
+        }
+      }
+      const bundleId = entry.htmlBundleId || entry.mediaId;
+      const entryPath = entry.htmlEntryPath || 'index.html';
+      if (bundleId) {
+        const bundleUrl = getServerHtmlBundleEntryUrl(bundleId, entryPath);
+        if (bundleUrl && (await probeServerUrlWithTimeout(bundleUrl, signal))) {
+          markServerHtmlUrlWarm(bundleUrl);
+        }
+      }
+
+      if (signal?.aborted) return;
+      const rec = await getMediaRecord(entry.mediaId);
+      if (!rec?.blob || rec.blob.size === 0) return;
+
+      const looksLikeZip = entry.assetKind === 'html_zip' || (await isZipBlob(rec.blob));
+      if (signal?.aborted) return;
+      if (looksLikeZip) {
+        await warmOfflineHtmlBundleFromBlob(bundleId || entry.mediaId, rec.blob, entryPath).catch(
+          () => {}
+        );
+      } else {
+        await warmSingleHtmlFromBlob(entry.mediaId, rec.blob).catch(() => {});
+      }
+      return;
+    }
+
+    const objUrl = await warmLocalMediaUrl(entry.mediaId);
+    if (!objUrl || signal?.aborted) return;
+
+    if (entry.assetKind === 'image') {
+      await warmDecodedImage(objUrl);
+    } else if (entry.assetKind === 'video' || entry.assetKind === 'audio') {
+      await warmMediaStreamBuffer(objUrl, entry.assetKind);
+    }
+  } catch {
+    // Keep preloading resilient; warming failure should never block cue playback
+  }
+}
+
+async function runWithConcurrency<T>(
+  list: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (list.length === 0) return;
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < list.length) {
+      if (signal?.aborted) return;
+      const item = list[cursor++];
+      await worker(item);
+    }
+  };
+  const workers = Array.from({ length: Math.min(concurrency, list.length) }, () => runWorker());
+  await Promise.all(workers);
 }
 
 export async function preloadProjectMedia(
@@ -133,14 +347,20 @@ export async function preloadProjectMedia(
     return true;
   }
 
-  const baseUrl = (serverUrl || getMediaServerBaseUrl()).replace(/\/+$/, '');
+  const baseUrl = (
+    serverUrl ||
+    getMediaServerBaseUrl() ||
+    (typeof window !== 'undefined' ? window.location.origin : '')
+  ).replace(/\/+$/, '');
   const tasks: Array<{ entry: ProjectMediaEntry; useCompat: boolean }> = [];
+  const alreadyLocalEntries: ProjectMediaEntry[] = [];
 
   for (const entry of entries) {
     if (signal?.aborted) return false;
     const compatKey = getMediaCompatKey(entry.mediaId);
     if (await hasMediaBlob(compatKey)) {
       markPreferCompat(entry.mediaId);
+      alreadyLocalEntries.push(entry);
       continue;
     }
 
@@ -155,13 +375,24 @@ export async function preloadProjectMedia(
 
     if (!hasRaw) {
       tasks.push({ entry, useCompat: false });
+    } else {
+      alreadyLocalEntries.push(entry);
     }
   }
+
+  // Warm all already-cached media in parallel without blocking downloads
+  const warmPromise = runWithConcurrency(
+    alreadyLocalEntries,
+    3,
+    (entry) => warmMediaEntryIntoMemory(entry, baseUrl, signal),
+    signal
+  );
 
   const totalCount = entries.length;
   let readyCount = totalCount - tasks.length;
 
   if (tasks.length === 0) {
+    await warmPromise;
     onProgress({
       status: 'ready',
       progressPct: 100,
@@ -175,6 +406,7 @@ export async function preloadProjectMedia(
   }
 
   if (!baseUrl) {
+    await warmPromise;
     onProgress({
       status: 'error',
       progressPct: Math.round((readyCount / totalCount) * 100),
@@ -190,6 +422,7 @@ export async function preloadProjectMedia(
 
   const estimatedTotal = tasks.reduce((acc, t) => acc + (t.entry.sizeBytes || 1024 * 1024), 0);
   let completedBytes = 0;
+  let failedCount = 0;
 
   for (const { entry, useCompat } of tasks) {
     if (signal?.aborted) return false;
@@ -250,9 +483,10 @@ export async function preloadProjectMedia(
         completedBytes += fileLoaded;
       } else {
         const raw = await resp.blob();
-        blob = raw.type && raw.type !== 'application/octet-stream'
-          ? raw
-          : raw.slice(0, raw.size, contentType);
+        blob =
+          raw.type && raw.type !== 'application/octet-stream'
+            ? raw
+            : raw.slice(0, raw.size, contentType);
         completedBytes += blob.size;
       }
 
@@ -262,6 +496,9 @@ export async function preloadProjectMedia(
       } else {
         await saveMediaBlob(entry.mediaId, blob, entry.name);
       }
+
+      // Immediately warm downloaded media (URL, image bitmap, HTML parse, video buffer)
+      await warmMediaEntryIntoMemory(entry, baseUrl, signal);
       readyCount += 1;
 
       onProgress({
@@ -273,30 +510,108 @@ export async function preloadProjectMedia(
         totalBytes: estimatedTotal,
         loadedBytes: completedBytes,
       });
-    } catch (err) {
+    } catch {
       if (signal?.aborted) return false;
-      onProgress({
-        status: 'error',
-        progressPct: Math.round((readyCount / totalCount) * 100),
-        readyCount,
-        totalCount,
-        currentFileName: entry.name,
-        totalBytes: estimatedTotal,
-        loadedBytes: completedBytes,
-        errorMsg: err instanceof Error ? err.message : '素材下载失败',
-      });
-      return false;
+      // Do not abort the rest of the cues if a single asset is missing on server
+      failedCount += 1;
+      readyCount += 1;
+      // Still try warming server HTML endpoints if this was a server-hosted HTML cue
+      if (entry.assetKind === 'html_file' || entry.assetKind === 'html_zip') {
+        await warmMediaEntryIntoMemory(entry, baseUrl, signal);
+      }
     }
   }
 
+  await warmPromise;
   onProgress({
-    status: 'ready',
+    status: failedCount === tasks.length && tasks.length > 0 ? 'error' : 'ready',
     progressPct: 100,
     readyCount: totalCount,
     totalCount,
     currentFileName: '',
     totalBytes: estimatedTotal,
     loadedBytes: completedBytes,
+    errorMsg:
+      failedCount > 0 && failedCount === tasks.length ? '部分素材暂未上传至服务端' : undefined,
   });
-  return true;
+  return failedCount === 0;
+}
+
+export async function preloadAllProjectsMedia(
+  projects: Project[],
+  activeProjectId: string | null,
+  assets: MediaAsset[],
+  serverUrl: string,
+  onActiveProgress: (info: MediaPreloadProgress) => void,
+  signal?: AbortSignal,
+  lyricSongs?: LyricSong[]
+): Promise<void> {
+  if (!projects || projects.length === 0) {
+    onActiveProgress({
+      status: 'ready',
+      progressPct: 100,
+      readyCount: 0,
+      totalCount: 0,
+      currentFileName: '',
+      totalBytes: 0,
+      loadedBytes: 0,
+    });
+    return;
+  }
+
+  const active =
+    (activeProjectId ? projects.find((p) => p.id === activeProjectId) : null) || projects[0];
+  const others = projects.filter((p) => p.id !== active.id);
+
+  // Priority 1: Active project (drives progress overlay if files need downloading)
+  await preloadProjectMedia(active, assets, serverUrl, onActiveProgress, signal, lyricSongs);
+  if (signal?.aborted) return;
+
+  // Priority 2: Silently preload & warm ALL remaining projects in background for instant switching
+  const noopProgress = () => {};
+  for (const proj of others) {
+    if (signal?.aborted) return;
+    await preloadProjectMedia(proj, assets, serverUrl, noopProgress, signal, lyricSongs);
+  }
+}
+
+export async function warmProjectsMediaInBackground(
+  projects: Project[],
+  assets: MediaAsset[],
+  serverUrl: string,
+  signal?: AbortSignal,
+  lyricSongs?: LyricSong[]
+): Promise<void> {
+  if (!projects || projects.length === 0) return;
+  const baseUrl = (
+    serverUrl ||
+    getMediaServerBaseUrl() ||
+    (typeof window !== 'undefined' ? window.location.origin : '')
+  ).replace(/\/+$/, '');
+
+  const seenIds = new Set<string>();
+  const allEntries: ProjectMediaEntry[] = [];
+  for (const proj of projects) {
+    const entries = extractProjectMediaEntries(proj, assets, lyricSongs);
+    for (const e of entries) {
+      if (!seenIds.has(e.mediaId)) {
+        seenIds.add(e.mediaId);
+        allEntries.push(e);
+      }
+    }
+  }
+
+  await runWithConcurrency(
+    allEntries,
+    3,
+    async (entry) => {
+      if (signal?.aborted) return;
+      const hasCompat = await hasMediaBlob(getMediaCompatKey(entry.mediaId));
+      if (hasCompat) {
+        markPreferCompat(entry.mediaId);
+      }
+      await warmMediaEntryIntoMemory(entry, baseUrl, signal);
+    },
+    signal
+  );
 }

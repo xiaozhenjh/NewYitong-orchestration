@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Circle,
   Clock,
   Globe,
   Mic,
@@ -13,6 +14,7 @@ import {
   RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
+  Square,
   Sun,
   Volume2,
   VolumeX,
@@ -22,6 +24,7 @@ import {
   LyricSong,
   LyricSyncSnapshot,
   Project,
+  RecordingSession,
   ScreenRuntimeReport,
   StandbyConfig,
   formatTimecode,
@@ -43,6 +46,7 @@ import {
 import { syncClient, ConnectionStatus } from '../services/syncClient';
 import { subscribeLyricSongs, subscribeLyricSyncSnapshot } from '../services/lyricStore';
 import { sharedLyricFollowEngine } from '../services/lyricFollowEngine';
+import { warmProjectsMediaInBackground } from '../services/screenCacheManager';
 import { HtmlRemoteControlsDeck } from './HtmlRemoteControlsDeck';
 import { MediaStage } from './MediaStage';
 import { StandbyClockView } from './StandbyClockView';
@@ -63,6 +67,9 @@ interface LiveControlPageProps {
   onPushProjectSync: () => void;
   onBackToStudio: () => void;
   onOpenTerminalDevices?: () => void;
+  activeRecordings?: RecordingSession[];
+  onOpenRecordings?: () => void;
+  onStopRecording?: (sessionId: string) => void;
 }
 
 export function LiveControlPage({
@@ -81,6 +88,9 @@ export function LiveControlPage({
   onPushProjectSync,
   onBackToStudio,
   onOpenTerminalDevices,
+  activeRecordings = [],
+  onOpenRecordings,
+  onStopRecording,
 }: LiveControlPageProps) {
   const items = project.items;
   const currentIdx =
@@ -116,6 +126,25 @@ export function LiveControlPage({
   const [localPgmSec, setLocalPgmSec] = useState(0);
   const [localPgmDur, setLocalPgmDur] = useState(0);
   const [pptDirOpen, setPptDirOpen] = useState(false);
+  const [recNowMs, setRecNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (activeRecordings.length === 0) return;
+    const timer = window.setInterval(() => setRecNowMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [activeRecordings.length]);
+
+  const primaryActiveRec = activeRecordings[0] || null;
+  const primaryActiveRecElapsed = (() => {
+    if (!primaryActiveRec) return 0;
+    if (primaryActiveRec.status === 'recording' && primaryActiveRec.recordingStartedAt) {
+      const start = Date.parse(primaryActiveRec.recordingStartedAt);
+      if (Number.isFinite(start)) {
+        return Math.max(primaryActiveRec.durationSec, (recNowMs - start) / 1000);
+      }
+    }
+    return primaryActiveRec.durationSec;
+  })();
 
   const isCurrentPpt = currentCue?.type === 'ppt';
   const pptCoords = getCurrentPptCoords(currentCue, liveState);
@@ -179,6 +208,18 @@ export function LiveControlPage({
       unsubShared();
     };
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void warmProjectsMediaInBackground(
+      [project],
+      [],
+      '',
+      controller.signal,
+      lyricSongs
+    );
+    return () => controller.abort();
+  }, [project.id, project.updatedAt, lyricSongs.length, mediaRefreshKey]);
 
   const activeLyricSong = resolveActiveCueLyricSong(isStandby ? null : currentCue, lyricSongs);
 
@@ -282,6 +323,25 @@ export function LiveControlPage({
             <span>同步方案</span>
           </button>
 
+          {onOpenRecordings && (
+            <button
+              type="button"
+              onClick={onOpenRecordings}
+              className={`h-8 px-2.5 rounded border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                primaryActiveRec
+                  ? 'border-[#DC2626] bg-[#DC2626] hover:bg-[#B91C1C] text-white'
+                  : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+              }`}
+            >
+              <Circle
+                className={`w-3 h-3 ${primaryActiveRec ? 'fill-current' : 'text-[#DC2626]'}`}
+              />
+              <span className={primaryActiveRec ? 'font-mono-tabular' : ''}>
+                {primaryActiveRec ? formatTimecode(primaryActiveRecElapsed) : '录制'}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onBackToStudio}
@@ -292,6 +352,47 @@ export function LiveControlPage({
           </button>
         </div>
       </div>
+
+      {primaryActiveRec && (
+        <div className="h-9 px-4 bg-[#DC2626] text-white flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2 min-w-0 text-xs font-medium">
+            <Circle className="w-2.5 h-2.5 fill-current shrink-0" />
+            <span className="truncate">
+              {primaryActiveRec.targetLabel} ·{' '}
+              {primaryActiveRec.status === 'awaiting_consent'
+                ? '等待目标终端允许'
+                : primaryActiveRec.status === 'uploading'
+                  ? '正在上传'
+                  : primaryActiveRec.status === 'processing'
+                    ? '正在导出视频'
+                    : `录制中 ${formatTimecode(primaryActiveRecElapsed)}`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenRecordings && (
+              <button
+                type="button"
+                onClick={onOpenRecordings}
+                className="h-6 px-2 rounded bg-white/15 hover:bg-white/25 text-xs font-medium whitespace-nowrap cursor-pointer"
+              >
+                详情
+              </button>
+            )}
+            {onStopRecording &&
+              (primaryActiveRec.status === 'recording' ||
+                primaryActiveRec.status === 'awaiting_consent') && (
+                <button
+                  type="button"
+                  onClick={() => onStopRecording(primaryActiveRec.id)}
+                  className="h-6 px-2 rounded bg-white text-[#DC2626] text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  <span>{primaryActiveRec.status === 'awaiting_consent' ? '取消' : '停止'}</span>
+                </button>
+              )}
+          </div>
+        </div>
+      )}
 
       {/* Main Content: Monitors + Remote Deck + Cue List */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_320px] overflow-hidden">
@@ -558,7 +659,7 @@ export function LiveControlPage({
                   className="h-9 px-4 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-                  <span>{isPlaying ? '暂停' : '开始放映'}</span>
+                  <span>{isPlaying ? '暂停' : '开始演播'}</span>
                 </button>
 
                 <button

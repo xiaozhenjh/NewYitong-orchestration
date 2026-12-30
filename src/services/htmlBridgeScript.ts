@@ -598,7 +598,7 @@ export function buildHtmlBridgeInlineScript(options: HtmlBridgeInjectOptions = {
   }
 
   var api = {
-    version: '1.3.31',
+    version: '1.3.35',
     get mode() { return inIframe ? 'iframe' : 'standalone'; },
     ready: function() {
       if (isReady) return Promise.resolve(getPublicState());

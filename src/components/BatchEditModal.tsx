@@ -9,6 +9,7 @@ interface BatchEditModalProps {
   onClose: () => void;
   onApplyTransition: (type: TransitionType, duration: number) => void;
   onApplyVolume: (volume: number) => void;
+  onApplyAutoNext?: (autoNext: boolean) => void;
   onBatchDelete: () => void;
 }
 
@@ -19,6 +20,7 @@ export function BatchEditModal({
   onClose,
   onApplyTransition,
   onApplyVolume,
+  onApplyAutoNext,
   onBatchDelete,
 }: BatchEditModalProps) {
   const [transitionType, setTransitionType] = useState<TransitionType>(defaults.transitionType);
@@ -98,6 +100,38 @@ export function BatchEditModal({
             </button>
           </div>
         </div>
+
+        {onApplyAutoNext && (
+          <div className="border-t border-[#E2E8F0] dark:border-[#2D3542] pt-4 space-y-2.5">
+            <div className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+              切换方式
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={selectedCount === 0}
+                onClick={() => {
+                  onApplyAutoNext(false);
+                  onClose();
+                }}
+                className="h-9 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+              >
+                设为不自动切换
+              </button>
+              <button
+                type="button"
+                disabled={selectedCount === 0}
+                onClick={() => {
+                  onApplyAutoNext(true);
+                  onClose();
+                }}
+                className="h-9 px-3 rounded border border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832] disabled:opacity-40 text-xs font-medium whitespace-nowrap cursor-pointer"
+              >
+                设为自动下一项
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="border-t border-[#E2E8F0] dark:border-[#2D3542] pt-4 flex items-center justify-between">
           <button

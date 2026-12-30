@@ -15,6 +15,7 @@ import {
   GlobalDefaults,
   LyricSong,
   ProgramItem,
+  Project,
   RehearsalLogEntry,
   createId,
   formatTimecode,
@@ -25,6 +26,7 @@ import {
 } from '../types/program';
 import { subscribeLyricSongs } from '../services/lyricStore';
 import { sharedLyricFollowEngine } from '../services/lyricFollowEngine';
+import { warmProjectsMediaInBackground } from '../services/screenCacheManager';
 import { MediaStage } from './MediaStage';
 
 interface RehearsalPageProps {
@@ -53,6 +55,30 @@ export function RehearsalPage({
   const itemStartPerfRef = useRef<number>(Date.now());
 
   useEffect(() => subscribeLyricSongs(setLyricSongs), []);
+
+  const itemsStamp = items.map((it) => it.id).join('|');
+  useEffect(() => {
+    if (items.length === 0) return;
+    const controller = new AbortController();
+    const virtualProject: Project = {
+      id: 'rehearsal_warmup',
+      name: '彩排方案',
+      versionTag: 'rehearsal',
+      notes: '',
+      createdAt: '',
+      updatedAt: '',
+      defaults,
+      items,
+    };
+    void warmProjectsMediaInBackground(
+      [virtualProject],
+      [],
+      '',
+      controller.signal,
+      lyricSongs
+    );
+    return () => controller.abort();
+  }, [itemsStamp, lyricSongs.length]);
 
   const currentItem: ProgramItem | null =
     items.length > 0 && currentIndex >= 0 && currentIndex < items.length
@@ -138,14 +164,14 @@ export function RehearsalPage({
     }
   };
 
-  // Auto countdown for image / ppt / blank items (skip manual HTML cues unless autoNext is set)
+  // Auto countdown for image / ppt / blank items (skip cues configured with autoNext === false)
   useEffect(() => {
     if (
       !isPlaying ||
       !autoAdvance ||
       globalFallback ||
       !currentItem ||
-      (currentItem.type === 'html' && !currentItem.autoNext) ||
+      !currentItem.autoNext ||
       hasTimedDriver
     ) {
       return;
@@ -167,7 +193,17 @@ export function RehearsalPage({
       });
     }, 100);
     return () => window.clearInterval(timer);
-  }, [isPlaying, autoAdvance, globalFallback, currentItem?.id, hasTimedDriver, currentIndex, items.length]);
+  }, [
+    isPlaying,
+    autoAdvance,
+    globalFallback,
+    currentItem?.id,
+    currentItem?.autoNext,
+    currentItem?.duration,
+    hasTimedDriver,
+    currentIndex,
+    items.length,
+  ]);
 
   // Keyboard shortcuts
   useEffect(() => {

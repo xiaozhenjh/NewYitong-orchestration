@@ -13,6 +13,9 @@ import {
   NodeComputeCapability,
   PeerInfo,
   Project,
+  RecordingCommandEvent,
+  RecordingFormat,
+  RecordingSession,
   ScreenAudioRoute,
   ScreenRuntimeReport,
   StandbyConfig,
@@ -228,8 +231,11 @@ export async function uploadMediaToServer(
   blob: Blob,
   fileName: string
 ): Promise<boolean> {
-  const base = normalizeServerUrl(serverUrl);
-  if (!base) return false;
+  const rawBase = serverUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+  const base = normalizeServerUrl(rawBase);
+  if (!base || !mediaId) return false;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 60000);
   try {
     const resp = await fetch(`${base}/api/media/upload`, {
       method: 'POST',
@@ -240,10 +246,13 @@ export async function uploadMediaToServer(
         'X-Client-Id': getOrCreateClientId(),
       },
       body: blob,
+      signal: controller.signal,
     });
     return resp.ok;
   } catch {
     return false;
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
@@ -328,6 +337,15 @@ export class XinyitongSyncClient {
   private mediaPingTimer: number | null = null;
   private mediaPingActivePeers = new Set<string>();
   private iceRestartTimers = new Map<string, number>();
+  private recordings: RecordingSession[] = [];
+  private recordingsListeners = new Set<(list: RecordingSession[]) => void>();
+  private recordCommandListeners = new Set<(ev: RecordingCommandEvent) => void>();
+  private recordingErrorListeners = new Set<(error: string) => void>();
+  private recordingArmed = false;
+  private mediaAvailableListeners = new Set<(mediaId: string, fileName: string) => void>();
+  private mediaRequestCooldown = new Map<string, number>();
+  private mediaFulfillCooldown = new Map<string, number>();
+  private reconcileInFlight = false;
 
   constructor() {
     this.setupDeviceChangeListener();
@@ -546,6 +564,125 @@ export class XinyitongSyncClient {
       outputDeviceId: patch.outputDeviceId,
       outputLabel: patch.outputLabel,
     });
+  }
+
+  getRecordings(): RecordingSession[] {
+    return this.recordings;
+  }
+
+  subscribeRecordings(listener: (list: RecordingSession[]) => void): () => void {
+    this.recordingsListeners.add(listener);
+    listener(this.recordings);
+    return () => {
+      this.recordingsListeners.delete(listener);
+    };
+  }
+
+  subscribeRecordCommand(listener: (ev: RecordingCommandEvent) => void): () => void {
+    this.recordCommandListeners.add(listener);
+    return () => {
+      this.recordCommandListeners.delete(listener);
+    };
+  }
+
+  subscribeRecordingError(listener: (error: string) => void): () => void {
+    this.recordingErrorListeners.add(listener);
+    return () => {
+      this.recordingErrorListeners.delete(listener);
+    };
+  }
+
+  private emitRecordings(): void {
+    const snap = this.recordings.slice();
+    for (const listener of this.recordingsListeners) listener(snap);
+  }
+
+  private upsertRecording(rec: RecordingSession): void {
+    const idx = this.recordings.findIndex((r) => r.id === rec.id);
+    if (idx >= 0) {
+      const next = this.recordings.slice();
+      next[idx] = rec;
+      this.recordings = next;
+    } else {
+      this.recordings = [rec, ...this.recordings];
+    }
+    this.recordings.sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''));
+    this.emitRecordings();
+  }
+
+  setRecordingArmed(armed: boolean): void {
+    this.recordingArmed = armed;
+    this.sendWs({ type: 'node:record_armed', armed });
+  }
+
+  requestRecording(params: {
+    targetClientId: string;
+    format: RecordingFormat;
+    fps: 30 | 60;
+    bitrateMbps: 2.5 | 6 | 10;
+    includeAudio: boolean;
+  }): boolean {
+    return this.sendWs({
+      type: 'record:request',
+      targetClientId: params.targetClientId,
+      format: params.format,
+      fps: params.fps,
+      bitrateMbps: params.bitrateMbps,
+      includeAudio: params.includeAudio,
+    });
+  }
+
+  stopRecording(sessionId: string): boolean {
+    return this.sendWs({ type: 'record:stop', sessionId });
+  }
+
+  rejectRecording(sessionId: string, reason?: string): void {
+    this.sendWs({ type: 'record:reject', sessionId, reason });
+  }
+
+  reportRecordingError(sessionId: string, error: string): void {
+    this.sendWs({ type: 'record:error', sessionId, error });
+  }
+
+  async fetchRecordings(): Promise<RecordingSession[]> {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (!base) return this.recordings;
+    try {
+      const resp = await fetch(`${base}/api/recordings`);
+      if (!resp.ok) return this.recordings;
+      const data = (await resp.json()) as { recordings?: RecordingSession[] };
+      if (Array.isArray(data.recordings)) {
+        this.recordings = data.recordings;
+        this.emitRecordings();
+      }
+      return this.recordings;
+    } catch {
+      return this.recordings;
+    }
+  }
+
+  async deleteRecording(id: string): Promise<boolean> {
+    const base = normalizeServerUrl(this.serverUrl);
+    if (!base) return false;
+    try {
+      const resp = await fetch(`${base}/api/recordings/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      if (resp.ok) {
+        this.recordings = this.recordings.filter((r) => r.id !== id);
+        this.emitRecordings();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  getRecordingFileUrl(id: string, download = false): string {
+    const base = normalizeServerUrl(this.serverUrl);
+    const path = `/api/recordings/file/${encodeURIComponent(id)}${download ? '?download=1' : ''}`;
+    return base ? `${base}${path}` : path;
   }
 
   getScreenReports(): Record<string, ScreenRuntimeReport> {
@@ -1317,6 +1454,10 @@ export class XinyitongSyncClient {
         const snap = { ...this.htmlSharedState };
         for (const listener of this.htmlSharedStateListeners) listener(snap);
       }
+      if (Array.isArray(msg.recordings)) {
+        this.recordings = msg.recordings as RecordingSession[];
+        this.emitRecordings();
+      }
 
       const screenReports =
         msg.screenReports && typeof msg.screenReports === 'object'
@@ -1357,6 +1498,9 @@ export class XinyitongSyncClient {
         this.emitLyricTick(lyricSync);
       }
       this.reconcileRtcPeers(peers);
+      if (this.recordingArmed) {
+        this.sendWs({ type: 'node:record_armed', armed: true });
+      }
       if (bluetoothTransport.isConnected()) {
         this.sendBtStateSync();
       }
@@ -1430,6 +1574,39 @@ export class XinyitongSyncClient {
       const route = msg.audioRoute as ScreenAudioRoute;
       this.screenAudioRoutes = { ...this.screenAudioRoutes, [route.clientId]: route };
       for (const listener of this.screenAudioRouteListeners) listener(this.screenAudioRoutes);
+      return;
+    }
+
+    if (type === 'recording:updated' && msg.recording && typeof msg.recording === 'object') {
+      this.upsertRecording(msg.recording as RecordingSession);
+      return;
+    }
+
+    if (type === 'recording:list' && Array.isArray(msg.recordings)) {
+      this.recordings = msg.recordings as RecordingSession[];
+      this.emitRecordings();
+      return;
+    }
+
+    if (type === 'recording:deleted' && typeof msg.id === 'string') {
+      this.recordings = this.recordings.filter((r) => r.id !== msg.id);
+      this.emitRecordings();
+      return;
+    }
+
+    if (type === 'recording:error' && typeof msg.error === 'string') {
+      for (const listener of this.recordingErrorListeners) listener(msg.error);
+      return;
+    }
+
+    if (type === 'record:command' && msg.session && typeof msg.session === 'object') {
+      const action =
+        msg.action === 'stop' || msg.action === 'cancel' ? msg.action : 'start';
+      const ev: RecordingCommandEvent = {
+        action,
+        session: msg.session as RecordingSession,
+      };
+      for (const listener of this.recordCommandListeners) listener(ev);
       return;
     }
 
@@ -1543,6 +1720,40 @@ export class XinyitongSyncClient {
         ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
       };
       for (const listener of this.htmlCustomEventListeners) listener(ev);
+      return;
+    }
+
+    if (type === 'media:available' && typeof msg.mediaId === 'string') {
+      const mediaId = msg.mediaId;
+      const fileName = typeof msg.fileName === 'string' ? msg.fileName : mediaId;
+      for (const listener of this.mediaAvailableListeners) {
+        try {
+          listener(mediaId, fileName);
+        } catch {
+          // Ignore listener errors
+        }
+      }
+      this.callbacks.onBurstMediaReceived?.(mediaId, fileName);
+      return;
+    }
+
+    if (type === 'media:request' && typeof msg.mediaId === 'string') {
+      const mediaId = msg.mediaId;
+      const now = Date.now();
+      const lastSent = this.mediaFulfillCooldown.get(mediaId) || 0;
+      if (now - lastSent < 4000) return;
+      this.mediaFulfillCooldown.set(mediaId, now);
+      void (async () => {
+        try {
+          const rec = await getMediaRecord(mediaId);
+          if (!rec?.blob) return;
+          const fileName = rec.name || (typeof msg.fileName === 'string' ? msg.fileName : mediaId);
+          const mimeType = rec.mimeType || rec.blob.type || 'application/octet-stream';
+          await this.syncRawMediaToServerAndPeers(mediaId, fileName, mimeType, rec.blob);
+        } catch {
+          // Ignore peer fulfill errors
+        }
+      })();
       return;
     }
 
@@ -2264,14 +2475,102 @@ export class XinyitongSyncClient {
     }
   }
 
+  subscribeMediaAvailable(listener: (mediaId: string, fileName: string) => void): () => void {
+    this.mediaAvailableListeners.add(listener);
+    return () => {
+      this.mediaAvailableListeners.delete(listener);
+    };
+  }
+
+  requestMediaFromPeers(mediaId: string, fileName?: string): void {
+    if (!mediaId) return;
+    const now = Date.now();
+    const lastReq = this.mediaRequestCooldown.get(mediaId) || 0;
+    if (now - lastReq < 4000) return;
+    this.mediaRequestCooldown.set(mediaId, now);
+    this.sendWs({
+      type: 'media:request',
+      mediaId,
+      fileName: fileName || mediaId,
+    });
+  }
+
+  async reconcileMissingServerMedia(
+    entries: Array<{ mediaId: string; fileName?: string; mimeType?: string }>
+  ): Promise<number> {
+    if (this.reconcileInFlight || entries.length === 0) return 0;
+    const rawBase = this.serverUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+    const base = normalizeServerUrl(rawBase);
+    if (!base) return 0;
+
+    const dedup = new Map<string, { mediaId: string; fileName?: string; mimeType?: string }>();
+    for (const e of entries) {
+      if (e.mediaId && !dedup.has(e.mediaId)) dedup.set(e.mediaId, e);
+    }
+    const list = Array.from(dedup.values());
+    if (list.length === 0) return 0;
+
+    this.reconcileInFlight = true;
+    let uploaded = 0;
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 8000);
+      let checkData: { results?: Record<string, { existsSameId?: boolean }> } | null = null;
+      try {
+        const resp = await fetch(`${base}/api/media/check-batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: list.map((e) => ({ id: e.mediaId })) }),
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          checkData = (await resp.json()) as {
+            results?: Record<string, { existsSameId?: boolean }>;
+          };
+        }
+      } finally {
+        window.clearTimeout(timer);
+      }
+
+      if (!checkData?.results) return 0;
+      for (const entry of list) {
+        if (checkData.results[entry.mediaId]?.existsSameId) continue;
+        const rec = await getMediaRecord(entry.mediaId);
+        if (!rec?.blob) continue;
+        const ok = await uploadMediaToServer(
+          base,
+          entry.mediaId,
+          rec.blob,
+          entry.fileName || rec.name || entry.mediaId
+        );
+        if (ok) {
+          uploaded += 1;
+          void this.broadcastBurstBlob(
+            entry.mediaId,
+            entry.fileName || rec.name || entry.mediaId,
+            rec.mimeType || entry.mimeType || rec.blob.type || 'application/octet-stream',
+            rec.blob
+          );
+        }
+      }
+    } catch {
+      // Ignore transient reconciliation failures
+    } finally {
+      this.reconcileInFlight = false;
+    }
+    return uploaded;
+  }
+
   async syncRawMediaToServerAndPeers(
     mediaId: string,
     fileName: string,
     mimeType: string,
     blob: Blob
   ): Promise<void> {
-    const uploadPromise = this.serverUrl
-      ? uploadMediaToServer(this.serverUrl, mediaId, blob, fileName)
+    const effectiveBase =
+      this.serverUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+    const uploadPromise = effectiveBase
+      ? uploadMediaToServer(effectiveBase, mediaId, blob, fileName)
       : Promise.resolve(false);
 
     const p2pPromise = this.broadcastBurstBlob(

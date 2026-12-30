@@ -33,7 +33,7 @@ function readCurrentVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.3.31';
+  return '1.3.35';
 }
 
 const SERVER_VERSION = readCurrentVersion();
@@ -197,6 +197,45 @@ interface ClientConn {
   connectedAt: string;
   capabilities?: NodeComputeCapability;
   deviceSnapshot?: ServerDeviceSnapshot;
+  recordingArmed?: boolean;
+}
+
+type ServerRecordingStatus =
+  | 'awaiting_consent'
+  | 'recording'
+  | 'uploading'
+  | 'processing'
+  | 'ready'
+  | 'rejected'
+  | 'failed';
+
+type ServerRecordingFormat = 'auto' | 'mp4' | 'webm';
+
+interface ServerRecordingSession {
+  id: string;
+  targetClientId: string;
+  targetMode: AppMode;
+  targetLabel: string;
+  requestedByClientId: string;
+  requestedByLabel: string;
+  format: ServerRecordingFormat;
+  fps: 30 | 60;
+  bitrateMbps: 2.5 | 6 | 10;
+  includeAudio: boolean;
+  status: ServerRecordingStatus;
+  startedAt: string;
+  recordingStartedAt?: string;
+  stoppedAt?: string;
+  durationSec: number;
+  sizeBytes: number;
+  mimeType: string;
+  rawMimeType?: string;
+  fileName: string;
+  fileExt: 'mp4' | 'webm';
+  fileUrl?: string;
+  error?: string;
+  updatedAt: string;
+  storedFileName?: string;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -210,6 +249,7 @@ const UPDATE_DIR = path.resolve(DATA_DIR, 'updates');
 const HTML_BUNDLES_DIR = path.resolve(DATA_DIR, 'html-bundles');
 const MODELS_DIR = path.resolve(DATA_DIR, 'models');
 const TASK_RELAY_DIR = path.resolve(DATA_DIR, 'task-relay');
+const RECORDINGS_DIR = path.resolve(DATA_DIR, 'recordings');
 
 function resolveOrtWasmDir(): string {
   const candidates = [
@@ -245,6 +285,7 @@ const LIVE_FILE = path.join(DATA_DIR, 'live.json');
 const UPDATE_CONFIG_FILE = path.join(DATA_DIR, 'update-config.json');
 const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 const HTML_SERVICES_FILE = path.join(DATA_DIR, 'html-services.json');
+const RECORDINGS_INDEX_FILE = path.join(DATA_DIR, 'recordings-index.json');
 
 interface ServerHtmlServiceRecord {
   serviceId: string;
@@ -444,6 +485,7 @@ function ensureDirs(): void {
   fs.mkdirSync(HTML_BUNDLES_DIR, { recursive: true });
   fs.mkdirSync(MODELS_DIR, { recursive: true });
   fs.mkdirSync(TASK_RELAY_DIR, { recursive: true });
+  fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -1539,6 +1581,7 @@ function getPeerList() {
     capabilities: c.capabilities,
     deviceSnapshot: c.deviceSnapshot,
     audioRoute: screenAudioRoutesByClient.get(c.clientId),
+    recordingArmed: Boolean(c.recordingArmed),
   }));
 }
 
@@ -2583,7 +2626,7 @@ async function startServer() {
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id, X-Model-Purpose, X-Upload-Id, X-Offset, X-Task-Id, X-Service-Name, X-Service-Slug, X-Service-Mode, X-Service-Port, X-Enable-Hooks'
+      'Content-Type, Range, X-Media-Id, X-Bundle-Id, X-File-Name, X-Client-Id, X-Model-Purpose, X-Upload-Id, X-Offset, X-Task-Id, X-Service-Name, X-Service-Slug, X-Service-Mode, X-Service-Port, X-Enable-Hooks, X-Duration-Sec, X-Mime-Type, X-Recording-Id'
     );
     res.setHeader(
       'Access-Control-Expose-Headers',
@@ -3199,6 +3242,13 @@ try {
       };
       store.mediaFiles[mediaId] = newMeta;
       writeJsonAtomic(MEDIA_INDEX_FILE, store.mediaFiles);
+      broadcast({
+        type: 'media:available',
+        mediaId,
+        fileName,
+        mimeType: resolvedMime,
+        sizeBytes: totalBytes,
+      });
       res.json({
         ok: true,
         mediaId,
@@ -3397,35 +3447,54 @@ try {
       return;
     }
 
-    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
-      targetPath = path.join(targetPath, 'index.html');
-    }
-
-    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+    try {
+      if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+        targetPath = path.join(targetPath, 'index.html');
+      }
+      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+        res.status(404).send('Asset not found');
+        return;
+      }
+    } catch {
       res.status(404).send('Asset not found');
       return;
     }
 
     const mime = resolveMediaMime(targetPath);
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', /\.html?$/i.test(targetPath) ? 'no-cache' : 'public, max-age=3600');
+      res.status(200).end();
+      return;
+    }
     if (
       /\.html?$/i.test(targetPath) &&
       String(req.query.xytHooks || '') === '1'
     ) {
-      const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
-      const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).split(',')[0].trim();
-      const htmlText = fs.readFileSync(targetPath, 'utf8');
-      const injected = injectBridgeSdkIntoHtml(htmlText, {
-        serverBaseUrl: `${protoHeader}://${hostHeader}`,
-        enableHooks: true,
-      });
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.send(injected);
+      try {
+        const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+        const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).split(',')[0].trim();
+        const htmlText = fs.readFileSync(targetPath, 'utf8');
+        const injected = injectBridgeSdkIntoHtml(htmlText, {
+          serverBaseUrl: `${protoHeader}://${hostHeader}`,
+          enableHooks: true,
+        });
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(injected);
+      } catch {
+        res.status(500).send('Failed to read HTML asset');
+      }
       return;
     }
     res.setHeader('Content-Type', mime);
     res.setHeader('Cache-Control', 'public, max-age=3600');
-    fs.createReadStream(targetPath).pipe(res);
+    const stream = fs.createReadStream(targetPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(404).send('Asset not found');
+      else res.end();
+    });
+    stream.pipe(res);
   });
 
   // --- HTML Service Registry (/h/:slug + optional dedicated port) ---
@@ -3487,32 +3556,51 @@ try {
       return;
     }
 
-    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
-      targetPath = path.join(targetPath, 'index.html');
-    }
-
-    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+    try {
+      if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+        targetPath = path.join(targetPath, 'index.html');
+      }
+      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+        res.status(404).send('File not found');
+        return;
+      }
+    } catch {
       res.status(404).send('File not found');
       return;
     }
 
     const isHtmlDoc = /\.html?$/i.test(targetPath);
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Type', resolveMediaMime(targetPath));
+      res.setHeader('Cache-Control', isHtmlDoc ? 'no-cache' : 'public, max-age=3600');
+      res.status(200).end();
+      return;
+    }
     if (isHtmlDoc && options.enableHooks) {
-      const rawHtml = fs.readFileSync(targetPath, 'utf8');
-      const injected = injectBridgeSdkIntoHtml(rawHtml, {
-        slug: options.slug,
-        serverBaseUrl: options.mainServerOrigin,
-        enableHooks: true,
-      });
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.send(injected);
+      try {
+        const rawHtml = fs.readFileSync(targetPath, 'utf8');
+        const injected = injectBridgeSdkIntoHtml(rawHtml, {
+          slug: options.slug,
+          serverBaseUrl: options.mainServerOrigin,
+          enableHooks: true,
+        });
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(injected);
+      } catch {
+        res.status(500).send('Failed to read HTML file');
+      }
       return;
     }
 
     res.setHeader('Content-Type', resolveMediaMime(targetPath));
     res.setHeader('Cache-Control', isHtmlDoc ? 'no-cache' : 'public, max-age=3600');
-    fs.createReadStream(targetPath).pipe(res);
+    const stream = fs.createReadStream(targetPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(404).send('File not found');
+      else res.end();
+    });
+    stream.pipe(res);
   };
 
   const stopDedicatedHtmlPort = async (bundleId: string): Promise<void> => {
@@ -5231,6 +5319,560 @@ try {
     res.json({ ok: true, liveState: next });
   });
 
+  // ---- Screen & Remote Recording API ----
+  const recordings: ServerRecordingSession[] = (() => {
+    const raw = readJsonSafe<ServerRecordingSession[]>(RECORDINGS_INDEX_FILE, []);
+    if (!Array.isArray(raw)) return [];
+    let dirty = false;
+    const nowIso = new Date().toISOString();
+    const cleaned = raw.map((r) => {
+      if (
+        r.status === 'awaiting_consent' ||
+        r.status === 'recording' ||
+        r.status === 'uploading' ||
+        r.status === 'processing'
+      ) {
+        dirty = true;
+        return {
+          ...r,
+          status: 'failed' as const,
+          error: '服务重启中断',
+          updatedAt: nowIso,
+        };
+      }
+      return r;
+    });
+    if (dirty) {
+      writeJsonAtomic(RECORDINGS_INDEX_FILE, cleaned);
+    }
+    return cleaned;
+  })();
+
+  const recordingBroadcastTs = new Map<string, number>();
+
+  function persistRecordings(): void {
+    writeJsonAtomic(RECORDINGS_INDEX_FILE, recordings.slice(0, 200));
+  }
+
+  function sanitizeRecordingSessionForPublic(r: ServerRecordingSession) {
+    const { storedFileName: _ignored, ...pub } = r;
+    return pub;
+  }
+
+  function getPublicRecordingsList() {
+    return recordings
+      .slice()
+      .sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''))
+      .map(sanitizeRecordingSessionForPublic);
+  }
+
+  function emitRecordingUpdated(rec: ServerRecordingSession, force = false): void {
+    const now = Date.now();
+    const last = recordingBroadcastTs.get(rec.id) || 0;
+    if (!force && now - last < 900) return;
+    recordingBroadcastTs.set(rec.id, now);
+    broadcast({
+      type: 'recording:updated',
+      recording: sanitizeRecordingSessionForPublic(rec),
+    });
+  }
+
+  function buildRecordingFileName(targetLabel: string, ext: 'mp4' | 'webm', d = new Date()): string {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const safeLabel =
+      String(targetLabel || '屏幕')
+        .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+        .trim()
+        .slice(0, 32) || '屏幕';
+    return `${safeLabel}-${stamp}.${ext}`;
+  }
+
+  function resolveRecordingPartPath(id: string): string | null {
+    const safeId = sanitizeMediaId(id);
+    if (!safeId) return null;
+    return resolveSafePathInDir(RECORDINGS_DIR, `.rec-${safeId}.part`);
+  }
+
+  function resolveRecordingStoredPath(storedName: string): string | null {
+    if (!storedName) return null;
+    return resolveSafePathInDir(RECORDINGS_DIR, storedName);
+  }
+
+  function checkFfmpegAvailable(): boolean {
+    try {
+      const r = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+      return r.status === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  const HAS_FFMPEG = checkFfmpegAvailable();
+
+  function runFfmpeg(args: string[]): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderrTail = '';
+      proc.stderr.on('data', (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+      });
+      proc.on('error', (err) => reject(err));
+      proc.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(stderrTail.trim() || `ffmpeg exited ${code}`));
+      });
+    });
+  }
+
+  async function finalizeRecordingFile(rec: ServerRecordingSession): Promise<void> {
+    const partPath = resolveRecordingPartPath(rec.id);
+    if (!partPath || !fs.existsSync(partPath)) {
+      rec.status = 'failed';
+      rec.error = '未收到录制数据';
+      rec.updatedAt = new Date().toISOString();
+      persistRecordings();
+      emitRecordingUpdated(rec, true);
+      return;
+    }
+
+    const partStat = fs.statSync(partPath);
+    if (partStat.size < 256) {
+      try {
+        fs.unlinkSync(partPath);
+      } catch {
+        // Ignore cleanup
+      }
+      rec.status = 'failed';
+      rec.error = '录制文件为空';
+      rec.updatedAt = new Date().toISOString();
+      persistRecordings();
+      emitRecordingUpdated(rec, true);
+      return;
+    }
+
+    const rawMime = (rec.rawMimeType || '').toLowerCase();
+    const rawIsMp4 = rawMime.includes('mp4');
+    const rawExt: 'mp4' | 'webm' = rawIsMp4 ? 'mp4' : 'webm';
+    const wantMp4 = rec.format === 'mp4' || (rec.format === 'auto' && rawIsMp4);
+    const targetExt: 'mp4' | 'webm' = wantMp4 ? 'mp4' : 'webm';
+
+    rec.status = 'processing';
+    rec.sizeBytes = partStat.size;
+    rec.updatedAt = new Date().toISOString();
+    emitRecordingUpdated(rec, true);
+
+    const outStored = `rec-${rec.id}.${targetExt}`;
+    const outPath = resolveRecordingStoredPath(outStored);
+    if (!outPath) {
+      rec.status = 'failed';
+      rec.error = '输出路径无效';
+      rec.updatedAt = new Date().toISOString();
+      persistRecordings();
+      emitRecordingUpdated(rec, true);
+      return;
+    }
+
+    let finalExt: 'mp4' | 'webm' = targetExt;
+    let finalStored = outStored;
+    let finalPath = outPath;
+
+    try {
+      if (HAS_FFMPEG) {
+        if (targetExt === 'mp4' && !rawIsMp4) {
+          // Convert WebM recording to universal H.264/AAC MP4 with faststart
+          await runFfmpeg([
+            '-y',
+            '-i',
+            partPath,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '22',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '128k',
+            '-movflags',
+            '+faststart',
+            outPath,
+          ]);
+        } else if (targetExt === 'mp4' && rawIsMp4) {
+          await runFfmpeg([
+            '-y',
+            '-i',
+            partPath,
+            '-c',
+            'copy',
+            '-movflags',
+            '+faststart',
+            outPath,
+          ]);
+        } else {
+          // Remux WebM to write duration/cues header for proper seeking
+          await runFfmpeg(['-y', '-i', partPath, '-c', 'copy', outPath]);
+        }
+        try {
+          fs.unlinkSync(partPath);
+        } catch {
+          // Ignore cleanup
+        }
+      } else {
+        // No ffmpeg: keep original container directly
+        finalExt = rawExt;
+        finalStored = `rec-${rec.id}.${finalExt}`;
+        finalPath = resolveRecordingStoredPath(finalStored) || outPath;
+        fs.renameSync(partPath, finalPath);
+      }
+    } catch {
+      // Fallback: try video-only remux if audio stream caused error, or preserve raw file
+      let recovered = false;
+      if (HAS_FFMPEG && targetExt === 'mp4' && !rawIsMp4) {
+        try {
+          await runFfmpeg([
+            '-y',
+            '-i',
+            partPath,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '22',
+            '-pix_fmt',
+            'yuv420p',
+            '-an',
+            '-movflags',
+            '+faststart',
+            outPath,
+          ]);
+          try {
+            fs.unlinkSync(partPath);
+          } catch {
+            // Ignore
+          }
+          recovered = true;
+        } catch {
+          recovered = false;
+        }
+      }
+      if (!recovered) {
+        finalExt = rawExt;
+        finalStored = `rec-${rec.id}.${finalExt}`;
+        finalPath = resolveRecordingStoredPath(finalStored) || outPath;
+        try {
+          if (fs.existsSync(partPath)) {
+            fs.renameSync(partPath, finalPath);
+            recovered = true;
+          }
+        } catch {
+          recovered = false;
+        }
+      }
+      if (!recovered) {
+        rec.status = 'failed';
+        rec.error = '视频封装失败';
+        rec.updatedAt = new Date().toISOString();
+        persistRecordings();
+        emitRecordingUpdated(rec, true);
+        return;
+      }
+    }
+
+    const finalStat = fs.existsSync(finalPath) ? fs.statSync(finalPath) : null;
+    if (!finalStat || finalStat.size < 256) {
+      rec.status = 'failed';
+      rec.error = '导出文件损坏';
+      rec.updatedAt = new Date().toISOString();
+      persistRecordings();
+      emitRecordingUpdated(rec, true);
+      return;
+    }
+
+    rec.status = 'ready';
+    rec.fileExt = finalExt;
+    rec.mimeType = finalExt === 'mp4' ? 'video/mp4' : 'video/webm';
+    rec.fileName = buildRecordingFileName(rec.targetLabel, finalExt, new Date(rec.startedAt));
+    rec.storedFileName = finalStored;
+    rec.fileUrl = `/api/recordings/file/${encodeURIComponent(rec.id)}`;
+    rec.sizeBytes = finalStat.size;
+    rec.error = undefined;
+    rec.updatedAt = new Date().toISOString();
+    persistRecordings();
+    emitRecordingUpdated(rec, true);
+    broadcast({ type: 'recording:list', recordings: getPublicRecordingsList() });
+  }
+
+  function createRecordingSessionRecord(params: {
+    targetClientId: string;
+    targetMode: AppMode;
+    targetLabel: string;
+    requestedByClientId: string;
+    requestedByLabel: string;
+    format?: string;
+    fps?: number;
+    bitrateMbps?: number;
+    includeAudio?: boolean;
+    initialStatus?: ServerRecordingStatus;
+    rawMimeType?: string;
+  }): ServerRecordingSession {
+    const id = `rec_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    const format: ServerRecordingFormat =
+      params.format === 'mp4' || params.format === 'webm' ? params.format : 'auto';
+    const fps: 30 | 60 = params.fps === 60 ? 60 : 30;
+    const bitrateMbps: 2.5 | 6 | 10 =
+      params.bitrateMbps === 2.5 || params.bitrateMbps === 10 ? params.bitrateMbps : 6;
+    const ext: 'mp4' | 'webm' = format === 'webm' ? 'webm' : 'mp4';
+    const nowIso = new Date().toISOString();
+    const rec: ServerRecordingSession = {
+      id,
+      targetClientId: params.targetClientId,
+      targetMode: params.targetMode,
+      targetLabel: params.targetLabel,
+      requestedByClientId: params.requestedByClientId,
+      requestedByLabel: params.requestedByLabel,
+      format,
+      fps,
+      bitrateMbps,
+      includeAudio: params.includeAudio !== false,
+      status: params.initialStatus || 'awaiting_consent',
+      startedAt: nowIso,
+      recordingStartedAt: params.initialStatus === 'recording' ? nowIso : undefined,
+      durationSec: 0,
+      sizeBytes: 0,
+      mimeType: ext === 'mp4' ? 'video/mp4' : 'video/webm',
+      rawMimeType: params.rawMimeType,
+      fileName: buildRecordingFileName(params.targetLabel, ext),
+      fileExt: ext,
+      updatedAt: nowIso,
+    };
+    recordings.unshift(rec);
+    persistRecordings();
+    return rec;
+  }
+
+  app.get('/api/recordings', (_req: Request, res: Response) => {
+    res.json({ ok: true, hasFfmpeg: HAS_FFMPEG, recordings: getPublicRecordingsList() });
+  });
+
+  app.post('/api/recordings/local/init', (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const clientId = typeof body.clientId === 'string' ? body.clientId.slice(0, 64) : 'local';
+    const targetLabel =
+      typeof body.targetLabel === 'string' && body.targetLabel.trim()
+        ? body.targetLabel.trim().slice(0, 48)
+        : '本机窗口';
+    const rawMimeType =
+      typeof body.rawMimeType === 'string' ? body.rawMimeType.slice(0, 120) : 'video/webm';
+    const rec = createRecordingSessionRecord({
+      targetClientId: clientId,
+      targetMode: 'director',
+      targetLabel,
+      requestedByClientId: clientId,
+      requestedByLabel: '导播台',
+      format: typeof body.format === 'string' ? body.format : 'mp4',
+      fps: typeof body.fps === 'number' ? body.fps : 30,
+      bitrateMbps: typeof body.bitrateMbps === 'number' ? body.bitrateMbps : 6,
+      includeAudio: body.includeAudio !== false,
+      initialStatus: 'recording',
+      rawMimeType,
+    });
+    const partPath = resolveRecordingPartPath(rec.id);
+    if (partPath) {
+      fs.writeFileSync(partPath, Buffer.alloc(0));
+    }
+    emitRecordingUpdated(rec, true);
+    res.json({ ok: true, recording: sanitizeRecordingSessionForPublic(rec) });
+  });
+
+  app.post('/api/recordings/:id/init', (req: Request, res: Response) => {
+    const id = sanitizeMediaId(String(req.params.id || ''));
+    if (!id) {
+      res.status(400).json({ error: '无效的录制 ID' });
+      return;
+    }
+    const rec = recordings.find((r) => r.id === id);
+    if (!rec) {
+      res.status(404).json({ error: '录制会话不存在' });
+      return;
+    }
+    const rawMimeType =
+      typeof req.body?.rawMimeType === 'string'
+        ? req.body.rawMimeType.slice(0, 120)
+        : rec.rawMimeType || 'video/webm';
+    const partPath = resolveRecordingPartPath(rec.id);
+    if (!partPath) {
+      res.status(400).json({ error: '路径无效' });
+      return;
+    }
+    fs.writeFileSync(partPath, Buffer.alloc(0));
+    const nowIso = new Date().toISOString();
+    rec.rawMimeType = rawMimeType;
+    rec.status = 'recording';
+    rec.recordingStartedAt = nowIso;
+    rec.sizeBytes = 0;
+    rec.durationSec = 0;
+    rec.updatedAt = nowIso;
+    persistRecordings();
+    emitRecordingUpdated(rec, true);
+    res.json({ ok: true, recording: sanitizeRecordingSessionForPublic(rec) });
+  });
+
+  app.put('/api/recordings/:id/chunk', (req: Request, res: Response) => {
+    const id = sanitizeMediaId(String(req.params.id || ''));
+    if (!id) {
+      res.status(400).json({ error: '无效的录制 ID' });
+      return;
+    }
+    const rec = recordings.find((r) => r.id === id);
+    if (!rec) {
+      res.status(404).json({ error: '录制会话不存在' });
+      return;
+    }
+    const partPath = resolveRecordingPartPath(rec.id);
+    if (!partPath) {
+      res.status(400).json({ error: '路径无效' });
+      return;
+    }
+    const durHeader = Number(req.headers['x-duration-sec']);
+    if (Number.isFinite(durHeader) && durHeader >= 0) {
+      rec.durationSec = Math.max(rec.durationSec, durHeader);
+    }
+
+    const MAX_CHUNK_BYTES = 32 * 1024 * 1024;
+    const MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024;
+    const currentSize = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+    let chunkBytes = 0;
+    let aborted = false;
+    const writeStream = fs.createWriteStream(partPath, { flags: 'a' });
+
+    req.on('data', (chunk: Buffer) => {
+      chunkBytes += chunk.length;
+      if (chunkBytes > MAX_CHUNK_BYTES || currentSize + chunkBytes > MAX_TOTAL_BYTES) {
+        aborted = true;
+        writeStream.destroy();
+        if (!res.headersSent) {
+          res.status(413).json({ error: '录制文件超出容量上限' });
+        }
+      }
+    });
+
+    req.pipe(writeStream);
+    writeStream.on('finish', () => {
+      if (aborted) return;
+      const newSize = fs.existsSync(partPath) ? fs.statSync(partPath).size : currentSize + chunkBytes;
+      rec.sizeBytes = newSize;
+      rec.updatedAt = new Date().toISOString();
+      emitRecordingUpdated(rec, false);
+      res.json({ ok: true, id: rec.id, sizeBytes: newSize, durationSec: rec.durationSec });
+    });
+    writeStream.on('error', () => {
+      if (!aborted && !res.headersSent) {
+        res.status(500).json({ error: '写入录制分片失败' });
+      }
+    });
+  });
+
+  app.post('/api/recordings/:id/complete', (req: Request, res: Response) => {
+    const id = sanitizeMediaId(String(req.params.id || ''));
+    if (!id) {
+      res.status(400).json({ error: '无效的录制 ID' });
+      return;
+    }
+    const rec = recordings.find((r) => r.id === id);
+    if (!rec) {
+      res.status(404).json({ error: '录制会话不存在' });
+      return;
+    }
+    if (rec.status === 'ready' || rec.status === 'processing') {
+      res.json({ ok: true, recording: sanitizeRecordingSessionForPublic(rec) });
+      return;
+    }
+    const durationSec = Number(req.body?.durationSec);
+    if (Number.isFinite(durationSec) && durationSec >= 0) {
+      rec.durationSec = Math.max(rec.durationSec, durationSec);
+    }
+    if (typeof req.body?.rawMimeType === 'string' && req.body.rawMimeType.trim()) {
+      rec.rawMimeType = req.body.rawMimeType.slice(0, 120);
+    }
+    rec.stoppedAt = new Date().toISOString();
+    rec.status = 'uploading';
+    rec.updatedAt = rec.stoppedAt;
+    emitRecordingUpdated(rec, true);
+    res.json({ ok: true, recording: sanitizeRecordingSessionForPublic(rec) });
+    void finalizeRecordingFile(rec);
+  });
+
+  const handleRecordingServe = (req: Request, res: Response) => {
+    const id = sanitizeMediaId(String(req.params.id || ''));
+    if (!id) {
+      res.status(400).json({ error: '无效的录制 ID' });
+      return;
+    }
+    const rec = recordings.find((r) => r.id === id);
+    if (!rec || rec.status !== 'ready' || !rec.storedFileName) {
+      res.status(404).json({ error: '录制文件不存在' });
+      return;
+    }
+    const filePath = resolveRecordingStoredPath(rec.storedFileName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: '录制文件已丢失' });
+      return;
+    }
+    if (req.query.download === '1' || req.query.download === 'true') {
+      const encoded = encodeURIComponent(rec.fileName);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="recording.${rec.fileExt}"; filename*=UTF-8''${encoded}`
+      );
+    }
+    streamFileWithRange(req, res, filePath, rec.mimeType || 'video/mp4');
+  };
+
+  app.head('/api/recordings/file/:id', handleRecordingServe);
+  app.get('/api/recordings/file/:id', handleRecordingServe);
+
+  app.delete('/api/recordings/:id', (req: Request, res: Response) => {
+    const id = sanitizeMediaId(String(req.params.id || ''));
+    if (!id) {
+      res.status(400).json({ error: '无效的录制 ID' });
+      return;
+    }
+    const idx = recordings.findIndex((r) => r.id === id);
+    if (idx < 0) {
+      res.status(404).json({ error: '录制记录不存在' });
+      return;
+    }
+    const [removed] = recordings.splice(idx, 1);
+    const partPath = resolveRecordingPartPath(removed.id);
+    if (partPath && fs.existsSync(partPath)) {
+      try {
+        fs.unlinkSync(partPath);
+      } catch {
+        // Ignore cleanup
+      }
+    }
+    if (removed.storedFileName) {
+      const storedPath = resolveRecordingStoredPath(removed.storedFileName);
+      if (storedPath && fs.existsSync(storedPath)) {
+        try {
+          fs.unlinkSync(storedPath);
+        } catch {
+          // Ignore cleanup
+        }
+      }
+    }
+    recordingBroadcastTs.delete(removed.id);
+    persistRecordings();
+    broadcast({ type: 'recording:deleted', id: removed.id });
+    broadcast({ type: 'recording:list', recordings: getPublicRecordingsList() });
+    res.json({ ok: true, id: removed.id });
+  });
+
   let restartScheduled = false;
   function triggerServerRestart(targetVersion?: string) {
     if (restartScheduled) return;
@@ -5787,6 +6429,7 @@ try {
           screenReports: getScreenReportsRecord(),
           screenAudioRoutes: getScreenAudioRoutesRecord(),
           htmlSharedState,
+          recordings: getPublicRecordingsList(),
         });
         broadcast({ type: 'peers:update', peers: getPeerList() });
         return;
@@ -6106,6 +6749,147 @@ try {
           audioRoute: nextRoute,
         });
         broadcast({ type: 'peers:update', peers: getPeerList() });
+        return;
+      }
+
+      if (type === 'node:record_armed') {
+        conn.recordingArmed = Boolean(msg.armed);
+        broadcast({ type: 'peers:update', peers: getPeerList() });
+        return;
+      }
+
+      if (type === 'record:request' && typeof msg.targetClientId === 'string') {
+        const targetId = msg.targetClientId.slice(0, 64);
+        const targetConn = findConnByClientId(targetId);
+        if (!targetConn) {
+          sendWs(ws, {
+            type: 'recording:error',
+            error: '目标终端已离线',
+          });
+          return;
+        }
+        const existing = recordings.find(
+          (r) =>
+            r.targetClientId === targetId &&
+            (r.status === 'awaiting_consent' || r.status === 'recording')
+        );
+        if (existing) {
+          emitRecordingUpdated(existing, true);
+          return;
+        }
+        const rec = createRecordingSessionRecord({
+          targetClientId: targetConn.clientId,
+          targetMode: targetConn.mode,
+          targetLabel: targetConn.label,
+          requestedByClientId: conn.clientId,
+          requestedByLabel: conn.label,
+          format: typeof msg.format === 'string' ? msg.format : 'mp4',
+          fps: typeof msg.fps === 'number' ? msg.fps : 30,
+          bitrateMbps: typeof msg.bitrateMbps === 'number' ? msg.bitrateMbps : 6,
+          includeAudio: msg.includeAudio !== false,
+          initialStatus: 'awaiting_consent',
+        });
+        emitRecordingUpdated(rec, true);
+        sendToClientId(targetId, {
+          type: 'record:command',
+          action: 'start',
+          session: sanitizeRecordingSessionForPublic(rec),
+        });
+        return;
+      }
+
+      if (type === 'record:stop' && typeof msg.sessionId === 'string') {
+        const rec = recordings.find((r) => r.id === msg.sessionId);
+        if (!rec) return;
+        if (rec.status === 'awaiting_consent') {
+          rec.status = 'rejected';
+          rec.error = '已取消录制请求';
+          rec.stoppedAt = new Date().toISOString();
+          rec.updatedAt = rec.stoppedAt;
+          persistRecordings();
+          emitRecordingUpdated(rec, true);
+          sendToClientId(rec.targetClientId, {
+            type: 'record:command',
+            action: 'cancel',
+            session: sanitizeRecordingSessionForPublic(rec),
+          });
+        } else if (rec.status === 'recording') {
+          rec.status = 'uploading';
+          rec.stoppedAt = new Date().toISOString();
+          rec.updatedAt = rec.stoppedAt;
+          emitRecordingUpdated(rec, true);
+          sendToClientId(rec.targetClientId, {
+            type: 'record:command',
+            action: 'stop',
+            session: sanitizeRecordingSessionForPublic(rec),
+          });
+        }
+        return;
+      }
+
+      if (type === 'record:reject' && typeof msg.sessionId === 'string') {
+        const rec = recordings.find((r) => r.id === msg.sessionId);
+        if (!rec) return;
+        if (rec.status === 'awaiting_consent' || rec.status === 'recording') {
+          rec.status = 'rejected';
+          rec.error =
+            typeof msg.reason === 'string' && msg.reason.trim()
+              ? msg.reason.trim().slice(0, 80)
+              : '目标终端已拒绝';
+          rec.stoppedAt = new Date().toISOString();
+          rec.updatedAt = rec.stoppedAt;
+          persistRecordings();
+          emitRecordingUpdated(rec, true);
+        }
+        return;
+      }
+
+      if (type === 'record:error' && typeof msg.sessionId === 'string') {
+        const rec = recordings.find((r) => r.id === msg.sessionId);
+        if (!rec) return;
+        if (
+          rec.status === 'awaiting_consent' ||
+          rec.status === 'recording' ||
+          rec.status === 'uploading'
+        ) {
+          rec.status = 'failed';
+          rec.error =
+            typeof msg.error === 'string' && msg.error.trim()
+              ? msg.error.trim().slice(0, 120)
+              : '录制失败';
+          rec.stoppedAt = new Date().toISOString();
+          rec.updatedAt = rec.stoppedAt;
+          persistRecordings();
+          emitRecordingUpdated(rec, true);
+        }
+        return;
+      }
+
+      if (type === 'media:request' && typeof msg.mediaId === 'string') {
+        const mediaId = sanitizeMediaId(msg.mediaId);
+        if (!mediaId) return;
+        const fileName = typeof msg.fileName === 'string' ? msg.fileName.slice(0, 120) : mediaId;
+        const existing = store.mediaFiles[mediaId];
+        const existingPath = existing ? resolveSafeMediaPath(existing.storedName) : null;
+        if (existing && existingPath && fs.existsSync(existingPath)) {
+          sendWs(ws, {
+            type: 'media:available',
+            mediaId,
+            fileName: existing.fileName || fileName,
+            mimeType: resolveMediaMime(existing.storedName, existing.mimeType),
+            sizeBytes: existing.sizeBytes,
+          });
+          return;
+        }
+        broadcast(
+          {
+            type: 'media:request',
+            mediaId,
+            fileName,
+            requestedBy: conn.clientId,
+          },
+          conn.clientId
+        );
         return;
       }
 
@@ -6451,6 +7235,29 @@ try {
       }
       if (tasksChanged) {
         persistTasks();
+      }
+      for (const rec of recordings) {
+        if (rec.targetClientId === conn.clientId) {
+          if (rec.status === 'awaiting_consent') {
+            rec.status = 'failed';
+            rec.error = '目标终端已断开';
+            rec.stoppedAt = nowIso;
+            rec.updatedAt = nowIso;
+            persistRecordings();
+            emitRecordingUpdated(rec, true);
+          } else if (rec.status === 'recording' || rec.status === 'uploading') {
+            rec.stoppedAt = nowIso;
+            rec.updatedAt = nowIso;
+            if (rec.sizeBytes > 1024) {
+              void finalizeRecordingFile(rec);
+            } else {
+              rec.status = 'failed';
+              rec.error = '目标终端已断开';
+              persistRecordings();
+              emitRecordingUpdated(rec, true);
+            }
+          }
+        }
       }
       broadcast({ type: 'peers:update', peers: getPeerList() });
     });

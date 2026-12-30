@@ -26,6 +26,7 @@ import {
 } from '../types/program';
 import {
   fetchAndCacheCompatMedia,
+  getCachedMediaObjectUrlSync,
   getMediaObjectUrl,
   getMediaRecord,
   getMediaServerBaseUrl,
@@ -39,13 +40,20 @@ import { subscribeLyricSongs } from '../services/lyricStore';
 import {
   buildLocalSingleHtmlSrcDoc,
   buildOfflineHtmlBundleSrcDoc,
+  getPreloadedSingleHtmlSrcDocSync,
+  getPreloadedZipSrcDocSync,
   getServerHtmlServiceEntryUrl,
+  invalidateHtmlPreloadCache,
+  isServerHtmlUrlWarmSync,
+  isZipBlob,
+  markServerHtmlUrlWarm,
   normalizeWebUrl,
 } from '../services/htmlBundleHelper';
 import {
   triggerActiveHtmlBeforeExit,
   useHtmlLayerBridgeHost,
 } from '../services/htmlBridgeHost';
+import { syncClient } from '../services/syncClient';
 import { toneGenerator } from '../services/inputSourceStore';
 import {
   StreamTransportState,
@@ -188,6 +196,47 @@ function SmpteBarsPattern() {
   );
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(label));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
 function LayerContent({
   item,
   layer,
@@ -217,16 +266,102 @@ function LayerContent({
   onPptHyperlink,
   onHtmlHostCommand,
 }: LayerRendererProps) {
-  const [url, setUrl] = useState<string | null>(null);
+  const [urlState, setUrlState] = useState<{ mediaId?: string; url: string | null }>(() => ({
+    mediaId: layer.mediaId,
+    url: getCachedMediaObjectUrlSync(layer.mediaId),
+  }));
+  const url =
+    layer.mediaId && urlState.mediaId === layer.mediaId
+      ? urlState.url
+      : getCachedMediaObjectUrlSync(layer.mediaId);
+  const setUrl = (nextUrl: string | null) => {
+    setUrlState({ mediaId: layer.mediaId, url: nextUrl });
+  };
   const [stage, setStage] = useState<VideoRecoveryStage>('default');
   const [adapting, setAdapting] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [deviceTransport, setDeviceTransport] = useState<StreamTransportState>('connecting');
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'error'>('connecting');
   const [streamErrorMsg, setStreamErrorMsg] = useState<string | null>(null);
-  const [htmlFrameSrc, setHtmlFrameSrc] = useState<string | null>(null);
-  const [htmlSrcDoc, setHtmlSrcDoc] = useState<string | null>(null);
+
+  const htmlChannelIdRef = useRef<string>(createId('xyt'));
+
+  const computePreloadedHtmlSync = (): { frameSrc: string | null; srcDoc: string | null } => {
+    if (layer.type !== 'html') return { frameSrc: null, srcDoc: null };
+    const cfg = layer.htmlConfig || { mode: 'url' as const };
+    const enableHooks = cfg.enableHooks !== false;
+    const channelId = htmlChannelIdRef.current;
+    const serverBase =
+      getMediaServerBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : '');
+    const hostingMode = cfg.hostingMode || 'local';
+    const entryPath = cfg.entryPath || 'index.html';
+
+    if (cfg.mode === 'url') {
+      const normalized = normalizeWebUrl(cfg.url || '');
+      if (!normalized) return { frameSrc: null, srcDoc: null };
+      if (enableHooks) {
+        try {
+          const parsed = new URL(normalized);
+          parsed.searchParams.set('xytChannel', channelId);
+          return { frameSrc: parsed.toString(), srcDoc: null };
+        } catch {
+          return { frameSrc: normalized, srcDoc: null };
+        }
+      }
+      return { frameSrc: normalized, srcDoc: null };
+    }
+
+    if (hostingMode === 'server' && cfg.serviceSlug && serverBase) {
+      const probeUrl = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug);
+      if (probeUrl && isServerHtmlUrlWarmSync(probeUrl)) {
+        const svcEntry = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug, {
+          channelId: enableHooks ? channelId : undefined,
+        });
+        if (svcEntry) return { frameSrc: svcEntry, srcDoc: null };
+      }
+    }
+
+    const bundleId = cfg.bundleId || layer.mediaId;
+    if (hostingMode === 'server' && bundleId) {
+      const serverEntryUrl = getServerHtmlBundleEntryUrl(bundleId, entryPath);
+      if (serverEntryUrl && isServerHtmlUrlWarmSync(serverEntryUrl)) {
+        const sep = serverEntryUrl.includes('?') ? '&' : '?';
+        const hookedUrl = enableHooks
+          ? `${serverEntryUrl}${sep}xytHooks=1&xytChannel=${encodeURIComponent(channelId)}`
+          : serverEntryUrl;
+        return { frameSrc: hookedUrl, srcDoc: null };
+      }
+    }
+
+    const candidateIds = Array.from(
+      new Set([layer.mediaId, cfg.bundleId].filter((id): id is string => Boolean(id)))
+    );
+    const bridgeOpts = {
+      channelId: enableHooks ? channelId : undefined,
+      serverBaseUrl: serverBase,
+      slug: cfg.serviceSlug,
+      enableHooks,
+    };
+
+    if (bundleId) {
+      const zipDoc = getPreloadedZipSrcDocSync(bundleId, entryPath, bridgeOpts);
+      if (zipDoc) return { frameSrc: null, srcDoc: zipDoc };
+    }
+    for (const id of candidateIds) {
+      const singleDoc = getPreloadedSingleHtmlSrcDocSync(id, bridgeOpts);
+      if (singleDoc) return { frameSrc: null, srcDoc: singleDoc };
+      const zipDoc = getPreloadedZipSrcDocSync(id, entryPath, bridgeOpts);
+      if (zipDoc) return { frameSrc: null, srcDoc: zipDoc };
+    }
+    return { frameSrc: null, srcDoc: null };
+  };
+
+  const initialHtmlSync = computePreloadedHtmlSync();
+  const [htmlFrameSrc, setHtmlFrameSrc] = useState<string | null>(initialHtmlSync.frameSrc);
+  const [htmlSrcDoc, setHtmlSrcDoc] = useState<string | null>(initialHtmlSync.srcDoc);
   const [htmlError, setHtmlError] = useState<string | null>(null);
+  const [htmlRetrySeq, setHtmlRetrySeq] = useState(0);
+  const [htmlWaitingPeer, setHtmlWaitingPeer] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -234,7 +369,6 @@ function LayerContent({
   const deviceAudioRef = useRef<HTMLAudioElement>(null);
   const streamVideoRef = useRef<HTMLVideoElement>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement>(null);
-  const htmlChannelIdRef = useRef<string>(createId('xyt'));
 
   useHtmlLayerBridgeHost({
     enabled: layer.type === 'html',
@@ -251,26 +385,36 @@ function LayerContent({
     onHtmlHostCommand,
   });
 
-  // 1. Local file resolution (video / image / audio)
+  // 1. Local file resolution (video / image / audio) - synchronous fast-path first
   useEffect(() => {
     let cancelled = false;
-    setUrl(null);
-    setStage('default');
+    setStage(layer.mediaId && isPreferCompat(layer.mediaId) ? 'server_compat' : 'default');
     setAdapting(false);
     if (
       layer.type !== 'video' &&
       layer.type !== 'image' &&
       layer.type !== 'audio'
     ) {
+      setUrlState({ mediaId: layer.mediaId, url: null });
       return;
     }
-    if (!layer.mediaId) return;
+    if (!layer.mediaId) {
+      setUrlState({ mediaId: undefined, url: null });
+      return;
+    }
 
+    const syncUrl = getCachedMediaObjectUrlSync(layer.mediaId);
+    if (syncUrl) {
+      setUrlState({ mediaId: layer.mediaId, url: syncUrl });
+      return;
+    }
+
+    setUrlState({ mediaId: layer.mediaId, url: null });
     (async () => {
       const objUrl = await getMediaObjectUrl(layer.mediaId);
       if (!cancelled) {
         if (objUrl) {
-          setUrl(objUrl);
+          setUrlState({ mediaId: layer.mediaId, url: objUrl });
           if (layer.mediaId && isPreferCompat(layer.mediaId)) {
             setStage('server_compat');
           }
@@ -592,14 +736,80 @@ function LayerContent({
     isPlaying,
   ]);
 
-  // 7. HTML File / ZIP Bundle / Web URL / Server Service resolution
+  // 7. HTML File / ZIP Bundle / Web URL / Server Service resolution (bulletproof with timeouts & peer recovery)
+  const htmlReadyRef = useRef(false);
+  htmlReadyRef.current = Boolean(htmlFrameSrc || htmlSrcDoc !== null);
+
+  useEffect(() => {
+    if (layer.type !== 'html') return;
+    const targetMediaId = layer.mediaId || '';
+    const targetBundleId = layer.htmlConfig?.bundleId || '';
+    if (!targetMediaId && !targetBundleId) return;
+    return syncClient.subscribeMediaAvailable((arrivedId) => {
+      if (
+        !htmlReadyRef.current &&
+        (arrivedId === targetMediaId || arrivedId === targetBundleId)
+      ) {
+        setHtmlRetrySeq((s) => s + 1);
+      }
+    });
+  }, [layer.type, layer.mediaId, layer.htmlConfig?.bundleId]);
+
   useEffect(() => {
     if (layer.type !== 'html') return;
     let cancelled = false;
+    let resolved = false;
     let revokeOfflineUrls: (() => void) | null = null;
+    let peerWaitTimer: number | null = null;
+
+    // Synchronous fast-path from preloaded memory cache (0ms render, no loading screen)
+    if (htmlRetrySeq === 0) {
+      const syncPreloaded = computePreloadedHtmlSync();
+      if (syncPreloaded.frameSrc || syncPreloaded.srcDoc !== null) {
+        setHtmlError(null);
+        setHtmlWaitingPeer(false);
+        setHtmlFrameSrc(syncPreloaded.frameSrc);
+        setHtmlSrcDoc(syncPreloaded.srcDoc);
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+
     setHtmlFrameSrc(null);
     setHtmlSrcDoc(null);
     setHtmlError(null);
+    setHtmlWaitingPeer(false);
+
+    const finishWithError = (msg: string) => {
+      if (cancelled || resolved) return;
+      resolved = true;
+      setHtmlWaitingPeer(false);
+      setHtmlError(msg);
+    };
+
+    const finishWithFrameSrc = (src: string) => {
+      if (cancelled || resolved) return;
+      resolved = true;
+      setHtmlWaitingPeer(false);
+      setHtmlFrameSrc(src);
+    };
+
+    const finishWithSrcDoc = (doc: string, revoke?: () => void) => {
+      if (cancelled || resolved) {
+        revoke?.();
+        return;
+      }
+      resolved = true;
+      if (revoke) revokeOfflineUrls = revoke;
+      setHtmlWaitingPeer(false);
+      setHtmlSrcDoc(doc);
+    };
+
+    // Hard safety watchdog: guarantee we never stay stuck on loading indefinitely
+    const watchdogTimer = window.setTimeout(() => {
+      finishWithError('网页素材加载超时');
+    }, 15000);
 
     const cfg = layer.htmlConfig || { mode: 'url' as const };
     const enableHooks = cfg.enableHooks !== false;
@@ -607,187 +817,246 @@ function LayerContent({
     const serverBase =
       getMediaServerBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : '');
     const hostingMode = cfg.hostingMode || 'local';
+    const entryPath = cfg.entryPath || 'index.html';
 
     if (cfg.mode === 'url') {
+      window.clearTimeout(watchdogTimer);
       const normalized = normalizeWebUrl(cfg.url || '');
       if (normalized) {
         if (enableHooks) {
           try {
             const parsed = new URL(normalized);
             parsed.searchParams.set('xytChannel', channelId);
-            setHtmlFrameSrc(parsed.toString());
+            finishWithFrameSrc(parsed.toString());
           } catch {
-            setHtmlFrameSrc(normalized);
+            finishWithFrameSrc(normalized);
           }
         } else {
-          setHtmlFrameSrc(normalized);
+          finishWithFrameSrc(normalized);
         }
       } else {
-        setHtmlError('网页链接无效或未填写');
+        finishWithError('网页链接无效或未填写');
       }
-      return;
-    }
-
-    if (cfg.mode === 'file') {
-      if (!layer.mediaId && !(hostingMode === 'server' && cfg.serviceSlug)) {
-        setHtmlError('缺少 HTML 文件');
-        return;
-      }
-      (async () => {
-        if (hostingMode === 'server' && cfg.serviceSlug && serverBase) {
-          const svcEntry = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug, {
-            channelId: enableHooks ? channelId : undefined,
-          });
-          if (svcEntry) {
-            try {
-              const checkResp = await fetch(
-                getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug),
-                { method: 'HEAD' }
-              );
-              if (checkResp.ok && !cancelled) {
-                setHtmlFrameSrc(svcEntry);
-                return;
-              }
-            } catch {
-              // Fallback to local HTML blob when server is offline
-            }
-          }
-        }
-
-        if (cancelled) return;
-        let blob: Blob | null = null;
-        if (layer.mediaId) {
-          const rec = await getMediaRecord(layer.mediaId);
-          if (rec?.blob) {
-            blob = rec.blob;
-          } else {
-            const remoteUrl = getServerRawMediaUrl(layer.mediaId);
-            if (remoteUrl) {
-              try {
-                const resp = await fetch(remoteUrl);
-                if (resp.ok) blob = await resp.blob();
-              } catch {
-                // Ignore fetch failure
-              }
-            }
-          }
-        }
-        if (cancelled) return;
-        if (blob) {
-          const doc = await buildLocalSingleHtmlSrcDoc(blob, {
-            channelId: enableHooks ? channelId : undefined,
-            serverBaseUrl: serverBase,
-            slug: cfg.serviceSlug,
-            enableHooks,
-          });
-          if (!cancelled) setHtmlSrcDoc(doc);
-        } else {
-          setHtmlError(`HTML 素材未就绪：${layer.name}`);
-        }
-      })();
       return () => {
         cancelled = true;
       };
     }
 
-    // cfg.mode === 'zip'
-    const bundleId = cfg.bundleId || layer.mediaId;
-    const entryPath = cfg.entryPath || 'index.html';
-    if (!bundleId && !(hostingMode === 'server' && cfg.serviceSlug)) {
-      setHtmlError('缺少 HTML 压缩包标识');
-      return;
+    const candidateIds = Array.from(
+      new Set([layer.mediaId, cfg.bundleId].filter((id): id is string => Boolean(id)))
+    );
+
+    if (candidateIds.length === 0 && !cfg.serviceSlug) {
+      window.clearTimeout(watchdogTimer);
+      finishWithError(cfg.mode === 'zip' ? '缺少 HTML 压缩包标识' : '缺少 HTML 文件');
+      return () => {
+        cancelled = true;
+      };
     }
 
-    (async () => {
-      if (hostingMode === 'server' && cfg.serviceSlug && serverBase) {
-        const svcEntry = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug, {
-          channelId: enableHooks ? channelId : undefined,
-        });
-        if (svcEntry) {
-          try {
-            const checkResp = await fetch(
-              getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug),
-              { method: 'HEAD' }
-            );
-            if (checkResp.ok && !cancelled) {
-              setHtmlFrameSrc(svcEntry);
-              return;
-            }
-          } catch {
-            // Server unreachable, fallback cleanly
-          }
-        }
-      }
-
-      if (hostingMode === 'server' && bundleId) {
-        const serverEntryUrl = getServerHtmlBundleEntryUrl(bundleId, entryPath);
-        if (serverEntryUrl) {
-          try {
-            const checkResp = await fetch(serverEntryUrl, { method: 'HEAD' });
-            if (checkResp.ok && !cancelled) {
-              const sep = serverEntryUrl.includes('?') ? '&' : '?';
-              const hookedUrl = enableHooks
-                ? `${serverEntryUrl}${sep}xytHooks=1&xytChannel=${encodeURIComponent(channelId)}`
-                : serverEntryUrl;
-              setHtmlFrameSrc(hookedUrl);
-              return;
-            }
-          } catch {
-            // Fallback to IndexedDB ZIP extraction
-          }
-        }
-      }
-
-      if (cancelled) return;
+    const tryProbeHead = async (probeUrl: string): Promise<boolean> => {
+      if (isServerHtmlUrlWarmSync(probeUrl)) return true;
       try {
-        let zipBlob: Blob | null = null;
-        const rec = await getMediaRecord(layer.mediaId || bundleId || '');
-        if (rec?.blob) {
-          zipBlob = rec.blob;
-        } else if (bundleId) {
-          const remoteUrl = getServerRawMediaUrl(bundleId);
-          if (remoteUrl) {
-            try {
-              const resp = await fetch(remoteUrl);
-              if (resp.ok) zipBlob = await resp.blob();
-            } catch {
-              // Ignore remote fetch error
+        const resp = await fetchWithTimeout(probeUrl, { method: 'HEAD', cache: 'no-store' }, 3500);
+        if (resp.ok) {
+          markServerHtmlUrlWarm(probeUrl);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    };
+
+    const tryFetchRemoteBlob = async (id: string): Promise<Blob | null> => {
+      const remoteUrl = getServerRawMediaUrl(id);
+      if (!remoteUrl) return null;
+      try {
+        const resp = await fetchWithTimeout(remoteUrl, { cache: 'no-store' }, 10000);
+        if (!resp.ok) return null;
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('application/json')) return null;
+        const b = await withTimeout(resp.blob(), 10000, '读取网页素材超时');
+        if (!b || b.size === 0) return null;
+        return b;
+      } catch {
+        return null;
+      }
+    };
+
+    const tryServerService = async (): Promise<boolean> => {
+      if (!cfg.serviceSlug || !serverBase) return false;
+      const probeUrl = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug);
+      const svcEntry = getServerHtmlServiceEntryUrl(serverBase, cfg.serviceSlug, {
+        channelId: enableHooks ? channelId : undefined,
+      });
+      if (!probeUrl || !svcEntry) return false;
+      const ok = await tryProbeHead(probeUrl);
+      if (ok && !cancelled && !resolved) {
+        finishWithFrameSrc(svcEntry);
+        return true;
+      }
+      return false;
+    };
+
+    const tryServerBundle = async (): Promise<boolean> => {
+      const bundleId = cfg.bundleId || layer.mediaId;
+      if (!bundleId) return false;
+      const serverEntryUrl = getServerHtmlBundleEntryUrl(bundleId, entryPath);
+      if (!serverEntryUrl) return false;
+      const ok = await tryProbeHead(serverEntryUrl);
+      if (ok && !cancelled && !resolved) {
+        const sep = serverEntryUrl.includes('?') ? '&' : '?';
+        const hookedUrl = enableHooks
+          ? `${serverEntryUrl}${sep}xytHooks=1&xytChannel=${encodeURIComponent(channelId)}`
+          : serverEntryUrl;
+        finishWithFrameSrc(hookedUrl);
+        return true;
+      }
+      return false;
+    };
+
+    (async () => {
+      try {
+        // 1. Prefer hosted server service when configured for server mode
+        if (hostingMode === 'server' && cfg.serviceSlug) {
+          if (await tryServerService()) return;
+          if (cancelled || resolved) return;
+        }
+
+        // 2. Prefer server extracted bundle when configured for server mode
+        if (hostingMode === 'server' && (cfg.bundleId || layer.mediaId)) {
+          if (await tryServerBundle()) return;
+          if (cancelled || resolved) return;
+        }
+
+        // 3. Check local IndexedDB first (with timeout safety in mediaStore)
+        let blob: Blob | null = null;
+        let matchedId = candidateIds[0] || '';
+        for (const id of candidateIds) {
+          if (cancelled || resolved) return;
+          const rec = await getMediaRecord(id);
+          if (rec?.blob && rec.blob.size > 0) {
+            blob = rec.blob;
+            matchedId = id;
+            break;
+          }
+        }
+
+        // 4. Fallback to server raw media download
+        if (!blob) {
+          for (const id of candidateIds) {
+            if (cancelled || resolved) return;
+            const remoteBlob = await tryFetchRemoteBlob(id);
+            if (remoteBlob) {
+              blob = remoteBlob;
+              matchedId = id;
+              break;
             }
           }
         }
-        if (!zipBlob) {
-          if (!cancelled) {
-            setHtmlError('离线 ZIP 网页包尚未缓存');
+
+        // 5. Fallback to server service / bundle even if hostingMode is 'local'
+        if (!blob && hostingMode !== 'server') {
+          if (cfg.serviceSlug && (await tryServerService())) return;
+          if (cancelled || resolved) return;
+          if (await tryServerBundle()) return;
+          if (cancelled || resolved) return;
+        }
+
+        if (cancelled || resolved) return;
+
+        // 6. Render blob if found (auto-detect ZIP vs single HTML) and cache for instant repeat switches
+        if (blob) {
+          const looksLikeZip = cfg.mode === 'zip' || (await isZipBlob(blob));
+          if (cancelled || resolved) return;
+          if (looksLikeZip) {
+            try {
+              const bundleCacheId = cfg.bundleId || matchedId;
+              const built = await withTimeout(
+                buildOfflineHtmlBundleSrcDoc(
+                  blob,
+                  entryPath,
+                  {
+                    channelId: enableHooks ? channelId : undefined,
+                    serverBaseUrl: serverBase,
+                    slug: cfg.serviceSlug,
+                    enableHooks,
+                  },
+                  bundleCacheId
+                ),
+                10000,
+                '解析 HTML 压缩包超时'
+              );
+              finishWithSrcDoc(built.srcDoc, built.revokeUrls);
+              return;
+            } catch (zipErr) {
+              // If it was mistakenly marked as zip but is plain HTML, fall through to text HTML
+              if (cfg.mode === 'zip') {
+                const textSample = await blob.slice(0, 256).text().catch(() => '');
+                if (!/<\s*(!doctype|html|head|body|script|div)/i.test(textSample)) {
+                  throw zipErr;
+                }
+              } else {
+                throw zipErr;
+              }
+            }
           }
+
+          const doc = await withTimeout(
+            buildLocalSingleHtmlSrcDoc(
+              blob,
+              {
+                channelId: enableHooks ? channelId : undefined,
+                serverBaseUrl: serverBase,
+                slug: cfg.serviceSlug,
+                enableHooks,
+              },
+              matchedId
+            ),
+            8000,
+            '解析 HTML 文件超时'
+          );
+          if (!doc || !doc.trim()) {
+            throw new Error('HTML 文件内容为空');
+          }
+          finishWithSrcDoc(doc);
           return;
         }
-        const built = await buildOfflineHtmlBundleSrcDoc(zipBlob, entryPath, {
-          channelId: enableHooks ? channelId : undefined,
-          serverBaseUrl: serverBase,
-          slug: cfg.serviceSlug,
-          enableHooks,
-        });
-        if (cancelled) {
-          built.revokeUrls();
+
+        // 7. Ask connected Director/peer devices to upload the missing HTML asset
+        const requestId = candidateIds[0];
+        if (requestId) {
+          setHtmlWaitingPeer(true);
+          syncClient.requestMediaFromPeers(requestId, layer.mediaName || layer.name);
+          peerWaitTimer = window.setTimeout(() => {
+            finishWithError('未找到网页素材');
+          }, 4500);
           return;
         }
-        revokeOfflineUrls = built.revokeUrls;
-        setHtmlSrcDoc(built.srcDoc);
+
+        finishWithError('未找到网页素材');
       } catch (err) {
-        if (!cancelled) {
-          setHtmlError(err instanceof Error ? err.message : '解析 HTML 压缩包失败');
+        finishWithError(err instanceof Error ? err.message : '加载网页素材失败');
+      } finally {
+        if (resolved) {
+          window.clearTimeout(watchdogTimer);
         }
       }
     })();
 
     return () => {
       cancelled = true;
+      window.clearTimeout(watchdogTimer);
+      if (peerWaitTimer !== null) window.clearTimeout(peerWaitTimer);
       revokeOfflineUrls?.();
     };
   }, [
     layer.id,
     layer.type,
     layer.mediaId,
+    layer.name,
+    layer.mediaName,
     layer.htmlConfig?.mode,
     layer.htmlConfig?.url,
     layer.htmlConfig?.bundleId,
@@ -795,7 +1064,9 @@ function LayerContent({
     layer.htmlConfig?.hostingMode,
     layer.htmlConfig?.serviceSlug,
     layer.htmlConfig?.enableHooks,
+    layer.htmlConfig?.reloadSeq,
     mediaRefreshKey,
+    htmlRetrySeq,
   ]);
 
   const handleVideoDecodeError = async (videoEl: HTMLVideoElement) => {
@@ -880,10 +1151,21 @@ function LayerContent({
 
     if (htmlError) {
       return (
-        <div className="w-full h-full bg-[#0B0E14] flex flex-col items-center justify-center gap-1.5 p-3 text-center">
+        <div className="w-full h-full bg-[#0B0E14] flex flex-col items-center justify-center gap-2 p-3 text-center">
           <Code2 className="w-5 h-5 text-[#94A3B8]" />
           <span className="text-xs font-medium text-[#E2E8F0]">{layer.name}</span>
           <span className="text-xs text-[#94A3B8]">{htmlError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              if (layer.mediaId) invalidateHtmlPreloadCache(layer.mediaId);
+              if (cfg.bundleId) invalidateHtmlPreloadCache(cfg.bundleId);
+              setHtmlRetrySeq((s) => s + 1);
+            }}
+            className="mt-1 px-3 py-1 rounded bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-xs text-[#F8FAFC] whitespace-nowrap cursor-pointer"
+          >
+            重试
+          </button>
         </div>
       );
     }
@@ -891,7 +1173,7 @@ function LayerContent({
     if (!htmlFrameSrc && htmlSrcDoc === null) {
       return (
         <div className="w-full h-full bg-[#0B0E14] flex items-center justify-center text-xs text-[#94A3B8]">
-          正在加载网页素材...
+          {htmlWaitingPeer ? '正在获取网页素材...' : '正在加载网页素材...'}
         </div>
       );
     }
@@ -1052,7 +1334,7 @@ function LayerContent({
           <audio
             ref={audioRef}
             src={url}
-            preload={isPlaying ? 'auto' : 'metadata'}
+            preload="auto"
             onLoadedMetadata={(e) => {
               const a = e.currentTarget;
               const natural =
@@ -1233,7 +1515,7 @@ function LayerContent({
             ref={videoRef}
             src={url}
             playsInline
-            preload={isPlaying ? 'auto' : 'metadata'}
+            preload="auto"
             className={`w-full h-full ${objectFitClass} pointer-events-none`}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
@@ -1386,8 +1668,14 @@ export function MediaStage({
   onHtmlHostCommand,
   showForcedExitButton = true,
 }: MediaStageProps) {
-  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
-  const [pptBgUrl, setPptBgUrl] = useState<string | null>(null);
+  const [fallbackState, setFallbackState] = useState<{ mediaId?: string; url: string | null }>({
+    mediaId: undefined,
+    url: null,
+  });
+  const [pptBgState, setPptBgState] = useState<{ mediaId?: string; url: string | null }>({
+    mediaId: undefined,
+    url: null,
+  });
   const [primaryFailed, setPrimaryFailed] = useState(false);
   const [stageTimeSec, setStageTimeSec] = useState(0);
   const [stageWidthPx, setStageWidthPx] = useState(1280);
@@ -1458,13 +1746,28 @@ export function MediaStage({
   const activePptSlide = isPptCue ? getPptSlideByIndex(item, safePptSlideIndex) : null;
   const pptBgMediaId = activePptSlide?.bgMediaId || item?.pptMeta?.bgMediaId;
 
+  const pptBgUrl =
+    pptBgMediaId
+      ? pptBgState.mediaId === pptBgMediaId
+        ? pptBgState.url
+        : getCachedMediaObjectUrlSync(pptBgMediaId)
+      : null;
+
   useEffect(() => {
     let cancelled = false;
-    setPptBgUrl(null);
-    if (!pptBgMediaId) return;
+    if (!pptBgMediaId) {
+      setPptBgState({ mediaId: undefined, url: null });
+      return;
+    }
+    const syncUrl = getCachedMediaObjectUrlSync(pptBgMediaId);
+    if (syncUrl) {
+      setPptBgState({ mediaId: pptBgMediaId, url: syncUrl });
+      return;
+    }
+    setPptBgState({ mediaId: pptBgMediaId, url: null });
     (async () => {
       const u = await getMediaObjectUrl(pptBgMediaId);
-      if (!cancelled && u) setPptBgUrl(u);
+      if (!cancelled && u) setPptBgState({ mediaId: pptBgMediaId, url: u });
     })();
     return () => {
       cancelled = true;
@@ -1589,16 +1892,30 @@ export function MediaStage({
     isPlaying,
   ]);
 
+  const fallbackUrl =
+    item?.fallbackMediaId
+      ? fallbackState.mediaId === item.fallbackMediaId
+        ? fallbackState.url
+        : getCachedMediaObjectUrlSync(item.fallbackMediaId)
+      : null;
+
   useEffect(() => {
     let cancelled = false;
     setPrimaryFailed(false);
-    setFallbackUrl(null);
-    if (!item?.fallbackMediaId) return;
-
+    if (!item?.fallbackMediaId) {
+      setFallbackState({ mediaId: undefined, url: null });
+      return;
+    }
+    const syncUrl = getCachedMediaObjectUrlSync(item.fallbackMediaId);
+    if (syncUrl) {
+      setFallbackState({ mediaId: item.fallbackMediaId, url: syncUrl });
+      return;
+    }
+    setFallbackState({ mediaId: item.fallbackMediaId, url: null });
     (async () => {
       const fbUrl = await getMediaObjectUrl(item.fallbackMediaId);
       if (!cancelled && fbUrl) {
-        setFallbackUrl(fbUrl);
+        setFallbackState({ mediaId: item.fallbackMediaId, url: fbUrl });
       }
     })();
 
@@ -1942,16 +2259,10 @@ export function MediaStage({
         }
       }}
     >
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={stageKey}
-          initial={variants.initial}
-          animate={variants.animate}
-          exit={variants.exit}
-          transition={{ duration: transitionDur, ease: [0.16, 1, 0.3, 1] }}
-          className="relative w-full h-full"
-        >
-          {!useFallback && pptBgUrl ? (
+      {(() => {
+        const stageContent = (
+          <>
+            {!useFallback && pptBgUrl ? (
             <img
               src={pptBgUrl}
               alt=""
@@ -2213,8 +2524,32 @@ export function MediaStage({
               return WrapperEl;
             })
           )}
-        </motion.div>
-      </AnimatePresence>
+          </>
+        );
+
+        if (transitionType === 'none' || transitionDur <= 0) {
+          return (
+            <div key={stageKey} className="relative w-full h-full">
+              {stageContent}
+            </div>
+          );
+        }
+
+        return (
+          <AnimatePresence mode="sync" initial={false}>
+            <motion.div
+              key={stageKey}
+              initial={variants.initial}
+              animate={variants.animate}
+              exit={variants.exit}
+              transition={{ duration: transitionDur, ease: [0.16, 1, 0.3, 1] }}
+              className="absolute inset-0 w-full h-full"
+            >
+              {stageContent}
+            </motion.div>
+          </AnimatePresence>
+        );
+      })()}
 
       {autoplayBlocked && isPlaying && !(masterMuted || previewMuted || blackout) && (
         <div className="absolute bottom-4 right-4 z-40">

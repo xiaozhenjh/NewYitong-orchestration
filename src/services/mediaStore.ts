@@ -12,6 +12,10 @@ export interface StoredMediaRecord {
 
 const urlCache = new Map<string, string>();
 const compatPreferSet = new Set<string>();
+const warmedImages = new Map<string, HTMLImageElement>();
+const warmedMediaElements = new Map<string, HTMLMediaElement>();
+const MAX_WARMED_IMAGES = 140;
+const MAX_WARMED_MEDIA_ELEMENTS = 36;
 let dbPromise: Promise<IDBDatabase> | null = null;
 let activeServerBaseUrl = '';
 
@@ -144,13 +148,19 @@ export function isPreferCompat(id: string): boolean {
 }
 
 export function getServerRawMediaUrl(id: string): string | null {
-  if (!activeServerBaseUrl || !id) return null;
-  return `${activeServerBaseUrl}/api/media/file/${encodeURIComponent(id)}`;
+  if (!id) return null;
+  if (activeServerBaseUrl) {
+    return `${activeServerBaseUrl}/api/media/file/${encodeURIComponent(id)}`;
+  }
+  return `/api/media/file/${encodeURIComponent(id)}`;
 }
 
 export function getServerCompatMediaUrl(id: string): string | null {
-  if (!activeServerBaseUrl || !id) return null;
-  return `${activeServerBaseUrl}/api/media/compat/${encodeURIComponent(id)}`;
+  if (!id) return null;
+  if (activeServerBaseUrl) {
+    return `${activeServerBaseUrl}/api/media/compat/${encodeURIComponent(id)}`;
+  }
+  return `/api/media/compat/${encodeURIComponent(id)}`;
 }
 
 export function getServerHtmlBundleEntryUrl(
@@ -165,18 +175,82 @@ export function getServerHtmlBundleEntryUrl(
   return `/api/html/bundles/${encodeURIComponent(bundleId)}/${cleanEntry}`;
 }
 
+const IDB_TIMEOUT_MS = 4000;
+
+function resetDbPromise(): void {
+  dbPromise = null;
+}
+
 function openMediaDatabase(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB unavailable'));
+  }
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resetDbPromise();
+      reject(new Error('IndexedDB open timeout'));
+    }, IDB_TIMEOUT_MS);
+
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open(DB_NAME, DB_VERSION);
+    } catch (err) {
+      window.clearTimeout(timer);
+      settled = true;
+      resetDbPromise();
+      reject(err);
+      return;
+    }
+
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'id' });
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      window.clearTimeout(timer);
+      const db = request.result;
+      db.onclose = () => {
+        resetDbPromise();
+      };
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // Ignore close error
+        }
+        resetDbPromise();
+      };
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // Ignore late close error
+        }
+        return;
+      }
+      settled = true;
+      resolve(db);
+    };
+    request.onerror = () => {
+      window.clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resetDbPromise();
+      reject(request.error || new Error('IndexedDB open error'));
+    };
+    request.onblocked = () => {
+      window.clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resetDbPromise();
+      reject(new Error('IndexedDB open blocked'));
+    };
   });
   return dbPromise;
 }
@@ -186,7 +260,6 @@ export async function saveMediaBlob(
   blob: Blob,
   name: string
 ): Promise<string> {
-  const db = await openMediaDatabase();
   const normalizedMime = inferMediaMime(name, blob.type);
   const typedBlob =
     blob.type && blob.type !== 'application/octet-stream'
@@ -201,40 +274,161 @@ export async function saveMediaBlob(
     savedAt: Date.now(),
   };
 
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    store.put(record);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  try {
+    const db = await openMediaDatabase();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('IndexedDB write timeout'));
+      }, 15000);
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.put(record);
+        tx.oncomplete = () => {
+          window.clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        tx.onerror = () => {
+          window.clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(tx.error || new Error('IndexedDB write error'));
+          }
+        };
+        tx.onabort = () => {
+          window.clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(tx.error || new Error('IndexedDB write aborted'));
+          }
+        };
+      } catch (err) {
+        window.clearTimeout(timer);
+        resetDbPromise();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
+    });
+  } catch (err) {
+    // Still cache in-memory ObjectURL so current tab can play even if IDB quota/lock fails
+    const fallbackUrl = URL.createObjectURL(typedBlob);
+    urlCache.set(id, fallbackUrl);
+    throw err;
+  }
 
   const objectUrl = URL.createObjectURL(typedBlob);
   urlCache.set(id, objectUrl);
   return objectUrl;
 }
 
-export async function getMediaRecord(id: string): Promise<StoredMediaRecord | null> {
-  if (!id) return null;
+async function getMediaRecordOnce(id: string): Promise<StoredMediaRecord | null> {
   const db = await openMediaDatabase();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.get(id);
-    req.onsuccess = () => resolve((req.result as StoredMediaRecord) || null);
-    req.onerror = () => reject(req.error);
+  return new Promise<StoredMediaRecord | null>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('IndexedDB read timeout'));
+    }, IDB_TIMEOUT_MS);
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(id);
+      req.onsuccess = () => {
+        window.clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve((req.result as StoredMediaRecord) || null);
+        }
+      };
+      req.onerror = () => {
+        window.clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(req.error || new Error('IndexedDB read error'));
+        }
+      };
+      tx.onabort = () => {
+        window.clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(tx.error || new Error('IndexedDB read aborted'));
+        }
+      };
+    } catch (err) {
+      window.clearTimeout(timer);
+      resetDbPromise();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    }
   });
 }
 
+export async function getMediaRecord(id: string): Promise<StoredMediaRecord | null> {
+  if (!id) return null;
+  try {
+    return await getMediaRecordOnce(id);
+  } catch {
+    // Retry once after resetting potentially stale DB connection
+    resetDbPromise();
+    try {
+      return await getMediaRecordOnce(id);
+    } catch {
+      return null;
+    }
+  }
+}
+
 export async function listAllMediaRecords(): Promise<StoredMediaRecord[]> {
-  const db = await openMediaDatabase();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.getAll();
-    req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as StoredMediaRecord[]) : []);
-    req.onerror = () => reject(req.error);
-  });
+  try {
+    const db = await openMediaDatabase();
+    return await new Promise<StoredMediaRecord[]>((resolve, reject) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('IndexedDB list timeout'));
+      }, IDB_TIMEOUT_MS * 2);
+      try {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          window.clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            resolve(Array.isArray(req.result) ? (req.result as StoredMediaRecord[]) : []);
+          }
+        };
+        req.onerror = () => {
+          window.clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(req.error || new Error('IndexedDB list error'));
+          }
+        };
+      } catch (err) {
+        window.clearTimeout(timer);
+        resetDbPromise();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
+    });
+  } catch {
+    return [];
+  }
 }
 
 async function getLocalCachedObjectUrl(cacheId: string): Promise<string | null> {
@@ -257,6 +451,114 @@ async function getLocalCachedObjectUrl(cacheId: string): Promise<string | null> 
     // Ignore IDB errors and fall back to remote server stream
   }
   return null;
+}
+
+export function getCachedMediaObjectUrlSync(id?: string): string | null {
+  if (!id) return null;
+  if (compatPreferSet.has(id)) {
+    const compatCached = urlCache.get(getMediaCompatKey(id));
+    if (compatCached) return compatCached;
+  }
+  return urlCache.get(id) || null;
+}
+
+export async function warmLocalMediaUrl(id?: string): Promise<string | null> {
+  if (!id) return null;
+  const sync = getCachedMediaObjectUrlSync(id);
+  if (sync) return sync;
+  if (compatPreferSet.has(id)) {
+    const compatLocal = await getLocalCachedObjectUrl(getMediaCompatKey(id));
+    if (compatLocal) return compatLocal;
+  }
+  return getLocalCachedObjectUrl(id);
+}
+
+export async function warmDecodedImage(url: string): Promise<void> {
+  if (!url || typeof Image === 'undefined') return;
+  if (warmedImages.has(url)) return;
+
+  if (warmedImages.size >= MAX_WARMED_IMAGES) {
+    const oldestKey = warmedImages.keys().next().value;
+    if (oldestKey) warmedImages.delete(oldestKey);
+  }
+
+  await new Promise<void>((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 4000);
+    img.decoding = 'async';
+    img.onload = () => {
+      if (typeof img.decode === 'function') {
+        img.decode().catch(() => {}).finally(finish);
+      } else {
+        finish();
+      }
+    };
+    img.onerror = finish;
+    img.src = url;
+    warmedImages.set(url, img);
+  });
+}
+
+export async function warmMediaStreamBuffer(
+  url: string,
+  kind: 'video' | 'audio'
+): Promise<void> {
+  if (!url || typeof document === 'undefined') return;
+  if (warmedMediaElements.has(url)) return;
+
+  if (warmedMediaElements.size >= MAX_WARMED_MEDIA_ELEMENTS) {
+    const oldestKey = warmedMediaElements.keys().next().value;
+    if (oldestKey) {
+      const oldEl = warmedMediaElements.get(oldestKey);
+      if (oldEl) {
+        try {
+          oldEl.pause();
+          oldEl.removeAttribute('src');
+          oldEl.load();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+      warmedMediaElements.delete(oldestKey);
+    }
+  }
+
+  await new Promise<void>((resolve) => {
+    const el = document.createElement(kind);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      el.onloadeddata = null;
+      el.oncanplay = null;
+      el.onerror = null;
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 2500);
+    el.preload = 'auto';
+    el.muted = true;
+    if (kind === 'video') {
+      (el as HTMLVideoElement).playsInline = true;
+    }
+    el.onloadeddata = finish;
+    el.oncanplay = finish;
+    el.onerror = finish;
+    el.src = url;
+    try {
+      el.load();
+    } catch {
+      finish();
+    }
+    warmedMediaElements.set(url, el);
+  });
 }
 
 export async function getMediaObjectUrl(id?: string): Promise<string | null> {
@@ -324,6 +626,18 @@ export async function deleteMediaBlob(id: string): Promise<void> {
   for (const key of [id, getMediaCompatKey(id)]) {
     const cached = urlCache.get(key);
     if (cached) {
+      warmedImages.delete(cached);
+      const oldMedia = warmedMediaElements.get(cached);
+      if (oldMedia) {
+        try {
+          oldMedia.pause();
+          oldMedia.removeAttribute('src');
+          oldMedia.load();
+        } catch {
+          // Ignore cleanup
+        }
+        warmedMediaElements.delete(cached);
+      }
       URL.revokeObjectURL(cached);
       urlCache.delete(key);
     }

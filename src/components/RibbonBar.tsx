@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Circle,
   Clock,
   Copy,
   Cpu,
@@ -98,11 +99,14 @@ interface RibbonBarProps {
   onOpenConnectionModal: () => void;
   onSwitchMode: (mode: AppMode) => void;
   onOpenStandbyModal: () => void;
+  isLiveBroadcasting?: boolean;
   onStartLiveBroadcast: () => void;
   onPushScreenStandby: () => void;
   onOpenModelManagerModal?: () => void;
   onOpenServerUpdateModal?: () => void;
   onOpenTerminalDevices?: () => void;
+  activeRecordingCount?: number;
+  onOpenRecordings?: () => void;
 }
 
 export function RibbonBar({
@@ -157,11 +161,14 @@ export function RibbonBar({
   onOpenConnectionModal,
   onSwitchMode,
   onOpenStandbyModal,
+  isLiveBroadcasting = false,
   onStartLiveBroadcast,
   onPushScreenStandby,
   onOpenModelManagerModal,
   onOpenServerUpdateModal,
   onOpenTerminalDevices,
+  activeRecordingCount = 0,
+  onOpenRecordings,
 }: RibbonBarProps) {
   const [activeTab, setActiveTab] = useState<RibbonTab>('home');
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
@@ -351,6 +358,24 @@ export function RibbonBar({
                   </button>
                 )}
 
+                {onOpenRecordings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFileMenuOpen(false);
+                      onOpenRecordings();
+                    }}
+                    className="w-full px-3 py-2 text-xs text-left flex items-center gap-2.5 hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB] hover:text-[#2563EB] dark:hover:text-white whitespace-nowrap cursor-pointer"
+                  >
+                    <Circle
+                      className={`w-3.5 h-3.5 ${
+                        activeRecordingCount > 0 ? 'text-[#DC2626] fill-[#DC2626]' : ''
+                      }`}
+                    />
+                    <span>{activeRecordingCount > 0 ? `屏幕录制 · ${activeRecordingCount}` : '屏幕录制...'}</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -491,6 +516,16 @@ export function RibbonBar({
               >
                 {activeTaskCount > 0 ? `后台任务 · ${activeTaskCount}` : '后台任务'}
               </button>
+              {onOpenRecordings && activeRecordingCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenRecordings}
+                  className="h-7 px-2.5 rounded bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Circle className="w-2.5 h-2.5 fill-current" />
+                  <span>录制中</span>
+                </button>
+              )}
             </>
           )}
           <button
@@ -589,15 +624,19 @@ export function RibbonBar({
             )}
           </div>
 
-          {activeProjectName && (
+          {(activeProjectName || isLiveBroadcasting) && (
             <button
               type="button"
-              disabled={itemCount === 0}
+              disabled={!isLiveBroadcasting && itemCount === 0}
               onClick={onStartLiveBroadcast}
-              className="h-7 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className={`h-7 px-3 rounded text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+                isLiveBroadcasting
+                  ? 'bg-[#16A34A] hover:bg-[#15803D]'
+                  : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
+              }`}
             >
               <Radio className="w-3.5 h-3.5" />
-              <span>开始放映</span>
+              <span>{isLiveBroadcasting ? '回到演播' : '开始演播'}</span>
             </button>
           )}
 
@@ -881,12 +920,16 @@ export function RibbonBar({
               <>
                 <button
                   type="button"
-                  disabled={itemCount === 0}
+                  disabled={!isLiveBroadcasting && itemCount === 0}
                   onClick={onStartLiveBroadcast}
-                  className="h-7 px-3 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className={`h-7 px-3 rounded text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+                    isLiveBroadcasting
+                      ? 'bg-[#16A34A] hover:bg-[#15803D]'
+                      : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
+                  }`}
                 >
                   <Radio className="w-3.5 h-3.5" />
-                  <span>开始放映</span>
+                  <span>{isLiveBroadcasting ? '回到演播' : '开始演播'}</span>
                 </button>
                 <button
                   type="button"
@@ -904,6 +947,24 @@ export function RibbonBar({
                   <SlidersHorizontal className="w-3.5 h-3.5" />
                   <span>待机配置...</span>
                 </button>
+                {onOpenRecordings && (
+                  <button
+                    type="button"
+                    onClick={onOpenRecordings}
+                    className={`h-7 px-3 rounded border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                      activeRecordingCount > 0
+                        ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                        : 'border-[#E2E8F0] dark:border-[#2D3542] bg-[#F8FAFC] dark:bg-[#222832]'
+                    }`}
+                  >
+                    <Circle
+                      className={`w-3 h-3 ${
+                        activeRecordingCount > 0 ? 'fill-current' : 'text-[#DC2626]'
+                      }`}
+                    />
+                    <span>{activeRecordingCount > 0 ? `录制中 ${activeRecordingCount}` : '录制'}</span>
+                  </button>
+                )}
                 <span className="text-xs font-mono-tabular text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap shrink-0">
                   大屏 {screenCount} 台
                 </span>
